@@ -157,9 +157,7 @@ final class VoiceController: NSObject, ObservableObject, AVSpeechSynthesizerDele
             UserDefaults.standard.set(selectedVoiceID, forKey: "wisdcode.voice.identifier")
             if !isSyncingFromIdentityManager {
                 if selectedVoiceID != "auto" {
-                    orchestrator.identityManager.updateConfig(invalidateCache: true) { cfg in
-                        cfg.speakerId = self.selectedVoiceID
-                    }
+                    orchestrator.identityManager.selectSpeaker(selectedVoiceID)
                     orchestrator.selectedVoiceIdentifier = selectedVoiceID
                 } else {
                     orchestrator.selectedVoiceIdentifier = "auto"
@@ -270,8 +268,14 @@ final class VoiceController: NSObject, ObservableObject, AVSpeechSynthesizerDele
         } else {
             self.selectedCodexVoiceID = initialGender.defaultCodexVoiceID
         }
-        let savedSysID = UserDefaults.standard.string(forKey: "wisdcode.voice.identifier") ?? "auto"
-        self.selectedVoiceID = savedSysID
+        let initialVoiceID: String = {
+            if initialUnified.engineId == .appleNaturalPCM && initialUnified.speakerId.hasPrefix("com.apple.") {
+                return initialUnified.speakerId
+            }
+            return "auto"
+        }()
+        self.selectedVoiceID = initialVoiceID
+        UserDefaults.standard.set(initialVoiceID, forKey: "wisdcode.voice.identifier")
         self.speechSpeed = min(1.25, max(0.80, initialUnified.speechRate))
         self.preferCloudNeuralTTS = UserDefaults.standard.object(forKey: "wisdcode.voice.cloudNeural") as? Bool ?? true
         let savedPalette = UserDefaults.standard.string(forKey: "wisdcode.voice.orbPalette") ?? CodexOrbPalette.blue.rawValue
@@ -377,6 +381,10 @@ final class VoiceController: NSObject, ObservableObject, AVSpeechSynthesizerDele
                 let mappedGender: AgentVoiceGender = (nextCfg.vocalGender == .male) ? .male : .female
                 if self.voiceGender != mappedGender {
                     self.voiceGender = mappedGender
+                }
+                let expectedAppleID = (nextCfg.engineId == .appleNaturalPCM && nextCfg.speakerId.hasPrefix("com.apple.")) ? nextCfg.speakerId : "auto"
+                if self.selectedVoiceID != expectedAppleID {
+                    self.selectedVoiceID = expectedAppleID
                 }
                 if abs(self.speechSpeed - nextCfg.speechRate) > 0.01 {
                     self.speechSpeed = min(1.25, max(0.80, nextCfg.speechRate))
@@ -487,7 +495,11 @@ final class VoiceController: NSObject, ObservableObject, AVSpeechSynthesizerDele
         let catalog = discoverPortugueseVoices()
         if explicitID != "auto",
            let customVoice = AVSpeechSynthesisVoice(identifier: explicitID) {
-            return (customVoice, false)
+            if gender == .male && customVoice.gender == .female {
+                // Nunca reproduzir silenciosamente voz feminina quando masculino foi solicitado
+            } else {
+                return (customVoice, false)
+            }
         }
 
         let nonEloquence = catalog.filter { !$0.isEloquence }
@@ -497,8 +509,12 @@ final class VoiceController: NSObject, ObservableObject, AVSpeechSynthesizerDele
             return (AVSpeechSynthesisVoice(identifier: exactMatch.id), false)
         }
 
+        if gender == .male {
+            // Sem voz masculina Apple natural em PT-BR: recusar fallback silencioso para voz feminina (Luciana/Sandra)
+            return (nil, false)
+        }
+
         if let bestNatural = pool.first, let av = AVSpeechSynthesisVoice(identifier: bestNatural.id) {
-            // Evita pitch-shift artificial agressivo sobre voz neural feminina quando não há voz masculina nativa
             return (av, false)
         }
 
@@ -1776,6 +1792,14 @@ final class VoiceController: NSObject, ObservableObject, AVSpeechSynthesizerDele
                     applyBehaviorComposition: true
                 )
                 if !res.ok && self.speechToken == token {
+                    if self.voiceGender == .male {
+                        let alternatives = self.orchestrator.availableCompatibleMaleAlternatives()
+                        let reason = "Síntese masculina falhou (\(res.detail)); fallback para voz feminina bloqueado."
+                        self.orchestrator.identityManager.recordBlockedMaleVoiceFallback(reason: reason, alternatives: alternatives)
+                        self.voiceErrorMessage = reason
+                        self.finishSpeakingSession(token: token)
+                        return
+                    }
                     let resolution = Self.resolveBestVoice(for: self.voiceGender, explicitID: self.selectedVoiceID)
                     self.activeNativeVoice = resolution.voice
                     self.activeUseBaritoneShift = resolution.useBaritoneShift
@@ -1788,6 +1812,15 @@ final class VoiceController: NSObject, ObservableObject, AVSpeechSynthesizerDele
             return
         }
         let resolution = Self.resolveBestVoice(for: voiceGender, explicitID: selectedVoiceID)
+        if voiceGender == .male && (resolution.voice == nil || resolution.voice?.gender != .male) {
+            let alts = orchestrator.availableCompatibleMaleAlternatives()
+            let altsText = alts.isEmpty ? "Supertonic-3 (M4/M5) ou Kokoro-82M (pm_alex)" : alts.joined(separator: ", ")
+            let msg = "Voz masculina indisponível em Apple Natural para este idioma. Alternativas compatíveis: \(altsText)."
+            orchestrator.identityManager.recordBlockedMaleVoiceFallback(reason: msg, alternatives: alts)
+            voiceErrorMessage = msg
+            finishSpeakingSession(token: token)
+            return
+        }
         self.activeNativeVoice = resolution.voice
         self.activeUseBaritoneShift = resolution.useBaritoneShift
         self.pendingSentences = sentences
@@ -1833,6 +1866,17 @@ final class VoiceController: NSObject, ObservableObject, AVSpeechSynthesizerDele
                 guard let self, self.speechToken == token,
                       self.activeSpeechUtterance === utterance,
                       !self.directSpeakDidStart else { return }
+                // Nunca trocar silenciosamente voz masculina para Luciana (feminina) no timeout!
+                if self.voiceGender == .male {
+                    let msg = "Voz Apple selecionada não respondeu em 1.8s; fallback feminino (Luciana) bloqueado."
+                    self.orchestrator.identityManager.recordBlockedMaleVoiceFallback(
+                        reason: msg,
+                        alternatives: self.orchestrator.availableCompatibleMaleAlternatives()
+                    )
+                    self.voiceErrorMessage = msg
+                    self.finishSpeakingSession(token: token)
+                    return
+                }
                 let fallbackVoice = AVSpeechSynthesisVoice(identifier: "com.apple.voice.compact.pt-BR.Luciana")
                     ?? AVSpeechSynthesisVoice(language: "pt-BR")
                 guard let fallbackVoice, fallbackVoice.identifier != utterance.voice?.identifier else { return }

@@ -1,3 +1,4 @@
+import AVFoundation
 import CryptoKit
 import Foundation
 
@@ -2154,23 +2155,33 @@ public struct UnifiedVoiceConfig: Equatable, Codable, Sendable {
     public static func loadMigrated(from defaults: UserDefaults = .standard) -> UnifiedVoiceConfig {
         if let data = defaults.data(forKey: defaultsKey),
            var decoded = try? JSONDecoder().decode(UnifiedVoiceConfig.self, from: data) {
-            // Heal JARVIS robotic Supertonic M2 -> M4 & ensure clean zero-distortion DSP when upgrading pre-perVoice V5 configs
+            // Heal JARVIS robotic Supertonic M2 -> M4 & clean legacy phantom DSP sliders (metallicIntensity / resonance / toneSemitones)
             let isFirstUpgradeWithoutPerVoice = decoded.perVoicePreferences.isEmpty
             if decoded.identityId == .jarvis {
                 if decoded.speakerId == "supertonic:m2" {
                     decoded.speakerId = "supertonic:m4"
                 }
                 if isFirstUpgradeWithoutPerVoice {
-                    // Heal accidental en-GB bm_george lock from earlier session back to clean PT-BR JARVIS
                     if decoded.speakerId == "bm_george" && decoded.language == .englishGB {
                         decoded.language = .portugueseBR
                         decoded.speakerId = decoded.engineId == .supertonic3 ? "supertonic:m4" : "pm_alex"
                     }
-                    decoded.design.toneSemitones = 0.0
-                    decoded.design.metallicIntensity = 0.0
-                    decoded.design.resonance = 0.0
                     decoded.design.outputVolume = 1.0
                 }
+            }
+            decoded.design.toneSemitones = 0.0
+            decoded.design.metallicIntensity = 0.0
+            decoded.design.resonance = 0.0
+            for key in decoded.perVoicePreferences.keys {
+                decoded.perVoicePreferences[key]?.toneSemitones = 0.0
+                decoded.perVoicePreferences[key]?.metallicIntensity = 0.0
+                decoded.perVoicePreferences[key]?.resonance = 0.0
+            }
+            // Reconcile mismatched engine/speaker pairs persisted across older builds
+            if decoded.engineId == .supertonic3, SupertonicVoicePreset.from(identifier: decoded.speakerId) == nil {
+                decoded.speakerId = SupertonicVoicePreset.defaultPreset(for: decoded.identityId).rawValue
+            } else if decoded.engineId == .kokoro82M, KokoroVoicePreset(rawValue: decoded.speakerId.lowercased()) == nil {
+                decoded.speakerId = KokoroVoicePreset.defaultPreset(for: decoded.identityId, language: decoded.language)?.rawValue ?? decoded.identityId.kokoroStyleVectorID
             }
             if decoded.perVoicePreferences[decoded.identityId.rawValue] == nil {
                 decoded.perVoicePreferences[decoded.identityId.rawValue] = PerVoiceAudioPreferences.capture(from: decoded)
@@ -2252,6 +2263,14 @@ public final class VoiceIdentityManager: ObservableObject {
     @Published public private(set) var loadedSnapshot: VoiceLoadedRuntimeSnapshot = .idle
     @Published public private(set) var inferredSnapshot: VoiceInferredRuntimeSnapshot = .none
     @Published public private(set) var divergenceAlert: String? = nil
+    @Published public private(set) var voiceUnavailabilityNotice: String? = nil
+    @Published public private(set) var compatibleMaleAlternatives: [String] = []
+
+    /// Aliases explícitos da Fonte Única de Verdade Vocal (P0)
+    public var requestedVoice: VoiceSelectionSnapshot { requestedSnapshot }
+    public var configuredVoice: VoiceSelectionSnapshot { configuredSnapshot }
+    public var loadedVoice: VoiceLoadedRuntimeSnapshot { loadedSnapshot }
+    public var effectiveVoice: VoiceInferredRuntimeSnapshot { inferredSnapshot }
 
     public var onDidChangeConfiguration: ((UnifiedVoiceConfig, _ requiresCacheInvalidation: Bool) -> Void)?
 
@@ -2388,8 +2407,12 @@ public final class VoiceIdentityManager: ObservableObject {
         let clean = speakerId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
         updateConfig(invalidateCache: true) { cfg in
-            cfg.speakerId = clean
+            if clean.lowercased() == "auto" {
+                cfg.speakerId = Self.defaultSpeakerID(for: cfg.identityId, engine: cfg.engineId, language: cfg.language)
+                return
+            }
             if let st = SupertonicVoicePreset.from(identifier: clean) {
+                cfg.speakerId = st.rawValue
                 cfg.vocalGender = st.timbre
                 if cfg.identityId.recommendedTimbre != st.timbre {
                     cfg.perVoicePreferences[cfg.identityId.rawValue] = PerVoiceAudioPreferences.capture(from: cfg)
@@ -2400,12 +2423,12 @@ public final class VoiceIdentityManager: ObservableObject {
                     cfg.design.metallicIntensity = cleanDesign.metallicIntensity
                     cfg.design.resonance = cleanDesign.resonance
                 }
-                if cfg.engineId != .supertonic3 {
-                    cfg.engineId = .supertonic3
-                }
+                cfg.engineId = .supertonic3
+                cfg.modelId = Self.defaultModelID(for: .supertonic3)
                 return
             }
             if let kok = KokoroVoicePreset(rawValue: clean.lowercased()) {
+                cfg.speakerId = kok.rawValue
                 cfg.vocalGender = kok.timbre
                 if cfg.identityId.recommendedTimbre != kok.timbre {
                     cfg.perVoicePreferences[cfg.identityId.rawValue] = PerVoiceAudioPreferences.capture(from: cfg)
@@ -2417,12 +2440,44 @@ public final class VoiceIdentityManager: ObservableObject {
                     cfg.design.resonance = cleanDesign.resonance
                 }
                 cfg.language = kok.supportedLanguage
-                if cfg.engineId != .kokoro82M {
-                    cfg.engineId = .kokoro82M
+                cfg.engineId = .kokoro82M
+                cfg.modelId = Self.defaultModelID(for: .kokoro82M)
+                return
+            }
+            if let avVoice = AVSpeechSynthesisVoice(identifier: clean) {
+                cfg.speakerId = clean
+                cfg.engineId = .appleNaturalPCM
+                cfg.modelId = Self.defaultModelID(for: .appleNaturalPCM)
+                let avGender: WisdVoiceTimbre? = {
+                    switch avVoice.gender {
+                    case .male: return .male
+                    case .female: return .female
+                    default: return nil
+                    }
+                }()
+                if let avGender {
+                    cfg.vocalGender = avGender
+                    if cfg.identityId.recommendedTimbre != avGender {
+                        cfg.perVoicePreferences[cfg.identityId.rawValue] = PerVoiceAudioPreferences.capture(from: cfg)
+                        cfg.identityId = avGender == .male ? .jarvis : .aurora
+                        cfg.personalityId = cfg.identityId.recommendedPersonalityStyle
+                    }
                 }
                 return
             }
+            cfg.speakerId = clean
         }
+    }
+
+    public func recordBlockedMaleVoiceFallback(reason: String, alternatives: [String]) {
+        voiceUnavailabilityNotice = reason
+        compatibleMaleAlternatives = alternatives
+        divergenceAlert = reason
+    }
+
+    public func clearVoiceUnavailabilityNotice() {
+        voiceUnavailabilityNotice = nil
+        compatibleMaleAlternatives = []
     }
 
     public func selectLanguage(_ language: VoiceLanguageVariant) {
@@ -2465,6 +2520,7 @@ public final class VoiceIdentityManager: ObservableObject {
 
     public func recordInferredSynthesis(_ inferred: VoiceInferredRuntimeSnapshot) {
         inferredSnapshot = inferred
+        clearVoiceUnavailabilityNotice()
         evaluateDivergence()
     }
 
@@ -2472,18 +2528,28 @@ public final class VoiceIdentityManager: ObservableObject {
         let req = requestedSnapshot
         let inf = inferredSnapshot
         guard inf.actualEngineId != "pending" else {
-            divergenceAlert = nil
+            divergenceAlert = voiceUnavailabilityNotice
             return
         }
         var reasons: [String] = []
+        if let block = voiceUnavailabilityNotice, !block.isEmpty {
+            reasons.append(block)
+        }
         if inf.fallbackOccurred {
             reasons.append(inf.note ?? "Motor principal indisponível; fallback para \(inf.actualEngineId) ativo.")
         }
         if let reqSid = req.numericSpeakerSID, let infSid = inf.actualNumericSID, reqSid != infSid, req.engineId.rawValue == inf.actualEngineId {
             reasons.append("SID solicitado (\(reqSid)) diverge do SID inferido (\(infSid)).")
         }
-        if req.vocalGender == .male, let f0 = inf.estimatedF0Hz, f0 > 168.0, inf.actualEngineId.contains("apple") {
-            reasons.append(String(format: "macOS sem voz masculina instalada para %@ (F0=%.0f Hz).", req.language.shortCode, f0))
+        if req.vocalGender == .male {
+            let infSpk = inf.actualSpeakerId.lowercased()
+            let knownFemaleSpeaker = infSpk.hasPrefix("pf_") || infSpk.hasPrefix("af_") || infSpk.hasPrefix("bf_") || infSpk.hasPrefix("ef_")
+                || infSpk.hasPrefix("supertonic:f") || infSpk.contains("luciana") || infSpk.contains("sandra") || infSpk.contains("joana")
+            if knownFemaleSpeaker {
+                reasons.append("Divergência de gênero: identidade masculina solicitada, porém speaker \(inf.actualSpeakerId) é feminino.")
+            } else if let f0 = inf.estimatedF0Hz, f0 > 168.0 {
+                reasons.append(String(format: "F0 medida elevada (%.0f Hz) para voz masculina solicitada (%@).", f0, inf.actualSpeakerId))
+            }
         }
         divergenceAlert = reasons.isEmpty ? nil : reasons.joined(separator: " ")
     }

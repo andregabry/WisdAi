@@ -242,6 +242,7 @@ public enum VoiceGatewayError: LocalizedError, Equatable {
     case externalAudioConsentRequired(provider: String)
     case missingOfficialAPIKey(provider: String)
     case onDeviceRecognitionUnavailable(locale: String)
+    case maleVoiceUnavailable(engine: String, language: String, alternatives: [String])
     case networkConnectionFailed(String)
     case protocolError(String)
     case cancelled
@@ -256,6 +257,9 @@ public enum VoiceGatewayError: LocalizedError, Equatable {
             return "Nenhuma chave de API oficial configurada no Chaves do macOS para \(provider)."
         case .onDeviceRecognitionUnavailable(let locale):
             return "Reconhecimento offline Apple Speech ainda não disponível para \(locale); habilite pacote offline nos Ajustes do macOS ou autorize nuvem."
+        case .maleVoiceUnavailable(let engine, let language, let alternatives):
+            let alts = alternatives.isEmpty ? "Supertonic-3 (M4/M5) ou Kokoro-82M (pm_alex)" : alternatives.joined(separator: ", ")
+            return "Voz masculina indisponível em \(engine) para \(language) (recusado fallback silencioso para voz feminina). Alternativas masculinas compatíveis: \(alts)."
         case .networkConnectionFailed(let detail):
             return "Falha de conexão no gateway de voz: \(detail)"
         case .protocolError(let detail):
@@ -1337,19 +1341,23 @@ public final class AppleNaturalPCMStreamingTTSProvider: NSObject, StreamingTextT
 
     public static func selectBestNaturalVoice(
         for language: VoiceLanguageVariant,
-        preferredIdentifier: String?
+        preferredIdentifier: String?,
+        strictGenderMatch: Bool = true
     ) -> AVSpeechSynthesisVoice? {
         let all = AVSpeechSynthesisVoice.speechVoices()
+        let inferredGender = inferredTimbreHint(from: preferredIdentifier)
+        let wantsMale = inferredGender == .male
+        let wantsFemale = inferredGender == .female
+
         if let preferredIdentifier,
            preferredIdentifier != "auto",
            !preferredIdentifier.hasPrefix("persona:"),
            !preferredIdentifier.hasPrefix("supertonic:"),
            let exact = AVSpeechSynthesisVoice(identifier: preferredIdentifier) {
-            return exact
+            if !strictGenderMatch || !wantsMale || exact.gender == .male {
+                return exact
+            }
         }
-        let inferredGender = inferredTimbreHint(from: preferredIdentifier)
-        let wantsMale = inferredGender == .male
-        let wantsFemale = inferredGender == .female
 
         if language.bcp47LanguagePrefix == "pt", !wantsMale {
             for siriID in ["com.apple.siri.natural.Sandra", "com.apple.siri.natural.pt-BR.female"] {
@@ -1388,6 +1396,13 @@ public final class AppleNaturalPCMStreamingTTSProvider: NSObject, StreamingTextT
         let familyVoices = exactLocale.isEmpty
             ? all.filter { $0.language.lowercased().hasPrefix(familyPrefix) }
             : exactLocale
+
+        if strictGenderMatch && wantsMale {
+            let strictMalePool = familyVoices.filter {
+                $0.gender == .male && !$0.identifier.lowercased().contains("eloquence")
+            }
+            return strictMalePool.sorted { $0.quality.rawValue > $1.quality.rawValue }.first
+        }
 
         // Prioritize Siri/Natural/Premium voices and exclude legacy robotic Eloquence voices unless nothing else exists.
         let ranked = familyVoices.sorted { a, b in
@@ -1442,17 +1457,25 @@ public final class AppleNaturalPCMStreamingTTSProvider: NSObject, StreamingTextT
         lock.withLock { cancelled = false }
 
         let utterance = AVSpeechUtterance(string: clean)
-        let resolvedVoice = Self.selectBestNaturalVoice(for: language, preferredIdentifier: voicePreference)
-        utterance.voice = resolvedVoice
         let inferredDesired = Self.inferredTimbreHint(from: voicePreference)
+        let resolvedVoice = Self.selectBestNaturalVoice(for: language, preferredIdentifier: voicePreference, strictGenderMatch: true)
+        if inferredDesired == .male && (resolvedVoice == nil || resolvedVoice?.gender != .male) {
+            let warnMsg = "Apple Natural não possui voz masculina nativa instalada para \(language.displayName); reprodução feminina bloqueada."
+            lock.withLock {
+                _lastResolvedVoice = nil
+                _lastSelectionWarning = warnMsg
+            }
+            throw VoiceGatewayError.maleVoiceUnavailable(
+                engine: "Apple Natural",
+                language: language.displayName,
+                alternatives: ["Supertonic-3 M4", "Supertonic-3 M5", "Kokoro-82M pm_alex"]
+            )
+        }
+        utterance.voice = resolvedVoice
         lock.withLock {
             if let resolvedVoice {
                 _lastResolvedVoice = (resolvedVoice.identifier, resolvedVoice.name, resolvedVoice.gender, resolvedVoice.quality)
-                if inferredDesired == .male && resolvedVoice.gender != .male {
-                    _lastSelectionWarning = "Apple Natural não possui voz masculina nativa instalada para \(language.displayName); reproduzindo \(resolvedVoice.name) (gênero macOS \(resolvedVoice.gender.rawValue)). Use Supertonic-3 ou Kokoro-82M para timbre masculino real."
-                } else {
-                    _lastSelectionWarning = nil
-                }
+                _lastSelectionWarning = nil
             } else {
                 _lastResolvedVoice = nil
                 _lastSelectionWarning = "Nenhuma voz Apple instalada para \(language.displayName)."

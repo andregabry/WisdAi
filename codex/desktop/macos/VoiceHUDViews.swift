@@ -971,12 +971,6 @@ struct WisdEnterpriseVoiceSettingsCard: View {
 
     private var permanentDiagnosticsSection: some View {
         let engStats = orchestrator.audioEngine.telemetrySnapshot()
-        let res = orchestrator.telemetry.resourceSnapshot
-        let sttSnap = orchestrator.componentStatuses[.stt]
-        let llmSnap = orchestrator.componentStatuses[.llm]
-        let ttsSnap = orchestrator.componentStatuses[.tts]
-        let capSnap = orchestrator.componentStatuses[.audioCapture]
-        let playSnap = orchestrator.componentStatuses[.audioPlayback]
         let agSnap = orchestrator.componentStatuses[.agentOrchestrator]
 
         return VStack(alignment: .leading, spacing: 10) {
@@ -1010,22 +1004,24 @@ struct WisdEnterpriseVoiceSettingsCard: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
+                let rt = orchestrator.realTimeDiagnosticsSnapshot()
                 Text("Build: \(WisdVoiceBuildInfo.summary) · Estado Engine: \(engStats.lifecycleState.rawValue) · AudioUnit: \(engStats.audioUnitState)")
                     .font(.system(size: 10.5))
                     .foregroundStyle(DesktopStyle.muted)
-                Text("Reconhecimento Ativo: \(sttSnap?.activeEngineOrModel ?? orchestrator.resolvedPipeline.activeSTTName) · OpenJarvis: \(llmSnap?.activeEngineOrModel ?? orchestrator.openJarvis.lifecycleState.displayTitle)")
-                    .font(.system(size: 11))
-                Text("Síntese Vocal Ativa: \(ttsSnap?.activeEngineOrModel ?? orchestrator.resolvedPipeline.activeTTSName) · Vozes PT Instaladas: \(orchestrator.installedPTVoicesCount) · Locales STT: \(orchestrator.installedSpeechLocales.isEmpty ? "verificar via Testar" : orchestrator.installedSpeechLocales.joined(separator: ", "))")
-                    .font(.system(size: 11))
-                Text("Microfone: \(capSnap?.activeEngineOrModel ?? engStats.inputDeviceName) [\(Int(engStats.inputSampleRateHz))Hz/\(engStats.inputChannels)ch] (RMS \(String(format: "%.3f", orchestrator.audioEngine.liveLevels.micLevel))) · Reprodução: \(playSnap?.activeEngineOrModel ?? engStats.outputDeviceName) [\(Int(engStats.outputSampleRateHz))Hz/\(engStats.outputChannels)ch]")
-                    .font(.system(size: 11))
-                Text("VPIO=\(engStats.vpioActive ? "ON" : "OFF") · Tap=\(engStats.tapInstalled ? "Instalado" : "Ausente") · Op=\(engStats.lastOperation.rawValue) · Restarts=\(engStats.restartCount) · Recoveries=\(engStats.recoveryCount) · Grafo: \(engStats.nodeGraphSummary)")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(DesktopStyle.muted)
-                Text(String(format: "Recursos: RAM %.1f MB / %.1f GB · CPU %.1f%% (%d núcleos) · GPU %@ (máx %llu MB) · Disco livre %.1f GB",
-                            res.residentMemoryMB, res.physicalRAMGB, res.cpuPercent, res.cpuCoreCount, res.gpuName, res.gpuMaxRecommendedMB, orchestrator.modelAssetManager.availableDiskGB))
-                    .font(.system(size: 11))
-                    .foregroundStyle(DesktopStyle.muted)
+                Group {
+                    Text("Conversation Engine: \(rt.conversationEngine) [\(rt.conversationStatus.rawValue)]")
+                    Text("Audio Understanding Engine: \(rt.audioUnderstandingEngine) [\(rt.audioUnderstandingStatus.rawValue)]")
+                    Text("Reasoning Model: \(rt.reasoningModel) [\(rt.reasoningStatus.rawValue)] · OpenJarvis Runtime: \(rt.openJarvisRuntime) [\(rt.openJarvisStatus.rawValue)]")
+                    Text("Voz Solicitada: \(rt.requestedVoice)")
+                    Text("Voz Configurada: \(rt.configuredVoice) · Carregada: \(rt.loadedVoice)")
+                    Text("Effective Voice Engine: \(rt.effectiveVoiceEngine) [\(rt.effectiveVoiceStatus.rawValue)] · Effective Speaker: \(rt.effectiveSpeaker) · Effective Language: \(rt.effectiveLanguage)")
+                    Text("Speech-to-Speech Active: \(rt.speechToSpeechActive ? "Sim" : "Não") · Full-Duplex Active: \(rt.fullDuplexActive ? "Sim" : "Não") · Fallback Active: \(rt.fallbackActive ? "Sim" : "Não")")
+                    Text("Fallback Reason: \(rt.fallbackReason)")
+                    Text("Audio Device: \(rt.audioDeviceSummary) · Session ID: \(rt.sessionID) · Turn ID: \(rt.turnID)")
+                    Text("Memory Usage: \(rt.memoryUsageSummary)")
+                    Text(String(format: "First Audio Latency: %.1f ms · Interruption Latency: %.2f ms", rt.firstAudioLatencyMs, rt.interruptionLatencyMs))
+                }
+                .font(.system(size: 10.5, design: .monospaced))
                 Text("Agentes Externos: \(agSnap?.activeEngineOrModel ?? "Independente") · Último Erro: \(engStats.lastFailure?.formattedSummary ?? orchestrator.lastErrorSummary ?? orchestrator.activeBannerNotice ?? "Nenhum erro registrado")")
                     .font(.system(size: 11))
                     .foregroundStyle((engStats.lastFailure != nil || orchestrator.lastErrorSummary != nil) ? Color.red : DesktopStyle.muted)

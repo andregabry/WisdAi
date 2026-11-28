@@ -453,33 +453,48 @@ public final class KokoroNeuralTTSProvider: StreamingTextToSpeechProvider, @unch
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    public static func resolvePreset(language: VoiceLanguageVariant, voicePreference: String) -> KokoroVoicePreset? {
+    public static func resolvePreset(
+        language: VoiceLanguageVariant,
+        voicePreference: String,
+        requiredGender: WisdVoiceTimbre? = nil
+    ) -> KokoroVoicePreset? {
         if language == .portuguesePT {
             return nil // Strictly honest: Kokoro "p" covers pt-BR only, NOT pt-PT
         }
         let cleaned = voicePreference.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let exact = KokoroVoicePreset(rawValue: cleaned), exact.supportedLanguage == language {
+        let matchesGender: (KokoroVoicePreset) -> Bool = { p in
+            guard let req = requiredGender else { return true }
+            return p.timbre == req
+        }
+        if let exact = KokoroVoicePreset(rawValue: cleaned), exact.supportedLanguage == language, matchesGender(exact) {
             return exact
         }
         if cleaned.hasPrefix("persona:") {
             let suffix = String(cleaned.dropFirst("persona:".count))
-            if let persona = WisdVoicePersona(rawValue: suffix) {
-                if language == .portugueseBR, let exactStyle = KokoroVoicePreset(rawValue: persona.kokoroStyleVectorID) {
-                    return exactStyle
-                }
-                return KokoroVoicePreset.defaultPreset(for: persona, language: language)
+            if let persona = WisdVoicePersona(rawValue: suffix),
+               let p = KokoroVoicePreset.defaultPreset(for: persona, language: language),
+               matchesGender(p) {
+                return p
             }
         }
-        if cleaned.contains("jarvis") {
-            return KokoroVoicePreset.defaultPreset(for: .jarvis, language: language)
+        if cleaned.contains("jarvis") || cleaned.contains("supertonic:m4") || cleaned.contains("supertonic:m1") {
+            let p = KokoroVoicePreset.defaultPreset(for: .jarvis, language: language)
+            if let p, matchesGender(p) { return p }
         }
-        if cleaned.contains("ultron") {
-            return KokoroVoicePreset.defaultPreset(for: .ultronBR, language: language)
+        if cleaned.contains("ultron") || cleaned.contains("atlas") || cleaned.contains("supertonic:m5") || cleaned.contains("supertonic:m2") || cleaned.contains("supertonic:m3") {
+            let p = KokoroVoicePreset.defaultPreset(for: .ultronBR, language: language)
+            if let p, matchesGender(p) { return p }
         }
-        if cleaned.contains("mascul") || cleaned.contains("homem") || cleaned.contains("male") || cleaned.contains("atlas") || cleaned.contains("alex") {
-            return KokoroVoicePreset.defaultPreset(for: .atlas, language: language)
+        let maleHints = ["mascul", "homem", "male", "alex", "santa", "cedar", "cove", "onyx", "fenrir", "michael", "george", "daniel", "lewis", "pm_", "bm_", "am_", "em_"]
+        if requiredGender == .male || maleHints.contains(where: { cleaned.contains($0) }) {
+            let p = KokoroVoicePreset.defaultPreset(for: .jarvis, language: language)
+            return (p?.timbre == .male) ? p : nil
         }
-        return KokoroVoicePreset.defaultPreset(for: .aurora, language: language)
+        let femaleHints = ["aurora", "aria", "femin", "mulher", "female", "dora", "marin", "coral", "supertonic:f", "pf_", "af_", "bf_", "ef_"]
+        if requiredGender == .female || femaleHints.contains(where: { cleaned.contains($0) }) {
+            return KokoroVoicePreset.defaultPreset(for: .aurora, language: language)
+        }
+        return nil
     }
 
     public func preload(language: VoiceLanguageVariant = .portugueseBR) async throws -> KokoroEngineDiagnosticsSnapshot {
@@ -912,24 +927,54 @@ public final class SupertonicNeuralTTSProvider: StreamingTextToSpeechProvider, @
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    public static func resolvePreset(voicePreference: String) -> SupertonicVoicePreset {
+    public static func resolvePreset(
+        voicePreference: String,
+        requiredGender: WisdVoiceTimbre? = nil
+    ) -> SupertonicVoicePreset {
+        if let strict = resolvePresetStrict(voicePreference: voicePreference, requiredGender: requiredGender) {
+            return strict
+        }
+        return (requiredGender == .male) ? .m4 : .f1
+    }
+
+    public static func resolvePresetStrict(
+        voicePreference: String,
+        requiredGender: WisdVoiceTimbre? = nil
+    ) -> SupertonicVoicePreset? {
         let cleaned = voicePreference.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let exact = SupertonicVoicePreset.from(identifier: cleaned) {
+        let matchesGender: (SupertonicVoicePreset) -> Bool = { p in
+            guard let req = requiredGender else { return true }
+            return p.timbre == req
+        }
+        if let exact = SupertonicVoicePreset.from(identifier: cleaned), matchesGender(exact) {
             return exact
         }
         if cleaned.hasPrefix("persona:") {
             let rawPersona = String(cleaned.dropFirst("persona:".count))
             if let persona = WisdVoicePersona(rawValue: rawPersona) {
-                return SupertonicVoicePreset.defaultPreset(for: persona)
+                let p = SupertonicVoicePreset.defaultPreset(for: persona)
+                return matchesGender(p) ? p : (requiredGender == .male ? .m4 : .f1)
             }
         }
-        if cleaned.contains("jarvis") { return .m4 }
-        if cleaned.contains("ultron") || cleaned.contains("atlas") || cleaned.contains("pm_santa") || cleaned.contains("bm_lewis") { return .m5 }
-        if cleaned.contains("pm_alex") || cleaned.contains("bm_") || cleaned.contains("am_") || cleaned.contains("male") || cleaned.contains("homem") {
+        if cleaned.contains("ultron") || cleaned.contains("atlas") || cleaned.contains("pm_santa") || cleaned.contains("bm_lewis") {
+            return matchesGender(.m5) ? .m5 : nil
+        }
+        let maleHints = [
+            "jarvis", "pm_alex", "bm_", "am_", "em_alex", "em_santa",
+            "cedar", "cove", "arbor", "spruce", "ember", "ash", "ballad", "echo", "verse",
+            "male", "homem", "mascul", "felipe", "daniel"
+        ]
+        if maleHints.contains(where: { cleaned.contains($0) }) {
+            return matchesGender(.m4) ? .m4 : nil
+        }
+        let femaleHints = ["aurora", "aria", "pf_", "af_", "bf_", "ef_", "marin", "coral", "female", "mulher", "femin", "luciana", "sandra", "joana"]
+        if femaleHints.contains(where: { cleaned.contains($0) }) {
+            return matchesGender(.f1) ? (cleaned.contains("aria") ? .f4 : .f1) : nil
+        }
+        if requiredGender == .male {
             return .m4
         }
-        if cleaned.contains("aria") { return .f4 }
-        return .f1
+        return nil
     }
 
     public func preload() async throws -> KokoroEngineDiagnosticsSnapshot {

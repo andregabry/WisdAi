@@ -748,10 +748,40 @@ struct VoiceSettingsSection: View {
                     .padding(.top, 2)
 
                     if let alert = voice.orchestrator.identityManager.divergenceAlert {
-                        Label(alert, systemImage: "exclamationmark.triangle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label(alert, systemImage: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.orange)
+                            let alts = voice.orchestrator.identityManager.compatibleMaleAlternatives
+                            if !alts.isEmpty {
+                                HStack(spacing: 6) {
+                                    Text("Alternativas masculinas:")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(DesktopStyle.muted)
+                                    ForEach(alts, id: \.self) { alt in
+                                        Button(alt) {
+                                            voice.selectedVoiceID = "auto"
+                                            voice.orchestrator.identityManager.selectSpeaker(alt)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                    }
+                                }
+                            }
+                        }
                     }
+
+                    // Fonte Única de Verdade Vocal (Solicitada -> Configurada -> Carregada -> Efetiva)
+                    VStack(alignment: .leading, spacing: 2) {
+                        let idMgr = voice.orchestrator.identityManager
+                        Text("Solicitada: \(idMgr.requestedVoice.summary)")
+                        Text("Configurada: \(idMgr.configuredVoice.summary)")
+                        Text("Carregada: \(idMgr.loadedVoice.isLoaded ? "\(idMgr.loadedVoice.engineId) (\(idMgr.loadedVoice.loadedSpeakerCount) spk)" : "sob demanda")")
+                        Text("Efetiva: \(idMgr.effectiveVoice.actualEngineId) · \(idMgr.effectiveVoice.actualSpeakerId)\(idMgr.effectiveVoice.fallbackOccurred ? " (Fallback)" : "")")
+                    }
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(DesktopStyle.muted)
+                    .padding(.top, 2)
                 }
 
                 Rectangle()
@@ -865,12 +895,12 @@ struct VoiceSettingsSection: View {
                     .fill(WisdTheme.divider(colorScheme))
                     .frame(height: 1)
 
-                // Controles acústicos salvos por voz
+                // Parâmetros neurais reais da voz (DSP artificial/metálico removido)
                 VStack(alignment: .leading, spacing: 8) {
                     let idMgr = voice.orchestrator.identityManager
                     let cfg = idMgr.config
                     HStack {
-                        Text("Ajustes Acústicos Individuais (\(cfg.identityId.shortName))")
+                        Text("Parâmetros Neurais Reais (\(cfg.identityId.shortName))")
                             .font(.system(size: 12.5, weight: .semibold))
                         Spacer()
                         Button("Restaurar padrão") {
@@ -882,38 +912,19 @@ struct VoiceSettingsSection: View {
                     }
 
                     HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Tom: \(String(format: "%+.1f st", cfg.design.toneSemitones))")
-                                .font(.system(size: 11))
-                            Slider(value: Binding(
-                                get: { cfg.design.toneSemitones },
-                                set: { v in idMgr.updateConfig { $0.design.toneSemitones = (v * 10.0).rounded() / 10.0 } }
-                            ), in: -4.0...4.0, step: 0.2)
-                            .tint(WisdTheme.accent)
+                        if cfg.engineId == .supertonic3 {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Passos Flow Matching: \(cfg.design.flowMatchingSteps)")
+                                    .font(.system(size: 11))
+                                Slider(value: Binding(
+                                    get: { Double(cfg.design.flowMatchingSteps) },
+                                    set: { v in idMgr.updateConfig { $0.design.flowMatchingSteps = Int(v.rounded()) } }
+                                ), in: 4...12, step: 1)
+                                .tint(WisdTheme.accent)
+                            }
                         }
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Intensidade metálica: \(Int((cfg.design.metallicIntensity * 100).rounded()))%")
-                                .font(.system(size: 11))
-                            Slider(value: Binding(
-                                get: { cfg.design.metallicIntensity },
-                                set: { v in idMgr.updateConfig { $0.design.metallicIntensity = v } }
-                            ), in: 0.0...1.0, step: 0.02)
-                            .tint(WisdTheme.accent)
-                        }
-                    }
-
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Ressonância: \(Int((cfg.design.resonance * 100).rounded()))%")
-                                .font(.system(size: 11))
-                            Slider(value: Binding(
-                                get: { cfg.design.resonance },
-                                set: { v in idMgr.updateConfig { $0.design.resonance = v } }
-                            ), in: 0.0...1.0, step: 0.02)
-                            .tint(WisdTheme.accent)
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Expressividade: \(Int((cfg.design.expressivityAmount * 100).rounded()))%")
+                            Text("Expressividade de texto: \(Int((cfg.design.expressivityAmount * 100).rounded()))%")
                                 .font(.system(size: 11))
                             Slider(value: Binding(
                                 get: { cfg.design.expressivityAmount },
@@ -927,7 +938,7 @@ struct VoiceSettingsSection: View {
                             .tint(WisdTheme.accent)
                         }
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Volume: \(Int((cfg.design.outputVolume * 100).rounded()))%")
+                            Text("Ganho de saída: \(Int((cfg.design.outputVolume * 100).rounded()))%")
                                 .font(.system(size: 11))
                             Slider(value: Binding(
                                 get: { cfg.design.outputVolume },

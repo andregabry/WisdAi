@@ -57,6 +57,44 @@ public enum VoicePresentationMode: String, CaseIterable, Identifiable, Codable, 
     }
 }
 
+public enum VoiceRuntimeLifecycleTag: String, Sendable {
+    case configured = "Configurado"
+    case installed = "Instalado"
+    case loaded = "Carregado"
+    case operational = "Operacional"
+    case effectivelyUsed = "Efetivamente utilizado"
+    case unavailable = "Indisponível"
+    case experimental = "Experimental"
+}
+
+public struct VoiceRealTimeDiagnosticsSnapshot: Sendable {
+    public let conversationEngine: String
+    public let conversationStatus: VoiceRuntimeLifecycleTag
+    public let audioUnderstandingEngine: String
+    public let audioUnderstandingStatus: VoiceRuntimeLifecycleTag
+    public let reasoningModel: String
+    public let reasoningStatus: VoiceRuntimeLifecycleTag
+    public let openJarvisRuntime: String
+    public let openJarvisStatus: VoiceRuntimeLifecycleTag
+    public let requestedVoice: String
+    public let configuredVoice: String
+    public let loadedVoice: String
+    public let effectiveVoiceEngine: String
+    public let effectiveVoiceStatus: VoiceRuntimeLifecycleTag
+    public let effectiveSpeaker: String
+    public let effectiveLanguage: String
+    public let speechToSpeechActive: Bool
+    public let fullDuplexActive: Bool
+    public let fallbackActive: Bool
+    public let fallbackReason: String
+    public let audioDeviceSummary: String
+    public let sessionID: String
+    public let turnID: String
+    public let memoryUsageSummary: String
+    public let firstAudioLatencyMs: Double
+    public let interruptionLatencyMs: Double
+}
+
 public struct VoiceRoleRoutingConfig: Equatable, Codable, Sendable {
     public var requestedTransportProvider: VoiceGatewayProviderKind
     public var preferredConversationModelID: String
@@ -274,6 +312,8 @@ public final class WisdVoiceOrchestrator: ObservableObject {
     private var geminiResumptionHandle: String?
     private var clauseEnqueueCounter: Int = 0
     private var captureTurnSamples16k: [Float] = []
+    @Published public private(set) var lastTurnIDForDiagnostics: String = "-"
+    @Published public private(set) var lastSelectedFallbackReason: String? = nil
     @Published public var executionEventBus = ExecutionEventBus()
     @Published public private(set) var lastPresentedSpokenTextForTelemetry: String = ""
     private var activeConversationIDProvider: (() -> String?)?
@@ -325,6 +365,11 @@ public final class WisdVoiceOrchestrator: ObservableObject {
             ?? .pmAlex
         self.selectedSupertonicPreset = SupertonicVoicePreset.from(identifier: unified.speakerId)
             ?? SupertonicVoicePreset.defaultPreset(for: unified.identityId)
+        self.isApplyingIdentityManagerUpdate = true
+        self.selectedVoiceIdentifier = (unified.engineId == .appleNaturalPCM && unified.speakerId.hasPrefix("com.apple."))
+            ? unified.speakerId
+            : "auto"
+        self.isApplyingIdentityManagerUpdate = false
         self.presentationMode = VoicePresentationMode(rawValue: UserDefaults.standard.string(forKey: "wisdai.voice.presentationMode") ?? "") ?? .floatingOverlay
         self.orbPalette = WisdVoiceOrbPalette(rawValue: UserDefaults.standard.string(forKey: "wisdai.voice.orbPalette") ?? "") ?? .wisdAIBrand
         self.customPronunciation = TechnicalPronunciationDictionary.defaults(for: initialBehavior.languageVariant)
@@ -476,16 +521,20 @@ public final class WisdVoiceOrchestrator: ObservableObject {
                 let kokPreset = effectiveKokoroPreset(for: behavior.languageVariant)
                 activeTTSLabel = "Kokoro-82M Neural (\(kokPreset.rawValue))"
             } else if activeTTS.providerID == appleTTS.providerID {
-                let appleName = AppleNaturalPCMStreamingTTSProvider.selectBestNaturalVoice(
-                    for: behavior.languageVariant,
-                    preferredIdentifier: effectiveTTSVoicePreference()
-                )?.name ?? "Apple Natural"
-                activeTTSLabel = "\(appleName) (Apple Natural PCM)"
+                let isMaleUnavailable = identityManager.config.vocalGender == .male &&
+                    !AppleNaturalPCMStreamingTTSProvider.hasInstalledNonEloquenceMaleVoice(for: behavior.languageVariant)
+                let appleName = isMaleUnavailable
+                    ? nil
+                    : AppleNaturalPCMStreamingTTSProvider.selectBestNaturalVoice(
+                        for: behavior.languageVariant,
+                        preferredIdentifier: effectiveTTSVoicePreference(),
+                        strictGenderMatch: true
+                    )?.name
+                activeTTSLabel = appleName.map { "\($0) (Apple Natural PCM)" } ?? "Apple Natural (Voz masculina indisponível)"
                 if selectedTTSEngine == .kokoro82M && behavior.languageVariant == .portuguesePT {
                     banner = "Kokoro-82M não suporta Português Europeu (pt-PT) nativo; selecione Supertonic-3 ou Apple Natural."
-                } else if identityManager.config.vocalGender == .male &&
-                            !AppleNaturalPCMStreamingTTSProvider.hasInstalledNonEloquenceMaleVoice(for: behavior.languageVariant) {
-                    banner = "macOS sem voz masculina nativa instalada para \(behavior.languageVariant.displayName) (Apple fallback pode usar Luciana feminina)."
+                } else if isMaleUnavailable {
+                    banner = "macOS sem voz masculina nativa instalada para \(behavior.languageVariant.displayName) — fallback feminino bloqueado. Use Supertonic-3 M4/M5 ou Kokoro-82M."
                 }
             }
         }
@@ -553,6 +602,9 @@ public final class WisdVoiceOrchestrator: ObservableObject {
         } else if let matched = KokoroVoicePreset.defaultPreset(for: nextCfg.identityId, language: nextCfg.language) {
             selectedKokoroPreset = matched
         }
+        selectedVoiceIdentifier = (nextCfg.engineId == .appleNaturalPCM && nextCfg.speakerId.hasPrefix("com.apple."))
+            ? nextCfg.speakerId
+            : "auto"
         behavior.languageVariant = nextCfg.language
         behavior.speechRate = Float(nextCfg.speechRate)
         behavior.personality = nextCfg.personalityId
@@ -639,16 +691,39 @@ public final class WisdVoiceOrchestrator: ObservableObject {
         )
     }
 
+    public func availableCompatibleMaleAlternatives(for language: VoiceLanguageVariant? = nil) -> [String] {
+        let lang = language ?? behavior.languageVariant
+        var alts: [String] = []
+        if supertonicTTS.isReadyOnDisk {
+            alts.append("supertonic:m4")
+            alts.append("supertonic:m5")
+        }
+        if kokoroTTS.isReadyOnDisk && VoiceTTSEngineKind.kokoro82M.supportsLanguage(lang) {
+            if let kDefault = KokoroVoicePreset.defaultPreset(for: .jarvis, language: lang), kDefault.timbre == .male {
+                alts.append(kDefault.rawValue)
+            }
+            if let kDeep = KokoroVoicePreset.defaultPreset(for: .ultronBR, language: lang), kDeep.timbre == .male, !alts.contains(kDeep.rawValue) {
+                alts.append(kDeep.rawValue)
+            }
+        }
+        if AppleNaturalPCMStreamingTTSProvider.hasInstalledNonEloquenceMaleVoice(for: lang),
+           let appleMale = AppleNaturalPCMStreamingTTSProvider.selectBestNaturalVoice(for: lang, preferredIdentifier: "persona:jarvis", strictGenderMatch: true) {
+            alts.append(appleMale.identifier)
+        }
+        return alts
+    }
+
     public func effectiveTTSVoicePreference(forText text: String? = nil) -> String {
         let activeProvider = selectActiveTTSProvider()
         let cfg = identityManager.config
         let targetLang = effectiveSynthesisLanguage(forText: text, configured: behavior.languageVariant)
         if activeProvider.providerID == supertonicTTS.providerID {
-            let resolved = SupertonicVoicePreset.from(identifier: cfg.speakerId)
-            if let resolved, resolved.timbre == cfg.vocalGender {
+            let resolved = SupertonicNeuralTTSProvider.resolvePresetStrict(voicePreference: cfg.speakerId, requiredGender: cfg.vocalGender)
+            if let resolved {
                 return resolved.rawValue
             }
-            return SupertonicVoicePreset.defaultPreset(for: cfg.identityId).rawValue
+            let byPersona = SupertonicVoicePreset.defaultPreset(for: cfg.identityId)
+            return (byPersona.timbre == cfg.vocalGender) ? byPersona.rawValue : (cfg.vocalGender == .male ? SupertonicVoicePreset.m4.rawValue : SupertonicVoicePreset.f1.rawValue)
         }
         if activeProvider.providerID == kokoroTTS.providerID {
             if targetLang != behavior.languageVariant {
@@ -657,9 +732,11 @@ public final class WisdVoiceOrchestrator: ObservableObject {
             }
             return effectiveKokoroPreset(for: targetLang).rawValue
         }
-        if selectedVoiceIdentifier != "auto",
-           !selectedVoiceIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return selectedVoiceIdentifier
+        if cfg.engineId == .appleNaturalPCM,
+           cfg.speakerId.hasPrefix("com.apple."),
+           let av = AVSpeechSynthesisVoice(identifier: cfg.speakerId),
+           (cfg.vocalGender != .male || av.gender == .male) {
+            return cfg.speakerId
         }
         return "persona:\(cfg.identityId.rawValue)"
     }
@@ -1018,21 +1095,33 @@ public final class WisdVoiceOrchestrator: ObservableObject {
                     )
                 }
             }
-        } else if let activeVoice = AppleNaturalPCMStreamingTTSProvider.selectBestNaturalVoice(for: behavior.languageVariant, preferredIdentifier: effectiveTTSVoicePreference()) {
+        } else if let activeVoice = AppleNaturalPCMStreamingTTSProvider.selectBestNaturalVoice(
+            for: behavior.languageVariant,
+            preferredIdentifier: effectiveTTSVoicePreference(),
+            strictGenderMatch: true
+        ) {
             let hint = (selectedTTSEngine == .kokoro82M && !kokoroTTS.isReadyOnDisk)
-                ? "Kokoro-82M ainda não instalado no Laboratório de Voz; usando Apple Natural."
+                ? "Kokoro-82M ainda não instalado; usando Apple Natural."
                 : ((selectedTTSEngine == .kokoro82M && behavior.languageVariant == .portuguesePT) ? "Kokoro-82M não suporta pt-PT nativo; usando Apple Natural." : nil)
             updateComponentStatus(.tts, state: .ready, engineOrModel: "\(activeVoice.name) (Apple Natural PCM)", dependencyHint: hint)
         } else {
+            let alts = availableCompatibleMaleAlternatives()
+            let errMsg = identityManager.config.vocalGender == .male
+                ? "Nenhuma voz masculina Apple instalada para \(behavior.languageVariant.displayName) (fallback feminino bloqueado). Selecione \(alts.isEmpty ? "Supertonic-3 ou Kokoro-82M" : alts.joined(separator: ", "))."
+                : "Nenhuma voz local instalada para \(behavior.languageVariant.displayName)."
+            if identityManager.config.vocalGender == .male {
+                identityManager.recordBlockedMaleVoiceFallback(reason: errMsg, alternatives: alts)
+            }
             updateComponentStatus(
                 .tts,
                 state: .unavailable,
-                engineOrModel: "Voz TTS não instalada",
-                lastError: "Nenhuma voz local instalada para \(behavior.languageVariant.displayName).",
-                dependencyHint: "Instale uma voz em Ajustes do Sistema → Acessibilidade → Conteúdo Falado → Vozes do Sistema."
+                engineOrModel: "Voz compatível indisponível",
+                lastError: errMsg,
+                dependencyHint: "Escolha Supertonic-3 M4/M5 ou Kokoro-82M nas configurações de voz."
             )
         }
-        if !hasLocalTTSWarmedUp && activeTTS.providerID != kokoroTTS.providerID {
+        if !hasLocalTTSWarmedUp && activeTTS.providerID == appleTTS.providerID &&
+            (identityManager.config.vocalGender != .male || AppleNaturalPCMStreamingTTSProvider.hasInstalledNonEloquenceMaleVoice(for: behavior.languageVariant)) {
             VoiceTTSWarmupCoordinator.warmupInBackground(
                 provider: appleTTS,
                 language: behavior.languageVariant,
@@ -1961,11 +2050,12 @@ public final class WisdVoiceOrchestrator: ObservableObject {
                 workspaceSnapshot: workspaceDict
             ) { [weak self] event in
                 switch event {
-                case .started(_, let lang):
+                case .started(let streamTurnID, let lang):
                     box.enqueueUI {
                         guard let self,
                               self.sessionGenerationID == expectedSession,
                               self.activeTurnGenerationID == expectedTurn else { return }
+                        self.lastTurnIDForDiagnostics = streamTurnID
                         let prefix = lang.lowercased()
                         if prefix.hasPrefix("en") && self.behavior.languageVariant.bcp47LanguagePrefix != "en" {
                             // Keep spoken reply aligned without mutating user persisted setting unnecessarily
@@ -2440,14 +2530,74 @@ public final class WisdVoiceOrchestrator: ObservableObject {
                         )
                     }
                 } catch {
-                    let isOptionalFallback = tts.requiresPaidOptIn || (selectedTTSEngine == .autoLocal && tts.providerID != appleTTS.providerID)
+                    let isMaleRequired = (self.identityManager.config.vocalGender == .male)
+                    let alts = self.availableCompatibleMaleAlternatives()
+                    let canAppleSpeakCleanly = !isMaleRequired || AppleNaturalPCMStreamingTTSProvider.hasInstalledNonEloquenceMaleVoice(for: self.behavior.languageVariant)
+                    let fallbackNeural: StreamingTextToSpeechProvider? = {
+                        if tts.providerID != self.supertonicTTS.providerID && self.supertonicTTS.isReadyOnDisk {
+                            return self.supertonicTTS
+                        }
+                        if tts.providerID != self.kokoroTTS.providerID && self.kokoroTTS.isReadyOnDisk && VoiceTTSEngineKind.kokoro82M.supportsLanguage(self.behavior.languageVariant) {
+                            return self.kokoroTTS
+                        }
+                        return nil
+                    }()
+
                     await MainActor.run {
-                        self.telemetry.log(category: "TTS", message: "Erro/Fallback TTS (\(tts.providerID)): \(error.localizedDescription)")
-                        if tts.providerID == self.kokoroTTS.providerID || tts.providerID == self.supertonicTTS.providerID {
-                            self.updateComponentStatus(.tts, state: .degraded, engineOrModel: "\(tts.providerID) falhou -> Apple Natural", lastError: error.localizedDescription)
+                        self.telemetry.log(category: "TTS", message: "Erro TTS (\(tts.providerID)): \(error.localizedDescription)")
+                    }
+
+                    if let fallbackNeural, gateRef.isCurrent(expectedPlayback) {
+                        let neuralPref = (fallbackNeural.providerID == self.supertonicTTS.providerID)
+                            ? (isMaleRequired ? SupertonicVoicePreset.m4.rawValue : SupertonicVoicePreset.f1.rawValue)
+                            : (KokoroVoicePreset.defaultPreset(for: self.identityManager.config.identityId, language: self.behavior.languageVariant)?.rawValue ?? (isMaleRequired ? "pm_alex" : "pf_dora"))
+                        let fbNote = "Fallback neural \(tts.providerID) -> \(fallbackNeural.providerID) (\(neuralPref)) após erro: \(error.localizedDescription)"
+                        do {
+                            if let sup = fallbackNeural as? SupertonicNeuralTTSProvider {
+                                try await sup.synthesizeChunk(
+                                    nextChunk.text,
+                                    language: self.behavior.languageVariant,
+                                    voicePreference: neuralPref,
+                                    rate: rateMul,
+                                    silenceScale: silenceScale,
+                                    flowSteps: self.identityManager.config.design.flowMatchingSteps,
+                                    targetSampleRate: 24_000,
+                                    onAudioFloats: deliverAudioChunk
+                                )
+                            } else if let kok = fallbackNeural as? KokoroNeuralTTSProvider {
+                                try await kok.synthesizeChunk(
+                                    nextChunk.text,
+                                    language: self.behavior.languageVariant,
+                                    voicePreference: neuralPref,
+                                    rate: rateMul,
+                                    silenceScale: silenceScale,
+                                    onAudioFloats24k: deliverAudioChunk
+                                )
+                            }
+                            let fbSynthMs = Double(DispatchTime.now().uptimeNanoseconds &- ttsStartNs) / 1_000_000.0
+                            await MainActor.run {
+                                self.lastSelectedFallbackReason = fbNote
+                                self.updateComponentStatus(.tts, state: .degraded, engineOrModel: "\(fallbackNeural.providerID) (\(neuralPref))", lastError: fbNote)
+                                self.recordProviderExecutionTruth(
+                                    provider: fallbackNeural,
+                                    voicePreference: neuralPref,
+                                    language: self.behavior.languageVariant,
+                                    synthMs: fbSynthMs,
+                                    measuredF0Hz: AcousticFeatureExtractor.measureMedianFundamentalFrequencyHz(samples: probeBox.snapshot(), sampleRate: 24_000),
+                                    fallbackOccurred: true,
+                                    overrideNote: fbNote
+                                )
+                            }
+                            continue
+                        } catch {
+                            await MainActor.run {
+                                self.telemetry.log(category: "TTS", message: "Fallback neural \(fallbackNeural.providerID) também falhou: \(error.localizedDescription)")
+                            }
                         }
                     }
-                    if isOptionalFallback && gateRef.isCurrent(expectedPlayback) {
+
+                    let isOptionalAppleFallback = (tts.requiresPaidOptIn || (selectedTTSEngine == .autoLocal && tts.providerID != appleTTS.providerID)) && canAppleSpeakCleanly
+                    if isOptionalAppleFallback && gateRef.isCurrent(expectedPlayback) {
                         let fallbackPref = self.effectiveTTSVoicePreference()
                         try? await self.appleTTS.synthesizeChunk(
                             nextChunk.text,
@@ -2459,7 +2609,9 @@ public final class WisdVoiceOrchestrator: ObservableObject {
                             _ = self.audioEngine.outputJitterBuffer.pushFloatSamples(floats24k, transcriptText: spanLabel)
                         }
                         let fbSynthMs = Double(DispatchTime.now().uptimeNanoseconds &- ttsStartNs) / 1_000_000.0
+                        let note = "Fallback para Apple Natural após falha em \(tts.providerID): \(error.localizedDescription)"
                         await MainActor.run {
+                            self.lastSelectedFallbackReason = note
                             self.recordProviderExecutionTruth(
                                 provider: self.appleTTS,
                                 voicePreference: fallbackPref,
@@ -2467,8 +2619,20 @@ public final class WisdVoiceOrchestrator: ObservableObject {
                                 synthMs: fbSynthMs,
                                 measuredF0Hz: nil,
                                 fallbackOccurred: true,
-                                overrideNote: "Fallback para Apple Natural após falha em \(tts.providerID): \(error.localizedDescription)"
+                                overrideNote: note
                             )
+                        }
+                    } else {
+                        let blockMsg = isMaleRequired
+                            ? "Voz masculina indisponível em \(tts.providerID) para \(self.behavior.languageVariant.displayName) (fallback feminino bloqueado). Alternativas compatíveis: \(alts.isEmpty ? "Supertonic-3 M4/M5 ou Kokoro-82M pm_alex" : alts.joined(separator: ", "))."
+                            : "Falha ao sintetizar áudio em \(tts.providerID): \(error.localizedDescription)"
+                        await MainActor.run {
+                            self.lastSelectedFallbackReason = blockMsg
+                            self.activeBannerNotice = blockMsg
+                            if isMaleRequired {
+                                self.identityManager.recordBlockedMaleVoiceFallback(reason: blockMsg, alternatives: alts)
+                            }
+                            self.updateComponentStatus(.tts, state: .unavailable, engineOrModel: "\(tts.providerID) indisponível", lastError: blockMsg)
                         }
                     }
                 }
@@ -2513,6 +2677,8 @@ public final class WisdVoiceOrchestrator: ObservableObject {
         default:
             break
         }
+        let requiresMale = (identityManager.config.vocalGender == .male)
+        let appleHasMale = AppleNaturalPCMStreamingTTSProvider.hasInstalledNonEloquenceMaleVoice(for: behavior.languageVariant)
         switch selectedTTSEngine {
         case .supertonic3:
             if supertonicTTS.isReadyOnDisk {
@@ -2526,7 +2692,7 @@ public final class WisdVoiceOrchestrator: ObservableObject {
             if kokoroTTS.isReadyOnDisk && VoiceTTSEngineKind.kokoro82M.supportsLanguage(behavior.languageVariant) {
                 return kokoroTTS
             }
-            if behavior.languageVariant == .portuguesePT && supertonicTTS.isReadyOnDisk {
+            if supertonicTTS.isReadyOnDisk && (behavior.languageVariant == .portuguesePT || (requiresMale && !appleHasMale)) {
                 return supertonicTTS
             }
             return appleTTS
@@ -2580,6 +2746,12 @@ public final class WisdVoiceOrchestrator: ObservableObject {
         fallbackOccurred: Bool,
         overrideNote: String? = nil
     ) {
+        let inferredFallback = fallbackOccurred || (provider.providerID != expectedProviderID(for: selectedTTSEngine))
+        if inferredFallback, let overrideNote, !overrideNote.isEmpty {
+            lastSelectedFallbackReason = overrideNote
+        } else if !inferredFallback {
+            lastSelectedFallbackReason = nil
+        }
         if provider.providerID == supertonicTTS.providerID, let info = supertonicTTS.lastExecutionInfo() {
             identityManager.recordInferredSynthesis(VoiceInferredRuntimeSnapshot(
                 actualEngineId: VoiceTTSEngineKind.supertonic3.rawValue,
@@ -2590,7 +2762,7 @@ public final class WisdVoiceOrchestrator: ObservableObject {
                 actualSampleRateHz: info.sampleRateHz,
                 estimatedF0Hz: measuredF0Hz,
                 synthLatencyMs: info.synthMs,
-                fallbackOccurred: fallbackOccurred,
+                fallbackOccurred: inferredFallback,
                 note: overrideNote,
                 updatedAt: Date()
             ))
@@ -2606,7 +2778,7 @@ public final class WisdVoiceOrchestrator: ObservableObject {
                 actualSampleRateHz: info.sampleRateHz,
                 estimatedF0Hz: measuredF0Hz,
                 synthLatencyMs: info.synthMs,
-                fallbackOccurred: fallbackOccurred,
+                fallbackOccurred: inferredFallback,
                 note: overrideNote,
                 updatedAt: Date()
             ))
@@ -2615,6 +2787,10 @@ public final class WisdVoiceOrchestrator: ObservableObject {
         if provider.providerID == appleTTS.providerID {
             let resolved = appleTTS.lastResolvedVoiceSnapshot
             let warn = appleTTS.lastSelectionWarning
+            let appleFallback = inferredFallback || (selectedTTSEngine != .appleNaturalPCM)
+            if appleFallback {
+                lastSelectedFallbackReason = overrideNote ?? warn ?? "Fallback para Apple Natural (\(resolved?.name ?? voicePreference))"
+            }
             identityManager.recordInferredSynthesis(VoiceInferredRuntimeSnapshot(
                 actualEngineId: VoiceTTSEngineKind.appleNaturalPCM.rawValue,
                 actualModelId: "apple-natural-pcm",
@@ -2624,7 +2800,7 @@ public final class WisdVoiceOrchestrator: ObservableObject {
                 actualSampleRateHz: 24_000,
                 estimatedF0Hz: measuredF0Hz,
                 synthLatencyMs: synthMs,
-                fallbackOccurred: fallbackOccurred || (selectedTTSEngine != .appleNaturalPCM && selectedTTSEngine != .autoLocal),
+                fallbackOccurred: appleFallback,
                 note: overrideNote ?? warn,
                 updatedAt: Date()
             ))
@@ -2639,10 +2815,23 @@ public final class WisdVoiceOrchestrator: ObservableObject {
             actualSampleRateHz: 24_000,
             estimatedF0Hz: measuredF0Hz,
             synthLatencyMs: synthMs,
-            fallbackOccurred: fallbackOccurred,
+            fallbackOccurred: inferredFallback,
             note: overrideNote,
             updatedAt: Date()
         ))
+    }
+
+    private func expectedProviderID(for engine: VoiceTTSEngineKind) -> String {
+        switch engine {
+        case .supertonic3: return supertonicTTS.providerID
+        case .kokoro82M: return kokoroTTS.providerID
+        case .sherpaPiperVits: return sherpaPiperTTS.providerID
+        case .appleNaturalPCM: return appleTTS.providerID
+        case .cosyVoice2, .chatterbox, .sesameCSM, .diaTTS: return mlxExpressiveTTS.providerID
+        case .autoLocal:
+            return supertonicTTS.isReadyOnDisk ? supertonicTTS.providerID : (kokoroTTS.isReadyOnDisk ? kokoroTTS.providerID : appleTTS.providerID)
+        case .f5TTS: return appleTTS.providerID
+        }
     }
 
     public func applyConversationProfilePreset(_ preset: VoiceConversationProfilePreset) {
@@ -2884,6 +3073,14 @@ public final class WisdVoiceOrchestrator: ObservableObject {
         }
 
         // Apple Natural PCM baseline path
+        if identityManager.config.vocalGender == .male &&
+            !AppleNaturalPCMStreamingTTSProvider.hasInstalledNonEloquenceMaleVoice(for: targetLang) {
+            let alternatives = availableCompatibleMaleAlternatives(for: targetLang)
+            let msg = "Voz masculina indisponível em Apple Natural para \(targetLang.displayName) — fallback para voz feminina bloqueado."
+            identityManager.recordBlockedMaleVoiceFallback(reason: msg, alternatives: alternatives)
+            lastErrorSummary = msg
+            return (false, "Apple Natural PCM", 24_000, 0, nil, msg)
+        }
         final class PreviewSamplesBox: @unchecked Sendable {
             private let lock = NSLock()
             private var samples: [Float] = []
@@ -2927,6 +3124,10 @@ public final class WisdVoiceOrchestrator: ObservableObject {
             return (true, "Apple Natural PCM", 24_000, elapsed, pkg.wavData, String(format: "%.2fs gerados em %.0f ms (%d amostras @ 24kHz)", durSec, elapsed, pkg.samples.count))
         } catch {
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1_000_000.0
+            if case .maleVoiceUnavailable = error as? VoiceGatewayError {
+                let alternatives = availableCompatibleMaleAlternatives(for: targetLang)
+                identityManager.recordBlockedMaleVoiceFallback(reason: error.localizedDescription, alternatives: alternatives)
+            }
             return (false, "Apple Natural PCM", 24_000, elapsed, nil, error.localizedDescription)
         }
     }
@@ -3130,16 +3331,122 @@ public final class WisdVoiceOrchestrator: ObservableObject {
         )
     }
 
+    public func realTimeDiagnosticsSnapshot() -> VoiceRealTimeDiagnosticsSnapshot {
+        telemetry.refreshResources(llamaServerPID: llamaBrainRuntime.currentProcessID)
+        let engStats = audioEngine.telemetrySnapshot()
+        let res = telemetry.resourceSnapshot
+        let inf = identityManager.inferredSnapshot
+        let cfg = identityManager.configuredSnapshot
+        let req = identityManager.requestedSnapshot
+        let loaded = identityManager.loadedSnapshot
+        let isNativeS2S = resolvedPipeline.effectiveProvider.isSpeechToSpeech && isVoiceSessionActive
+
+        let convEngine: String = isNativeS2S
+            ? resolvedPipeline.effectiveProvider.displayName
+            : "Híbrido Turn-Based (STT -> OpenJarvis SSE -> TTS Local)"
+        let convStatus: VoiceRuntimeLifecycleTag = isVoiceSessionActive ? .effectivelyUsed : (openJarvis.lifecycleState.isReady ? .operational : .configured)
+
+        let sttSnap = componentStatuses[.stt]
+        let sttEngine = sttSnap?.activeEngineOrModel ?? resolvedPipeline.activeSTTName
+        let sttStatus: VoiceRuntimeLifecycleTag = {
+            if let s = sttSnap?.state {
+                switch s {
+                case .ready: return isVoiceSessionActive ? .effectivelyUsed : .operational
+                case .error, .unavailable: return .unavailable
+                case .initializing: return .configured
+                case .degraded, .idle: return .installed
+                }
+            }
+            return .configured
+        }()
+
+        let llmModel = openJarvis.lastHealth?.model ?? llamaBrainRuntime.loadedModelID ?? llamaBrainRuntime.selectedModelID
+        let llmStatus: VoiceRuntimeLifecycleTag = openJarvis.lifecycleState.isReady
+            ? .operational
+            : (llamaBrainRuntime.isSelectedModelReadyOnDisk ? .installed : .unavailable)
+
+        let ojStatusText = openJarvis.lastHealth.map { "OpenJarvis (pid=\($0.pid) · \($0.toolsCount) tools · \(String(format: "%.0f", $0.rssMB))MB)" } ?? openJarvis.lifecycleState.displayTitle
+        let ojStatusTag: VoiceRuntimeLifecycleTag = openJarvis.lifecycleState.isReady ? .operational : .configured
+
+        let effEngine = inf.actualEngineId != "pending" ? inf.actualEngineId : cfg.engineId.rawValue
+        let effSpeaker = inf.actualSpeakerId != "pending" ? inf.actualSpeakerId : cfg.speakerId
+        let effLang = inf.actualLanguage != "-" ? inf.actualLanguage : cfg.language.rawValue
+        let effVoiceTag: VoiceRuntimeLifecycleTag = {
+            if identityManager.voiceUnavailabilityNotice != nil { return .unavailable }
+            if inf.actualEngineId != "pending" { return .effectivelyUsed }
+            if loaded.isLoaded { return .loaded }
+            if selectActiveTTSProvider().providerID != appleTTS.providerID { return .installed }
+            return .configured
+        }()
+
+        let totalMB = telemetry.totalVoiceStackMemoryMB + (openJarvis.lastHealth?.rssMB ?? 0)
+        let firstAudio = telemetry.firstAudiblePlaybackStats.p50Ms > 0
+            ? telemetry.firstAudiblePlaybackStats.p50Ms
+            : telemetry.ttsFirstAudioStats.p50Ms
+        let interruptLat = telemetry.bargeInAudibleStopStats.p50Ms > 0
+            ? telemetry.bargeInAudibleStopStats.p50Ms
+            : telemetry.bargeInStopStats.p50Ms
+
+        return VoiceRealTimeDiagnosticsSnapshot(
+            conversationEngine: convEngine,
+            conversationStatus: convStatus,
+            audioUnderstandingEngine: sttEngine,
+            audioUnderstandingStatus: sttStatus,
+            reasoningModel: llmModel,
+            reasoningStatus: llmStatus,
+            openJarvisRuntime: ojStatusText,
+            openJarvisStatus: ojStatusTag,
+            requestedVoice: req.summary,
+            configuredVoice: cfg.summary,
+            loadedVoice: loaded.isLoaded ? "\(loaded.engineId) · \(loaded.modelId) (\(loaded.loadedSpeakerCount) spk @ \(loaded.sampleRateHz)Hz)" : "Nenhum peso carregado",
+            effectiveVoiceEngine: effEngine,
+            effectiveVoiceStatus: effVoiceTag,
+            effectiveSpeaker: effSpeaker,
+            effectiveLanguage: effLang,
+            speechToSpeechActive: isNativeS2S,
+            fullDuplexActive: engStats.isRunning && engStats.vpioActive,
+            fallbackActive: inf.fallbackOccurred || (lastSelectedFallbackReason != nil),
+            fallbackReason: lastSelectedFallbackReason ?? inf.note ?? identityManager.divergenceAlert ?? "Nenhum",
+            audioDeviceSummary: "In='\(engStats.inputDeviceName)' -> Out='\(engStats.outputDeviceName)' (VPIO=\(engStats.vpioActive ? "ON" : "OFF"))",
+            sessionID: isVoiceSessionActive ? "sess-\(sessionGenerationID)" : "inativa",
+            turnID: lastTurnIDForDiagnostics,
+            memoryUsageSummary: String(format: "Total %.1f MB (App %.1f + llama %.1f + OpenJarvis %.1f) / %.1f GB", totalMB, res.residentMemoryMB, telemetry.llamaServerMemoryMB, openJarvis.lastHealth?.rssMB ?? 0, res.physicalRAMGB),
+            firstAudioLatencyMs: firstAudio,
+            interruptionLatencyMs: interruptLat
+        )
+    }
+
     public func exportSanitizedDiagnosticsReport() -> String {
         telemetry.refreshResources(llamaServerPID: llamaBrainRuntime.currentProcessID)
         modelAssetManager.refreshStorageInfo()
         let engStats = audioEngine.telemetrySnapshot()
         let hwOutLatency = audioEngine.currentOutputHardwareLatencyMs
         let res = telemetry.resourceSnapshot
+        let rt = realTimeDiagnosticsSnapshot()
         var lines: [String] = []
         lines.append("=== WisdAI Voice Engine Diagnostic Report ===")
         lines.append("Build: \(WisdVoiceBuildInfo.summary) | Commit: \(WisdVoiceBuildInfo.gitCommit)")
         lines.append("Timestamp: \(ISO8601DateFormatter().string(from: Date()))")
+        lines.append("Conversation Engine: \(rt.conversationEngine) [\(rt.conversationStatus.rawValue)]")
+        lines.append("Audio Understanding Engine: \(rt.audioUnderstandingEngine) [\(rt.audioUnderstandingStatus.rawValue)]")
+        lines.append("Reasoning Model: \(rt.reasoningModel) [\(rt.reasoningStatus.rawValue)]")
+        lines.append("OpenJarvis Runtime: \(rt.openJarvisRuntime) [\(rt.openJarvisStatus.rawValue)]")
+        lines.append("RequestedVoice: \(rt.requestedVoice)")
+        lines.append("ConfiguredVoice: \(rt.configuredVoice)")
+        lines.append("LoadedVoice: \(rt.loadedVoice)")
+        lines.append("Effective Voice Engine: \(rt.effectiveVoiceEngine) [\(rt.effectiveVoiceStatus.rawValue)]")
+        lines.append("Effective Speaker: \(rt.effectiveSpeaker)")
+        lines.append("Effective Language: \(rt.effectiveLanguage)")
+        lines.append("Speech-to-Speech Active: \(rt.speechToSpeechActive)")
+        lines.append("Full-Duplex Active: \(rt.fullDuplexActive)")
+        lines.append("Fallback Active: \(rt.fallbackActive)")
+        lines.append("Fallback Reason: \(rt.fallbackReason)")
+        lines.append("Audio Device: \(rt.audioDeviceSummary)")
+        lines.append("Session ID: \(rt.sessionID)")
+        lines.append("Turn ID: \(rt.turnID)")
+        lines.append("Memory Usage: \(rt.memoryUsageSummary)")
+        lines.append(String(format: "First Audio Latency: %.1f ms", rt.firstAudioLatencyMs))
+        lines.append(String(format: "Interruption Latency: %.2f ms", rt.interruptionLatencyMs))
         lines.append("Session State: \(state.rawValue) (\(state.displayTitle)) | SessionActive: \(isVoiceSessionActive) | SessionEpoch: \(sessionGenerationID)")
         lines.append("Active Engines: STT=\(resolvedPipeline.activeSTTName) | LLM=\(openJarvis.lastHealth.map { "OpenJarvis (\($0.model))" } ?? openJarvis.lifecycleState.displayTitle) | TTS=\(resolvedPipeline.activeTTSName)")
         lines.append("AudioEngine Lifecycle: \(engStats.lifecycleState.rawValue) | AudioUnit: \(engStats.audioUnitState)")

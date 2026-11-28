@@ -28,6 +28,7 @@ struct VoiceSmokeTests {
         await testPermanentDiagnosticsReportAndComponentStates()
         await testLocalNaturalSpeechBufferSynthesis()
         await testV6AgenticVoicePipelineContracts()
+        await testP0StrictMaleVoiceSelectionAndRealTimeDiagnostics()
         runPerformanceBenchmarks()
 
         print("VOICE_SMOKE_ALL_PASS")
@@ -1135,5 +1136,102 @@ struct VoiceSmokeTests {
         let strippedOpener = VoicePresentationEngine.stripRepetitiveOpeners("Hmm… Encontrei o arquivo.")
         checkV6(strippedOpener == "Encontrei o arquivo.", "5c strippedOpener='\(strippedOpener)'")
         print("PASS: V6 Agentic Voice Pipeline Contracts (Normalizer, ProjectResolver, Router, EventBus, VoicePresentation)")
+    }
+
+    @MainActor
+    static func testP0StrictMaleVoiceSelectionAndRealTimeDiagnostics() async {
+        func checkP0(_ cond: Bool, _ label: String) {
+            if !cond {
+                print("FAIL_P0_VOICE_AUDIT: \(label)")
+                fflush(stdout)
+                preconditionFailure("FAIL_P0_VOICE_AUDIT: \(label)")
+            }
+        }
+
+        // 1. ResolvePreset must NEVER silently collapse male/ambiguous ids to female f1 / pf_dora
+        checkP0(SupertonicNeuralTTSProvider.resolvePreset(voicePreference: "cedar", requiredGender: .male) == .m4, "supertonic cedar->m4")
+        checkP0(SupertonicNeuralTTSProvider.resolvePreset(voicePreference: "auto", requiredGender: .male) == .m4, "supertonic auto->m4")
+        checkP0(SupertonicNeuralTTSProvider.resolvePreset(voicePreference: "com.apple.voice.compact.pt-BR.Luciana", requiredGender: .male) == .m4, "supertonic luciana+male->m4")
+        checkP0(SupertonicNeuralTTSProvider.resolvePresetStrict(voicePreference: "pf_dora", requiredGender: .male) == nil, "supertonic strict pf_dora+male must be nil")
+
+        let kokCedar = KokoroNeuralTTSProvider.resolvePreset(language: .portugueseBR, voicePreference: "cedar", requiredGender: .male)
+        checkP0(kokCedar == .pmAlex, "kokoro cedar+male->pmAlex (got \(String(describing: kokCedar)))")
+        let kokAuto = KokoroNeuralTTSProvider.resolvePreset(language: .portugueseBR, voicePreference: "auto", requiredGender: .male)
+        checkP0(kokAuto == .pmAlex, "kokoro auto+male->pmAlex (got \(String(describing: kokAuto)))")
+        let kokLuciana = KokoroNeuralTTSProvider.resolvePreset(language: .portugueseBR, voicePreference: "com.apple.voice.compact.pt-BR.Luciana", requiredGender: .male)
+        checkP0(kokLuciana == .pmAlex, "kokoro luciana+male->pmAlex (got \(String(describing: kokLuciana)))")
+
+        // 2. Apple Natural strict male match must block silent female fallback on systems without non-Eloquence PT-BR male voice
+        if !AppleNaturalPCMStreamingTTSProvider.hasInstalledNonEloquenceMaleVoice(for: .portugueseBR) {
+            let strictPick = AppleNaturalPCMStreamingTTSProvider.selectBestNaturalVoice(
+                for: .portugueseBR,
+                preferredIdentifier: "persona:jarvis",
+                strictGenderMatch: true
+            )
+            checkP0(strictPick == nil, "apple pt-BR strict male pick must be nil when only female/Eloquence installed")
+            let apple = AppleNaturalPCMStreamingTTSProvider()
+            var threwMaleUnavailable = false
+            do {
+                try await apple.synthesizeChunk("Teste.", language: .portugueseBR, voicePreference: "persona:jarvis", rate: 1.0) { _, _ in }
+            } catch let err as VoiceGatewayError {
+                if case .maleVoiceUnavailable = err {
+                    threwMaleUnavailable = true
+                }
+            } catch {}
+            checkP0(threwMaleUnavailable, "apple pt-BR male synthesis must throw maleVoiceUnavailable instead of playing female Luciana")
+        }
+
+        // 3. Orchestrator Apple preview with .male must block female fallback and expose compatible male alternatives
+        let savedPreferredVoiceID = UserDefaults.standard.string(forKey: "wisdai.voice.preferredVoiceID")
+        let savedCodexGender = UserDefaults.standard.string(forKey: "wisdcode.voice.gender")
+        let savedCodexVoice = UserDefaults.standard.string(forKey: "wisdcode.voice.codexVoice")
+        let vc = VoiceController()
+        let orch = vc.orchestrator
+        let savedCfg = orch.identityManager.config
+        defer {
+            orch.identityManager.updateConfig(invalidateCache: false) { $0 = savedCfg }
+            orch.identityManager.clearVoiceUnavailabilityNotice()
+            if let v = savedPreferredVoiceID { UserDefaults.standard.set(v, forKey: "wisdai.voice.preferredVoiceID") }
+            else { UserDefaults.standard.removeObject(forKey: "wisdai.voice.preferredVoiceID") }
+            if let v = savedCodexGender { UserDefaults.standard.set(v, forKey: "wisdcode.voice.gender") }
+            else { UserDefaults.standard.removeObject(forKey: "wisdcode.voice.gender") }
+            if let v = savedCodexVoice { UserDefaults.standard.set(v, forKey: "wisdcode.voice.codexVoice") }
+            else { UserDefaults.standard.removeObject(forKey: "wisdcode.voice.codexVoice") }
+        }
+        orch.identityManager.selectPersona(.jarvis)
+        orch.identityManager.updateConfig { cfg in
+            cfg.language = .portugueseBR
+            cfg.vocalGender = .male
+            cfg.engineId = .appleNaturalPCM
+        }
+        if !AppleNaturalPCMStreamingTTSProvider.hasInstalledNonEloquenceMaleVoice(for: .portugueseBR) {
+            let applePreview = await orch.synthesizeAndPreviewVoiceSample(
+                text: "Teste de identidade JARVIS.",
+                ttsEngine: .appleNaturalPCM,
+                kokoroPreset: .pmAlex,
+                language: .portugueseBR,
+                playAudio: false
+            )
+            checkP0(!applePreview.ok, "orchestrator Apple male preview must block female playback in pt-BR")
+            checkP0(!(orch.identityManager.voiceUnavailabilityNotice ?? "").isEmpty, "orchestrator must populate voiceUnavailabilityNotice")
+            checkP0(!orch.identityManager.compatibleMaleAlternatives.isEmpty, "orchestrator must expose compatibleMaleAlternatives")
+        }
+
+        // 4. Apple UI voice pick syncs engineId + speakerId consistently, and restoring JARVIS works without engine restart
+        vc.selectedVoiceID = "com.apple.voice.compact.pt-BR.Luciana"
+        checkP0(orch.identityManager.config.engineId == .appleNaturalPCM, "selectedVoiceID Luciana syncs engineId=.appleNaturalPCM")
+        checkP0(orch.identityManager.config.speakerId == "com.apple.voice.compact.pt-BR.Luciana", "selectedVoiceID Luciana syncs speakerId")
+        checkP0(orch.identityManager.config.vocalGender == .female, "selectedVoiceID Luciana updates vocalGender=.female")
+
+        orch.identityManager.selectPersona(.jarvis)
+        if orch.supertonicTTS.isReadyOnDisk {
+            orch.identityManager.selectSpeaker("supertonic:m4")
+            checkP0(orch.selectActiveTTSProvider().providerID == orch.supertonicTTS.providerID, "JARVIS selects Supertonic-3 when installed")
+            checkP0(orch.effectiveTTSVoicePreference() == "supertonic:m4", "effectiveTTSVoicePreference resolves supertonic:m4")
+        }
+        let rt = orch.realTimeDiagnosticsSnapshot()
+        checkP0(!rt.requestedVoice.isEmpty && !rt.configuredVoice.isEmpty && !rt.loadedVoice.isEmpty, "requested/configured/loaded must be populated")
+        checkP0(!rt.effectiveVoiceEngine.isEmpty && !rt.audioDeviceSummary.isEmpty, "effectiveVoiceEngine & audioDeviceSummary must be populated")
+        print("PASS: P0 Strict Male Voice Selection, Anti-Female-Fallback & Section 19 Diagnostics")
     }
 }
