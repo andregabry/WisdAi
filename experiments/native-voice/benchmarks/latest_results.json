@@ -1,0 +1,328 @@
+{
+  "hardware": {
+    "cpu_brand": "Apple M2",
+    "ram_bytes": 8589934592,
+    "ram_gb": 8.0,
+    "cores_total": 8,
+    "disk_free_gb": 9.99,
+    "macos_version": "27.0.1",
+    "arch": "arm64"
+  },
+  "candidates": [
+    {
+      "candidate_id": "jarvis_baritone_m4",
+      "display_name": "JARVIS Barítono Equilibrado (Supertonic-3 M4)",
+      "engine": "supertonic_3",
+      "speaker_id": "supertonic:m4",
+      "language": "pt-BR",
+      "license": "MIT (modelo) + Apache-2.0 (sherpa-onnx)",
+      "f0_mean_hz": 124.7,
+      "clips": [
+        {
+          "clip": "jarvis_baritone_m4_01_intro.wav",
+          "sample_rate": 44100,
+          "duration_sec": 9.025,
+          "synth_ms": 2414.46,
+          "first_audio_ms": 598.44,
+          "rtf": 0.268,
+          "rms": 0.0576,
+          "peak": 0.3569,
+          "dc_offset": -3e-06,
+          "f0_median_hz": 121.5,
+          "clauses": 2,
+          "flow_steps": 10,
+          "speed": 1.0
+        },
+        {
+          "clip": "jarvis_baritone_m4_02_lateral_brief.wav",
+          "sample_rate": 44100,
+          "duration_sec": 10.856,
+          "synth_ms": 2843.07,
+          "first_audio_ms": 1306.46,
+          "rtf": 0.262,
+          "rms": 0.0595,
+          "peak": 0.3007,
+          "dc_offset": -2e-06,
+          "f0_median_hz": 127.8,
+          "clauses": 2,
+          "flow_steps": 10,
+          "speed": 1.0
+        }
+      ]
+    },
+    {
+      "candidate_id": "jarvis_calm_m3",
+      "display_name": "JARVIS Mentor Sereno (Supertonic-3 M3)",
+      "engine": "supertonic_3",
+      "speaker_id": "supertonic:m3",
+      "language": "pt-BR",
+      "license": "MIT (modelo) + Apache-2.0 (sherpa-onnx)",
+      "f0_mean_hz": 96.5,
+      "clips": [
+        {
+          "clip": "jarvis_calm_m3_01_intro.wav",
+          "sample_rate": 44100,
+          "duration_sec": 8.218,
+          "synth_ms": 1730.35,
+          "first_audio_ms": 478.58,
+          "rtf": 0.211,
+          "rms": 0.0523,
+          "peak": 0.4062,
+          "dc_offset": -2e-06,
+          "f0_median_hz": 96.8,
+          "clauses": 2,
+          "flow_steps": 8,
+          "speed": 0.98
+        },
+        {
+          "clip": "jarvis_calm_m3_02_lateral_brief.wav",
+          "sample_rate": 44100,
+          "duration_sec": 9.828,
+          "synth_ms": 2138.3,
+          "first_audio_ms": 1072.3,
+          "rtf": 0.218,
+          "rms": 0.0538,
+          "peak": 0.3554,
+          "dc_offset": -3e-06,
+          "f0_median_hz": 96.3,
+          "clauses": 2,
+          "flow_steps": 8,
+          "speed": 0.98
+        }
+      ]
+    },
+    {
+      "candidate_id": "jarvis_crisp_m1",
+      "display_name": "JARVIS Assistente Ágil (Supertonic-3 M1)",
+      "engine": "supertonic_3",
+      "speaker_id": "supertonic:m1",
+      "language": "pt-BR",
+      "license": "MIT (modelo) + Apache-2.0 (sherpa-onnx)",
+      "f0_mean_hz": 139.8,
+      "clips": [
+        {
+          "clip": "jarvis_crisp_m1_01_intro.wav",
+          "sample_rate": 44100,
+          "duration_sec": 9.588,
+          "synth_ms": 2396.65,
+          "first_audio_ms": 594.54,
+          "rtf": 0.25,
+          "rms": 0.0476,
+          "peak": 0.3957,
+          "dc_offset": -2e-06,
+          "f0_median_hz": 143.2,
+          "clauses": 2,
+          "flow_steps": 10,
+          "speed": 1.0
+        },
+        {
+          "clip": "jarvis_crisp_m1_02_lateral_brief.wav",
+          "sample_rate": 44100,
+          "duration_sec": 11.624,
+          "synth_ms": 2853.0,
+          "first_audio_ms": 1325.61,
+          "rtf": 0.245,
+          "rms": 0.0495,
+          "peak": 0.5561,
+          "dc_offset": -1e-06,
+          "f0_median_hz": 136.3,
+          "clauses": 2,
+          "flow_steps": 10,
+          "speed": 1.0
+        }
+      ]
+    },
+    {
+      "candidate_id": "jarvis_warm_m5",
+      "display_name": "JARVIS Executivo Maduro (Supertonic-3 M5)",
+      "engine": "supertonic_3",
+      "speaker_id": "supertonic:m5",
+      "language": "pt-BR",
+      "license": "MIT (modelo) + Apache-2.0 (sherpa-onnx)",
+      "f0_mean_hz": 89.8,
+      "clips": [
+        {
+          "clip": "jarvis_warm_m5_01_intro.wav",
+          "sample_rate": 44100,
+          "duration_sec": 9.479,
+          "synth_ms": 2386.88,
+          "first_audio_ms": 587.76,
+          "rtf": 0.252,
+          "rms": 0.0589,
+          "peak": 0.4197,
+          "dc_offset": -3e-06,
+          "f0_median_hz": 90.4,
+          "clauses": 2,
+          "flow_steps": 10,
+          "speed": 1.01
+        },
+        {
+          "clip": "jarvis_warm_m5_02_lateral_brief.wav",
+          "sample_rate": 44100,
+          "duration_sec": 11.488,
+          "synth_ms": 2924.44,
+          "first_audio_ms": 1382.08,
+          "rtf": 0.255,
+          "rms": 0.062,
+          "peak": 0.3512,
+          "dc_offset": -3e-06,
+          "f0_median_hz": 89.2,
+          "clauses": 2,
+          "flow_steps": 10,
+          "speed": 1.01
+        }
+      ]
+    },
+    {
+      "candidate_id": "jarvis_kokoro_alex",
+      "display_name": "JARVIS Alternativo Kokoro (pm_alex)",
+      "engine": "kokoro_82m",
+      "speaker_id": "pm_alex",
+      "language": "pt-BR",
+      "license": "Apache-2.0 (Kokoro-82M int8)",
+      "f0_mean_hz": 134.4,
+      "clips": [
+        {
+          "clip": "jarvis_kokoro_alex_01_intro.wav",
+          "sample_rate": 24000,
+          "duration_sec": 6.87,
+          "synth_ms": 4004.75,
+          "first_audio_ms": 770.73,
+          "rtf": 0.583,
+          "rms": 0.0519,
+          "peak": 0.3854,
+          "dc_offset": 4e-06,
+          "f0_median_hz": 134.1,
+          "clauses": 2,
+          "flow_steps": 0,
+          "speed": 1.02
+        },
+        {
+          "clip": "jarvis_kokoro_alex_02_lateral_brief.wav",
+          "sample_rate": 24000,
+          "duration_sec": 7.65,
+          "synth_ms": 4464.46,
+          "first_audio_ms": 2071.82,
+          "rtf": 0.584,
+          "rms": 0.0543,
+          "peak": 0.4069,
+          "dc_offset": 4e-06,
+          "f0_median_hz": 134.8,
+          "clauses": 2,
+          "flow_steps": 0,
+          "speed": 1.02
+        }
+      ]
+    },
+    {
+      "candidate_id": "jarvis_en_bm_george",
+      "display_name": "JARVIS Referência Britânica EN (Kokoro bm_george)",
+      "engine": "kokoro_82m",
+      "speaker_id": "bm_george",
+      "language": "en",
+      "license": "Apache-2.0 (Kokoro-82M int8)",
+      "f0_mean_hz": 138.7,
+      "clips": [
+        {
+          "clip": "jarvis_en_bm_george_01_ref.wav",
+          "sample_rate": 24000,
+          "duration_sec": 6.886,
+          "synth_ms": 4648.44,
+          "first_audio_ms": 933.59,
+          "rtf": 0.675,
+          "rms": 0.0663,
+          "peak": 0.2793,
+          "dc_offset": 4e-06,
+          "f0_median_hz": 138.7,
+          "clauses": 2,
+          "flow_steps": 0,
+          "speed": 1.0
+        }
+      ]
+    }
+  ],
+  "tts_total_bench_ms": 35139.9,
+  "nextgen_runtime_probes": {
+    "qwen3_tts_1_7b_voicedesign_mlx": {
+      "engine_id": "qwen3_tts_1_7b_voicedesign_mlx",
+      "installed": false,
+      "model_cached": false,
+      "supports_pt_br": true,
+      "estimated_disk_gb": 3.1,
+      "estimated_ram_gb": 8.5,
+      "license_name": "Apache-2.0",
+      "reason_unavailable": "Pacote mlx/mlx-audio não instalado no venv e peso VoiceDesign (~3.1 GB MLX 8-bit / ~2.1 GB 5-bit) requer autorização explícita de download (SSD livre atual: 10.0 GB)."
+    },
+    "chatterbox_multilingual_mlx": {
+      "engine_id": "chatterbox_multilingual_mlx",
+      "installed": false,
+      "model_cached": false,
+      "supports_pt_br": true,
+      "estimated_disk_gb": 2.6,
+      "estimated_ram_gb": 6.5,
+      "license_name": "MIT",
+      "reason_unavailable": "chatterbox/mlx-audio ausente no venv e pesos multilíngues requerem download autorizado (SSD livre: 10.0 GB)."
+    },
+    "kyutai_moshi_mlx_q4": {
+      "engine_id": "kyutai_moshi_mlx_q4",
+      "installed": false,
+      "model_cached": false,
+      "supports_pt_br": false,
+      "estimated_disk_gb": 5.2,
+      "estimated_ram_gb": 12.0,
+      "license_name": "CC-BY-4.0 / Apache-2.0",
+      "reason_unavailable": "moshi_mlx ausente, pesos moshiko-mlx-q4 (~5.2 GB) inviáveis sem mais espaço/RAM em Mac 8 GB e modelo upstream oficial é exclusivamente em inglês (sem PT-BR nativo)."
+    },
+    "nvidia_personaplex_7b": {
+      "engine_id": "nvidia_personaplex_7b",
+      "installed": false,
+      "model_cached": false,
+      "supports_pt_br": false,
+      "estimated_disk_gb": 15.0,
+      "estimated_ram_gb": 16.0,
+      "license_name": "NVIDIA Open Model License (pesos) / MIT (código)",
+      "reason_unavailable": "Exige GPU CUDA ~14-17 GB VRAM (ou quantização pesada), não tem runtime oficial MLX Apple Silicon nem suporte nativo a PT-BR."
+    },
+    "minicpm_o_4_5": {
+      "engine_id": "minicpm_o_4_5",
+      "installed": false,
+      "model_cached": false,
+      "supports_pt_br": false,
+      "estimated_disk_gb": 6.5,
+      "estimated_ram_gb": 16.0,
+      "license_name": "Apache-2.0",
+      "reason_unavailable": "Fala full-duplex Omni-Flow oficial restrita a inglês e chinês; variante MLX 4-bit recomenda >= 16 GB RAM."
+    }
+  },
+  "whisper_stt": {
+    "available": true,
+    "provider_id": "faster_whisper_int8_local",
+    "load_ms": 333.13,
+    "cold_transcribe_ms": 590.15,
+    "warm_transcribe_ms": 435.02,
+    "transcript": "Estou auditando os arquivos do projeto Wisd usando Antigravity Codex."
+  },
+  "llama_qwen3": {
+    "available": true,
+    "engine": "Qwen3-1.7B-Q4_K_M (llama.cpp Metal)",
+    "boot_ms": 6838.3,
+    "llama_rss_mb": 1382.9,
+    "host_rss_mb": 1189.4,
+    "turn1_ttft_ms": 525.5,
+    "turn1_total_ms": 1885.8,
+    "turn1_text": "A auditoria concluída no WisdMeet envolveu o execução de tarefas no código Swift, incluindo o controle da sessão de Meet e o pipeline de áudio. Os símbolos verificados foram MeetSessionCoordinator e JitterBudget, indicando a implementação de funcionalidades relacionadas à sessão de vídeo e ruído.",
+    "turn2_ttft_ms": 185.2,
+    "turn2_total_ms": 954.3,
+    "turn2_text": "A auditoria no WisdMeet envolveu a verificação de funcionalidades relacionadas à sessão de vídeo e ruído, incluindo o controle da sessão e o pipeline de áudio."
+  },
+  "duplex_and_bargein": {
+    "non_blocking_ack_ms": 1132.99,
+    "concurrent_status_while_running_ms": 4404.68,
+    "concurrent_status_saw_active_task": true,
+    "hardware_barge_in_stop_ms": 0.96,
+    "lateral_files_inspected": 12,
+    "lateral_elapsed_ms": 1783.4,
+    "proactive_briefing": "Pronto. Concluí a leitura na branch feature/native-speech-to-speech-jarvis, passando por 12 ficheiros como VoiceOrchestrator.swift, DesktopCodexVoiceWebRTC.swift, DesktopVoice.swift. Os componentes principais ativos ali são WisdVoiceOrbPalette, VoicePresentationMode, VoiceRuntimeLifecycleTag.",
+    "python_rss_mb": 660.0
+  }
+}
