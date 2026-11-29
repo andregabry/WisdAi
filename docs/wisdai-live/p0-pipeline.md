@@ -16,3 +16,9 @@ Nas configurações WisdAI Live, use Testar sessão de voz, Testar saída de áu
 - O worker LFM3, com o Python local do app, reconheceu uma entrada digital PT-BR e produziu resposta incremental. Primeiro bloco de síntese em 175,7–180,5 ms e pico de 1668,1 MB Metal. São medições complementares que excluem dispositivos físicos.
 - DMG, assinatura local e revisão instalada verificados. Sem alteração no layout integrado.
 - A autorização efetiva e o resultado da conversação física exigem uma sessão da nova revisão. Dez turnos, barge-in, tarefa acionada verbalmente, 15 minutos de sessão, saída acústica e latência de ponta a ponta ainda aguardam validação.
+
+## Evidência na instalação
+
+Na sessão instrumentada do build `5cba6bc`, o worker chegou a pronto, o macOS confirmou autorização do microfone, o grafo VPIO iniciou, o app recebeu 55.680 amostras PCM convertidas de 48 kHz para 16 kHz e o LFM3 carregou com 1581 MiB ativos em Metal. A saudação foi enfileirada e chegou ao render do Core Audio 153 ms após o envio do pedido de síntese. A sessão encerrou. O log não registrou detecção de fala nem envio de um turno de usuário nessa sessão.
+
+A revisão `b1871d7` reduz o limiar mínimo do VAD de 0,006 para 0,0015 RMS, reinicia a referência de ruído entre sessões e registra pico e limiar a cada quatro segundos. StateSmoke passou com um sinal de fala sintético mais baixo. Esses resultados localizam o ponto observado e testam a sensibilidade. A confirmação de reconhecimento de voz humana e resposta audível pela revisão nova permanece pendente.
