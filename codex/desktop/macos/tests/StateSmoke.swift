@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 
 @main
 struct StateSmoke {
@@ -279,6 +280,28 @@ struct StateSmoke {
         precondition(firstRead.count == 250 && firstRead.first == 0 && pcmRing.availableSamples == 350)
         writeSamples.withUnsafeBufferPointer { _ = pcmRing.write($0) } // wraps around 1024 capacity cleanly
         precondition(pcmRing.availableSamples == 950)
+
+        let discreteLayout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 7)!
+        let vpioFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channelLayout: discreteLayout)
+        let liveFormat = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        let converter = makeWisdLiveCaptureConverter(from: vpioFormat, to: liveFormat, voiceProcessing: true)!
+        let input = AVAudioPCMBuffer(pcmFormat: vpioFormat, frameCapacity: 1_024)!
+        let output = AVAudioPCMBuffer(pcmFormat: liveFormat, frameCapacity: 400)!
+        input.frameLength = 1_024
+        for channel in 0..<7 {
+            for frame in 0..<1_024 {
+                input.floatChannelData![channel][frame] = channel == 0 ? sinf(Float(frame) * 0.1) * 0.05 : 0
+            }
+        }
+        var supplied = false
+        var conversionError: NSError?
+        converter.convert(to: output, error: &conversionError) { _, status in
+            status.pointee = supplied ? .noDataNow : .haveData
+            defer { supplied = true }
+            return supplied ? nil : input
+        }
+        precondition(converter.channelMap == [0] && conversionError == nil)
+        precondition(output.frameLength > 300 && WisdPCMStatistics.measure(output)!.peak > 0.04)
 
         let vad = WisdLiveTurnDetector(hesitationMs: 120, endOfTurnMs: 240)
         let silentFrame = [Float](repeating: 0.0005, count: 320)

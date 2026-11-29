@@ -42,7 +42,12 @@ build_ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 /usr/libexec/PlistBuddy -c "Add :WisdAIGitCommit string $git_commit" "$app/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Set :WisdAIGitCommit $git_commit" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :WisdAIGitBranch string $git_branch" "$app/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Set :WisdAIGitBranch $git_branch" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :WisdAIBuildTimestamp string $build_ts" "$app/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Set :WisdAIBuildTimestamp $build_ts" "$app/Contents/Info.plist"
-cp "$source_dir/Resources/"* "$app/Contents/Resources/" 2>/dev/null || true
+find "$source_dir/Resources" -maxdepth 1 -type f -exec cp {} "$app/Contents/Resources/" \;
+(
+    cd "$source_dir/Resources/SileroV6.mlpackage"
+    shasum -a 256 -c ../SileroV6.sha256
+)
+xcrun coremlcompiler compile "$source_dir/Resources/SileroV6.mlpackage" "$app/Contents/Resources"
 if [ -d "$source_dir/WisdAILiveRuntime" ]; then
     mkdir -p "$app/Contents/Resources/WisdAILiveRuntime"
     cp "$source_dir/WisdAILiveRuntime/"*.py "$app/Contents/Resources/WisdAILiveRuntime/" 2>/dev/null || true

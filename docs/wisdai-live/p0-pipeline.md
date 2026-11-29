@@ -54,3 +54,13 @@ O P0 segue aberto. Causa raiz, comparação física, latência de ponta a ponta,
 O bundle `e64fefa` foi verificado após a instalação em `/Applications/WisdAI.app`. A imagem `dist/WisdAI-Live-P0-Microfone.dmg` passou na verificação do hdiutil. StateSmoke, RecoverySmoke e uma verificação numérica do medidor passaram. Esta última distinguiu zeros digitais de valores de ordem 10⁻¹², contou NaN e infinito e verificou um buffer estéreo intercalado.
 
 O inventário Core Audio do Mac apontou o microfone interno como entrada padrão, mono a 48 kHz. O dispositivo efetivo do AVAudioEngine será confirmado pelo evento `capture.device` da tentativa física.
+
+## Correção da conversão multicanal e Silero no aplicativo
+
+O laboratório nativo reproduziu o defeito sem o coordenador ou o LFM3. Com VPIO ativo, o tap de 48 kHz apresentou sete canais Float32 com pico de 0,092, enquanto a saída mono de 16 kHz teve pico exatamente zero em 79.993 amostras. O mesmo conversor com mapa explícito do canal 0 produziu pico de 0,101 com VPIO ativo. AUHAL, Audio Queue e o grafo sem VPIO também capturaram sinal físico não nulo na rota de 48 kHz. A primeira execução HAL usou uma rota padrão diferente de 24 kHz e retornou zeros, portanto não serve como comparação direta com a rota de 48 kHz.
+
+O motor agora define explicitamente o mapa de canal na conversão mono do VPIO multicanal. A regressão Swift injeta uma forma de onda no canal 0 de um buffer discreto de sete canais e exige PCM convertido não nulo. Com o motor de produção e o mapa corrigido, o microfone detectou duas frases sintéticas em um teste acústico e o Core Audio renderizou 61.440 amostras de resposta. A confirmação auditiva e os dez turnos do usuário permanecem pendentes.
+
+O Silero v6 usa Core ML em CPU, com janelas de 32 ms, contexto recorrente, histerese e os mecanismos existentes de pre-roll, endpoint e interrupção. A compilação verifica os SHA-256 do modelo MIT e empacota uma cópia local. O modelo Core ML vem da conversão FluidInference fixada em `b419383c55c110e2c9271fa6ee0ea83d03c70d96`. Os dez cenários digitais passaram. Se o Core ML falhar, o log identifica a recuperação para o VAD de energia.
+
+- [Conversão Core ML fixada](https://huggingface.co/FluidInference/silero-vad-coreml/tree/b419383c55c110e2c9271fa6ee0ea83d03c70d96)

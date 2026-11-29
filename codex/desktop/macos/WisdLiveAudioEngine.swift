@@ -1,6 +1,7 @@
 @preconcurrency import AVFoundation
 import Foundation
 import CoreAudio
+import CoreML
 import AudioToolbox
 import os
 
@@ -150,7 +151,8 @@ public final class WisdLiveTurnDetector: @unchecked Sendable {
         frameDurationMs: Int,
         assistantIsSpeaking: Bool,
         assistantPlaybackRMS: Float,
-        vpioEchoCancellationActive: Bool
+        vpioEchoCancellationActive: Bool,
+        speechProbability: Float? = nil
     ) -> WisdLiveTurnSignal {
         guard !samples.isEmpty else { return .silence }
         var sumSq: Float = 0
@@ -173,7 +175,14 @@ public final class WisdLiveTurnDetector: @unchecked Sendable {
             : 0.0
 
         let effectiveThreshold = currentListeningThresholdRMS + echoGuardBoost
-        let looksLikeSpeech = rms > effectiveThreshold && zcr < 0.38
+        let looksLikeSpeech: Bool
+        if let speechProbability {
+            let probabilityThreshold: Float = inUserTurn || consecutiveSpeechMs > 0 ? 0.35 : 0.5
+            looksLikeSpeech = speechProbability >= probabilityThreshold
+                && (!assistantIsSpeaking || vpioEchoCancellationActive || rms > effectiveThreshold)
+        } else {
+            looksLikeSpeech = rms > effectiveThreshold && zcr < 0.38
+        }
 
         if !looksLikeSpeech {
             if !assistantIsSpeaking && !inUserTurn {
@@ -374,6 +383,62 @@ struct WisdPCMStatistics: Sendable {
     }
 }
 
+final class WisdSileroVAD {
+    static let frameSize = 512
+    private static let contextSize = 64
+    private let model: MLModel
+    private let audio: MLMultiArray
+    private var hidden: MLMultiArray
+    private var cell: MLMultiArray
+    private var context = [Float](repeating: 0, count: contextSize)
+
+    init(contentsOf url: URL) throws {
+        let configuration = MLModelConfiguration()
+        configuration.computeUnits = .cpuOnly
+        model = try MLModel(contentsOf: url, configuration: configuration)
+        audio = try MLMultiArray(shape: [1, 576], dataType: .float32)
+        hidden = try MLMultiArray(shape: [1, 128], dataType: .float32)
+        cell = try MLMultiArray(shape: [1, 128], dataType: .float32)
+        reset()
+    }
+
+    func reset() {
+        hidden.dataPointer.assumingMemoryBound(to: Float.self).update(repeating: 0, count: 128)
+        cell.dataPointer.assumingMemoryBound(to: Float.self).update(repeating: 0, count: 128)
+        context = [Float](repeating: 0, count: Self.contextSize)
+    }
+
+    func probability(for frame: [Float]) throws -> Float {
+        precondition(frame.count == Self.frameSize)
+        let values = audio.dataPointer.assumingMemoryBound(to: Float.self)
+        context.withUnsafeBufferPointer { values.update(from: $0.baseAddress!, count: $0.count) }
+        for index in frame.indices { values[Self.contextSize + index] = frame[index].isFinite ? frame[index] : 0 }
+        let input = try MLDictionaryFeatureProvider(dictionary: ["audio_input": audio, "hidden_state": hidden, "cell_state": cell])
+        let output = try model.prediction(from: input)
+        guard let nextHidden = output.featureValue(for: "new_hidden_state")?.multiArrayValue,
+              let nextCell = output.featureValue(for: "new_cell_state")?.multiArrayValue,
+              let probability = output.featureValue(for: "vad_output")?.multiArrayValue?[0].floatValue,
+              probability.isFinite else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        hidden = nextHidden
+        cell = nextCell
+        context = frame.suffix(Self.contextSize).map { $0.isFinite ? $0 : 0 }
+        return probability
+    }
+}
+
+func makeWisdLiveCaptureConverter(from input: AVAudioFormat, to output: AVAudioFormat,
+                                  voiceProcessing: Bool) -> AVAudioConverter? {
+    guard let converter = AVAudioConverter(from: input, to: output) else { return nil }
+    if voiceProcessing, input.channelCount > 1, output.channelCount == 1 {
+        // A VPIO multichannel tap can carry valid speech on channel zero while
+        // the implicit layout conversion emits a completely silent mono stream.
+        converter.channelMap = [0]
+    }
+    return converter
+}
+
 private func audioProperty<T>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
                               initial: T, scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
                               element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> T? {
@@ -422,6 +487,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
 
     private var engine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
+    private var neuralVAD: WisdSileroVAD?
     private var pumpTask: Task<Void, Never>?
     private var configObserver: NSObjectProtocol?
     private var restartAttempts = 0
@@ -439,6 +505,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
     public func setMuted(_ muted: Bool) {
         isMuted = muted
         turnDetector.reset()
+        neuralVAD?.reset()
     }
 
     public func setPlaybackEnabled(_ enabled: Bool) {
@@ -501,6 +568,10 @@ public final class WisdLiveAudioEngine: ObservableObject {
             playbackFrames = 0
             renderedFramesBox.store(0)
             restartAttempts = 0
+            if voiceProcessing == nil, let url = Bundle.main.url(forResource: "SileroV6", withExtension: "mlmodelc") {
+                neuralVAD = try? WisdSileroVAD(contentsOf: url)
+            }
+            onCaptureDiagnostic?("vad.engine", neuralVAD == nil ? "energy" : "silero_coreml_v6")
             startCapturePumpLoop()
             observeConfigurationChanges()
             isRunning = true
@@ -519,6 +590,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
         }
         pumpTask?.cancel()
         pumpTask = nil
+        neuralVAD = nil
         teardownEngine()
         captureRing.clear()
         playbackRing.clear()
@@ -554,6 +626,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
         configObserver = nil
         captureRing.clear()
         turnDetector.reset()
+        neuralVAD?.reset()
         nativeCapturePeak.store(0)
         try configureAndStartEngine(voiceProcessing: false)
         observeConfigurationChanges()
@@ -632,7 +705,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
             throw NSError(domain: "WisdLiveAudioEngine", code: -10876, userInfo: [NSLocalizedDescriptionKey: "Falha ao criar formatos PCM alvo."])
         }
 
-        guard let captureConverter = AVAudioConverter(from: hwInputFormat, to: targetCapFormat) else {
+        guard let captureConverter = makeWisdLiveCaptureConverter(from: hwInputFormat, to: targetCapFormat, voiceProcessing: vpioEnabled) else {
             throw NSError(domain: "WisdLiveAudioEngine", code: -10877,
                           userInfo: [NSLocalizedDescriptionKey: "Não foi possível converter o microfone para PCM mono a 16 kHz."])
         }
@@ -800,6 +873,9 @@ public final class WisdLiveAudioEngine: ObservableObject {
         do {
             guard isRunning, engine === changedEngine else { return }
             try startWithVoiceProcessingFallback()
+            captureRing.clear()
+            turnDetector.reset()
+            neuralVAD?.reset()
             observeConfigurationChanges()
             lastAudioError = nil
         } catch {
@@ -813,7 +889,6 @@ public final class WisdLiveAudioEngine: ObservableObject {
     private func startCapturePumpLoop() {
         pumpTask?.cancel()
         pumpTask = Task { [weak self] in
-            let chunkSize16k = 320 // 20 ms at 16 kHz
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 20_000_000)
                 guard let self, self.isRunning else { break }
@@ -834,6 +909,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
                     self.speakerLevelRMS = playbackRMS
                 }
 
+                let chunkSize16k = self.neuralVAD == nil ? 320 : WisdSileroVAD.frameSize
                 while self.captureRing.availableSamples >= chunkSize16k {
                     let frame = self.captureRing.readArray(maxSamples: chunkSize16k)
                     self.captureFrames += frame.count
@@ -847,18 +923,28 @@ public final class WisdLiveAudioEngine: ObservableObject {
                     self.micLevelRMS = sqrt(sq / Float(max(1, frame.count)))
                     if self.micLevelRMS > 0 { self.hasCaptureSignal = true }
                     self.capturePeakSinceProbe = max(self.capturePeakSinceProbe, self.micLevelRMS)
+                    var speechProbability: Float?
+                    if let neuralVAD = self.neuralVAD {
+                        do {
+                            speechProbability = try neuralVAD.probability(for: frame)
+                        } catch {
+                            self.neuralVAD = nil
+                            self.onCaptureDiagnostic?("vad.engine", "energy_after_silero_error")
+                        }
+                    }
                     let now = CFAbsoluteTimeGetCurrent()
                     if now - self.lastVADProbe >= 1 {
                         self.lastVADProbe = now
                         let stats = WisdPCMStatistics.mono(frame)
-                        self.onCaptureDiagnostic?("capture.vad_input", stats.summary(rate: 16000, channels: 1, pcm: "f32") + ",playback=\(playingNow)")
+                        self.onCaptureDiagnostic?("capture.vad_input", stats.summary(rate: 16000, channels: 1, pcm: "f32") + ",playback=\(playingNow),speech_probability=\(speechProbability.map { String(format: "%.5f", $0) } ?? "unavailable")")
                     }
                     let signal = self.turnDetector.processFrame(
                         frame,
-                        frameDurationMs: 20,
+                        frameDurationMs: chunkSize16k / 16,
                         assistantIsSpeaking: playingNow,
                         assistantPlaybackRMS: playbackRMS,
-                        vpioEchoCancellationActive: self.isVPIOActive
+                        vpioEchoCancellationActive: self.isVPIOActive,
+                        speechProbability: speechProbability
                     )
                     self.onCaptureFrame16k?(frame, signal)
                 }
