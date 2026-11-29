@@ -14,6 +14,7 @@ import re
 import sys
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +72,14 @@ WISDAI_TOOLS_SCHEMA = [
         "function": {
             "name": "query_task_status",
             "description": "Consulta o estado atual de tarefas, aprovações pendentes, erros e testes em execução no WisdAI Core.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_active_project_status",
+            "description": "Consulta o estado registrado do projeto ativo, incluindo branch e tarefas. É uma consulta, sem despacho de tarefas.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -308,6 +317,11 @@ class LiveWorkerState:
         return first_audio_ms
 
 
+def normalized_speech(text: str) -> str:
+    unaccented = unicodedata.normalize("NFKD", text.casefold())
+    return " ".join(re.findall(r"[a-z0-9]+", "".join(c for c in unaccented if not unicodedata.combining(c))))
+
+
 def evaluate_intent_and_reply(
     state: LiveWorkerState,
     req: dict[str, Any],
@@ -316,6 +330,20 @@ def evaluate_intent_and_reply(
     t0: float,
 ) -> None:
     """Evaluate user transcript against WisdAI tools or return a concise spoken reply."""
+    utterance = normalized_speech(transcript)
+    command = re.sub(r"^(?:jarvis|ultron) ", "", utterance)
+    # A recognized microphone check has a factual answer and needs no model call.
+    if command in {"voce esta me ouvindo", "esta me ouvindo", "estas me ouvindo", "me ouve", "voce me ouve"}:
+        emit({"op": "assistant_text", "turn_id": turn_id, "text": "Sim, estou ouvindo. Pode falar."})
+        emit({"op": "intent_complete", "turn_id": turn_id, "has_tools": False})
+        return
+    if command in {"qual e o estado atual do desenvolvimento deste projeto",
+                   "qual e o estado atual deste projeto", "qual e o status do projeto ativo",
+                   "como esta o projeto ativo"}:
+        emit({"op": "tool_calls", "turn_id": turn_id,
+              "calls": [{"name": "query_active_project_status", "arguments": {}}]})
+        emit({"op": "intent_complete", "turn_id": turn_id, "has_tools": True})
+        return
     sys_prompt = (
         f"{req.get('system_prompt', '')}\n\n"
         f"Contexto atual do WisdAI Core:\n{req.get('context_summary', '')}\n\n"
@@ -323,6 +351,7 @@ def evaluate_intent_and_reply(
         "- NUNCA invente nomes de ferramentas (como greeting, reply ou chat). Use APENAS ferramentas da lista fornecida e SOMENTE quando houver pedido explícito de ação.\n"
         "- Se o usuário pedir para verificar, auditar, analisar código, corrigir erro, implementar, rodar testes ou acionar Codex/Antigravity/Claude (ex.: 'verifica o projeto WisdFin e pede ao Antigravity para corrigir o backend'), chame SEMPRE `dispatch_agent_task` (NUNCA `list_projects`).\n"
         "- Use `list_projects` SOMENTE para perguntas de listagem ('quais projetos existem', 'listar projetos').\n"
+        "- Use `query_active_project_status` para perguntas sobre o estado registrado do projeto atual, sem iniciar trabalho.\n"
         "- Use `select_project`, `query_task_status`, `cancel_task`, `list_agents_and_quotas` ou `query_github_issues` apenas quando corresponderem explicitamente ao pedido.\n"
         "- Se for saudação, comentário solto ou conversa sem pedido de ação no projeto, NÃO emita `<tool_call>` e responda naturalmente em 1 a 2 frases curtas em português brasileiro falado."
     )
@@ -338,9 +367,9 @@ def evaluate_intent_and_reply(
     )
     raw_calls = parse_tool_calls(intent_out.text)
     calls = [c for c in raw_calls if c.get("name") in VALID_TOOL_NAMES]
+    reply_text = re.sub(r"<[^>]+>", "", intent_out.text).strip()
 
-    if raw_calls and not calls:
-        # Model emitted an invented non-tool call (e.g., <function=greeting>); re-generate pure conversational reply.
+    if not calls and (raw_calls or normalized_speech(reply_text) == utterance or not reply_text):
         conv_out = state.sts_model.generate(
             messages=[
                 {
@@ -355,6 +384,8 @@ def evaluate_intent_and_reply(
             temperature=float(req.get("temperature", 0.25)),
         )
         reply_text = re.sub(r"<[^>]+>", "", conv_out.text).strip()
+        if normalized_speech(reply_text) == utterance or not reply_text:
+            reply_text = "Ouvi a pergunta, mas não consegui responder. Pode reformular?"
         emit({"op": "assistant_text", "turn_id": turn_id, "text": reply_text})
     elif calls:
         emit(
@@ -366,7 +397,6 @@ def evaluate_intent_and_reply(
             }
         )
     else:
-        reply_text = re.sub(r"<[^>]+>", "", intent_out.text).strip()
         emit({"op": "assistant_text", "turn_id": turn_id, "text": reply_text})
     emit(
         {

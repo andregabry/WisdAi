@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the real local LFM3 worker with cached weights and no microphone."""
 import base64
+from array import array
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,8 @@ import select
 import subprocess
 import sys
 import time
+import tempfile
+import wave
 
 
 def main():
@@ -72,6 +75,55 @@ def main():
                     f"peak Metal {message['peak_metal_mb']:.1f} MB",
                     flush=True,
                 )
+
+            if len(sys.argv) == 3:
+                with tempfile.TemporaryDirectory() as directory:
+                    source = Path(directory) / "question.aiff"
+                    pcm_path = source.with_suffix(".wav")
+                    subprocess.run(
+                        ["/usr/bin/say", "-v", "Luciana", "-o", str(source), "JARVIS, você está me ouvindo?"],
+                        check=True,
+                    )
+                    subprocess.run(
+                        ["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(source), str(pcm_path)],
+                        check=True,
+                    )
+                    with wave.open(str(pcm_path), "rb") as pcm:
+                        assert (pcm.getnchannels(), pcm.getsampwidth(), pcm.getframerate()) == (1, 2, 16000)
+                        samples = array("h", pcm.readframes(pcm.getnframes()))
+                    audio = array("f", (sample / 32768 for sample in samples))
+
+                turn = "ptbr-voice-question"
+                send("process_audio_turn", turn_id=turn, sample_rate=16000, language_name="Portuguese",
+                     pcm_f32_b64=base64.b64encode(audio.tobytes()).decode(),
+                     system_prompt="Você é JARVIS, um assistente de voz. Responda brevemente em português brasileiro.")
+                recognized = receive()
+                assert recognized["op"] == "user_transcript" and "ouvindo" in recognized["text"].lower(), recognized
+                reply = receive()
+                assert reply["op"] == "assistant_text" and reply["text"] == "Sim, estou ouvindo. Pode falar.", reply
+                assert receive()["op"] == "intent_complete"
+                send("speak_clauses", turn_id=turn, clauses=[reply["text"]], language_name="Portuguese")
+                output = array("h")
+                while True:
+                    message = receive()
+                    assert message["turn_id"] == turn, message
+                    if message["op"] == "turn_done":
+                        break
+                    assert message["op"] == "audio_chunk", message
+                    data = array("f", base64.b64decode(message["pcm_f32_b64"], validate=True))
+                    output.extend(int(max(-1, min(1, sample)) * 32767) for sample in data)
+                assert output, "Empty spoken answer"
+                with wave.open(sys.argv[2], "wb") as rendered:
+                    rendered.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+                    rendered.writeframes(output.tobytes())
+                print(f"PASS: {recognized['text']} → {reply['text']}", flush=True)
+                send("process_text_turn", turn_id="project-status",
+                     text="JARVIS, qual é o estado atual do desenvolvimento deste projeto?")
+                routing = receive()
+                assert routing["op"] == "tool_calls" and routing["calls"] == [
+                    {"name": "query_active_project_status", "arguments": {}}
+                ], routing
+                assert receive()["op"] == "intent_complete"
 
             send("shutdown")
             assert receive()["op"] == "bye"

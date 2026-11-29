@@ -616,7 +616,7 @@ struct DesktopSettings: View {
                         .font(.system(size: 15, weight: .semibold))
 
                     Picker("Motor MLX", selection: $liveCoordinator.selectedEngine) {
-                        ForEach(WisdLiveEngineKind.allCases) { eng in
+                        ForEach(WisdLiveEngineKind.allCases.filter { $0.isImplemented || $0 == liveCoordinator.selectedEngine }) { eng in
                             Text(eng.displayName).tag(eng)
                         }
                     }
@@ -654,15 +654,9 @@ struct DesktopSettings: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Privacidade Local-First")
                         .font(.system(size: 15, weight: .semibold))
-                    Toggle("Salvar transcrições recentes localmente", isOn: $liveCoordinator.privacyPolicy.persistTranscripts)
+                    Toggle("Salvar transcrições no chat ativo", isOn: $liveCoordinator.privacyPolicy.persistTranscripts)
                         .toggleStyle(.switch)
-                    Toggle("Guardar clipes de áudio no cache local", isOn: $liveCoordinator.privacyPolicy.persistAudioClips)
-                        .toggleStyle(.switch)
-                    Toggle("Processamento 100% local (nunca enviar áudio à nuvem)", isOn: Binding(
-                        get: { !liveCoordinator.privacyPolicy.allowCloudEscalation },
-                        set: { liveCoordinator.privacyPolicy.allowCloudEscalation = !$0 }
-                    ))
-                    .toggleStyle(.switch)
+                    settingsRow("Áudio", value: "Processado no Mac, sem gravação")
                 }
             }
 
@@ -682,6 +676,11 @@ struct DesktopSettings: View {
                     settingsRow("Memória física / Metal", value: String(format: "%.0f GB RAM · teto Metal %.2f GB (%@)", snap.physicalRAMGB, snap.metalRecommendedWorkingSetGB, snap.tier.rawValue))
                     settingsRow("Memória disponível / Pressão", value: String(format: "%.0f MB livres · %@ · Térmico %@", snap.availableProcessMemoryMB, snap.memoryPressureLevel, snap.thermalLabel))
                     settingsRow("Disco livre", value: String(format: "%.2f GB", snap.freeDiskGB))
+                    settingsRow("Motor", value: liveCoordinator.phase.rawValue)
+                    settingsRow("Pico Metal do motor", value: String(format: "%.0f MB", liveCoordinator.peakMetalMB))
+                    if let detail = liveCoordinator.statusBanner {
+                        settingsRow("Último diagnóstico", value: detail)
+                    }
                 }
             }
         }

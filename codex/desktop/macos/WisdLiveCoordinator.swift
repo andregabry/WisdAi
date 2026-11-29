@@ -42,7 +42,7 @@ public struct WisdLiveToolInvocation: Equatable, Sendable {
 @MainActor
 public final class WisdLiveCoordinator: ObservableObject {
     @Published public var isSessionActive = false
-    @Published public var isOpenDrawer = false
+    @Published public private(set) var isSessionPresented = false
     @Published public private(set) var phase: WisdLiveSessionPhase = .idle
     @Published public private(set) var statusBanner: String?
     @Published public private(set) var hardwareSnapshot: WisdLiveHardwareSnapshot
@@ -93,6 +93,10 @@ public final class WisdLiveCoordinator: ObservableObject {
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var utterancePCMBuffer: [Float] = []
     private var currentTurnID: String?
+    private var sessionStartTask: Task<Void, Never>?
+    private var resourceRecoveryTask: Task<Void, Never>?
+    private var attemptedResourceRecovery = false
+    private var voiceThreadID: String?
     private var eventBusHooked = false
 
     private static let personalityDefaultsKey = "wisdai.live.personalityID"
@@ -183,7 +187,27 @@ public final class WisdLiveCoordinator: ObservableObject {
         compatibilityReports.first(where: { $0.engine == engine })
     }
 
-    public func startLiveSession() async {
+    public func presentSession() {
+        guard !isSessionPresented else { return }
+        isSessionPresented = true
+        attemptedResourceRecovery = false
+        transcript.removeAll()
+        voiceThreadID = workspace?.selected
+        sessionStartTask = Task { await startLiveSession() }
+    }
+
+    public func dismissSession() {
+        isSessionPresented = false
+        sessionStartTask?.cancel()
+        sessionStartTask = nil
+        resourceRecoveryTask?.cancel()
+        resourceRecoveryTask = nil
+        voiceThreadID = nil
+        transcript.removeAll()
+        stopLiveSession()
+    }
+
+    private func startLiveSession() async {
         guard !isSessionActive, phase != .loadingEngine else { return }
         refreshHardwareAndCompatibility()
 
@@ -196,8 +220,7 @@ public final class WisdLiveCoordinator: ObservableObject {
         }
 
         if hardwareSnapshot.shouldPauseHeavyInference {
-            statusBanner = "Memória crítica ou sobrecarga térmica detectada. Sessão não iniciada para preservar o macOS e os agentes."
-            phase = .pausedResourceLimit
+            pauseForResources("Memória ou temperatura crítica informada pelo macOS.")
             return
         }
 
@@ -207,6 +230,11 @@ public final class WisdLiveCoordinator: ObservableObject {
         do {
             try startWorkerProcess()
             let audioStarted = await audioEngine.start()
+            guard !Task.isCancelled, isSessionPresented else {
+                audioEngine.stop()
+                stopWorkerProcess()
+                return
+            }
             guard audioStarted else {
                 stopWorkerProcess()
                 statusBanner = audioEngine.lastAudioError ?? "Erro ao inicializar captura full-duplex."
@@ -214,7 +242,6 @@ public final class WisdLiveCoordinator: ObservableObject {
                 return
             }
             isSessionActive = true
-            isOpenDrawer = true
             sendLoadCommand()
             startTelemetryMonitor()
         } catch {
@@ -299,7 +326,7 @@ public final class WisdLiveCoordinator: ObservableObject {
         phase = .processing
 
         let data = audioToSend.withUnsafeBufferPointer { Data(buffer: $0) }
-        let contextSummary = coreBridge?.buildSelectiveContextSummary() ?? ""
+        let contextSummary = voiceContextSummary()
         let voice = currentVoiceIdentity
         sendWorkerJSON([
             "op": "process_audio_turn",
@@ -335,7 +362,7 @@ public final class WisdLiveCoordinator: ObservableObject {
                 "language_name": selectedLanguage.engineLanguageName,
                 "personality_id": selectedPersonalityID,
                 "system_prompt": currentPersonality.systemInstructions(for: selectedLanguage),
-                "context_summary": coreBridge?.buildSelectiveContextSummary() ?? "",
+                "context_summary": voiceContextSummary(),
                 "temperature": currentPersonality.generationParameters.temperature,
                 "voice_anchor_wav": resolveRepoOrBundleFile(voice.canonicalAnchorRelativePath) ?? "",
                 "voice_anchor_text": voice.canonicalAnchorTranscript,
@@ -441,17 +468,13 @@ public final class WisdLiveCoordinator: ObservableObject {
     }
 
     private func setupMemoryPressureGuard() {
-        let src = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        let src = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical, .normal], queue: .main)
         src.setEventHandler { [weak self] in
             guard let self else { return }
             let event = src.data
             self.refreshHardwareAndCompatibility()
             if event.contains(.critical) && self.isSessionActive {
-                self.statusBanner = "Pressão crítica de memória do macOS detectada; motor local pausado automaticamente."
-                self.sendWorkerJSON(["op": "unload"])
-                self.audioEngine.stop()
-                self.isSessionActive = false
-                self.phase = .pausedResourceLimit
+                self.pauseForResources("Pressão crítica de memória informada pelo macOS.")
             }
         }
         src.resume()
@@ -461,17 +484,42 @@ public final class WisdLiveCoordinator: ObservableObject {
     private func startTelemetryMonitor() {
         telemetryTimer?.cancel()
         telemetryTimer = Task { [weak self] in
+            var criticalSamples = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard let self, self.isSessionActive else { break }
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled, let self, self.isSessionActive else { break }
                 self.refreshHardwareAndCompatibility()
-                if self.hardwareSnapshot.shouldPauseHeavyInference {
-                    self.statusBanner = "Limite térmico ou de memória atingido; descarregando modelo local para proteger os agentes."
-                    self.sendWorkerJSON(["op": "unload"])
-                    self.audioEngine.stop()
-                    self.isSessionActive = false
-                    self.phase = .pausedResourceLimit
+                criticalSamples = self.hardwareSnapshot.shouldPauseHeavyInference ? criticalSamples + 1 : 0
+                if criticalSamples >= 2 {
+                    self.pauseForResources("Pressão crítica de memória ou temperatura confirmada pelo macOS.")
                     break
+                }
+            }
+        }
+    }
+
+    private func pauseForResources(_ reason: String) {
+        stopLiveSession()
+        statusBanner = reason
+        guard isSessionPresented, !attemptedResourceRecovery else {
+            phase = .error
+            return
+        }
+        attemptedResourceRecovery = true
+        phase = .pausedResourceLimit
+        resourceRecoveryTask = Task { [weak self] in
+            var healthySamples = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled, let self, self.isSessionPresented else { return }
+                self.refreshHardwareAndCompatibility()
+                let healthy = self.hardwareSnapshot.memoryPressureLevel == "Normal"
+                    && self.hardwareSnapshot.thermalState != .serious
+                    && self.hardwareSnapshot.thermalState != .critical
+                healthySamples = healthy ? healthySamples + 1 : 0
+                if healthySamples >= 3 {
+                    await self.startLiveSession()
+                    return
                 }
             }
         }
@@ -483,13 +531,26 @@ public final class WisdLiveCoordinator: ObservableObject {
         if transcript.count > 40 {
             transcript.removeFirst(transcript.count - 40)
         }
-        if privacyPolicy.persistTranscripts,
-           let encoded = try? JSONEncoder().encode(Array(transcript.suffix(24))) {
-            UserDefaults.standard.set(encoded, forKey: Self.transcriptDefaultsKey)
+        if privacyPolicy.persistTranscripts, taskState == nil,
+           let workspace, let voiceThreadID, workspace.selected == voiceThreadID,
+           !workspace.temporaryChat {
+            workspace.messages.append(Message(id: item.id, author: role, text: text))
+            workspace.persistCurrentMessages()
         }
     }
 
     // MARK: - Python MLX Worker Process
+
+    private func voiceContextSummary() -> String {
+        let core = coreBridge?.buildSelectiveContextSummary() ?? ""
+        guard !privacyPolicy.persistTranscripts || voiceThreadID == nil || workspace?.temporaryChat == true else {
+            return core
+        }
+        let turns = transcript.filter { $0.taskState == nil }.suffix(6).map {
+            "\($0.role): \($0.text.prefix(140))"
+        }
+        return ([core] + turns).joined(separator: "\n")
+    }
 
     private func startWorkerProcess() throws {
         stopWorkerProcess()
@@ -621,6 +682,7 @@ public final class WisdLiveCoordinator: ObservableObject {
             }
         case "error":
             if let err = msg["error"] as? String {
+                stopLiveSession()
                 statusBanner = err
                 phase = .error
             }
@@ -652,6 +714,8 @@ public final class WisdLiveCoordinator: ObservableObject {
                 result = bridge.selectProject(query: (args["project_name"] as? String) ?? "")
             case "query_task_status":
                 result = bridge.queryTasksStatusSummary()
+            case "query_active_project_status":
+                result = bridge.queryActiveProjectStatus()
             case "cancel_task":
                 result = bridge.cancelActiveTask()
             case "list_agents_and_quotas":

@@ -360,6 +360,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
         lastAudioError = nil
 
         let authorized = await requestMicrophonePermissionIfNeeded()
+        guard !Task.isCancelled else { return false }
         guard authorized else {
             lastAudioError = "Permissão de microfone negada no macOS. Autorize em Ajustes do Sistema > Privacidade e Segurança > Microfone."
             return false

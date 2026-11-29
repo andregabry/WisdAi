@@ -49,6 +49,10 @@ public enum WisdLiveEngineKind: String, Codable, CaseIterable, Identifiable, Sen
 
     public var id: String { rawValue }
 
+    public var isImplemented: Bool {
+        self == .lfm3AudioMLX4Bit || self == .lfm3PlusJarvisCloneMLX
+    }
+
     public var displayName: String {
         switch self {
         case .lfm3AudioMLX4Bit: return "LFM3-Audio-2B (MLX 4-bit)"
@@ -172,7 +176,13 @@ public struct WisdLiveHardwareSnapshot: Equatable, Sendable {
     }
 
     public var shouldPauseHeavyInference: Bool {
-        thermalState == .critical || memoryPressureLevel == "Crítica" || availableProcessMemoryMB < 384
+        Self.shouldPauseHeavyInference(thermalState: thermalState, memoryPressureLevel: memoryPressureLevel)
+    }
+
+    static func shouldPauseHeavyInference(
+        thermalState: ProcessInfo.ThermalState, memoryPressureLevel: String
+    ) -> Bool {
+        thermalState == .critical || memoryPressureLevel == "Crítica"
     }
 
     public var safeMetalBudgetGB: Double {
@@ -203,12 +213,12 @@ public enum WisdLiveHardwareInspector {
         let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
 
         let pressure: String
-        if kernelPressure >= 4 || (procAvailableMB < 450 && vm.compressedMB > ramGB * 512.0) {
+        if kernelPressure == 4 {
             pressure = "Crítica"
-        } else if kernelPressure == 2 || procAvailableMB < 1400 || vm.compressedMB > ramGB * 300.0 {
+        } else if kernelPressure == 2 {
             pressure = "Moderada"
         } else {
-            pressure = "Normal"
+            pressure = kernelPressure == 1 ? "Normal" : "Indisponível"
         }
 
         return WisdLiveHardwareSnapshot(
@@ -237,6 +247,12 @@ public enum WisdLiveHardwareInspector {
         languageCode: String,
         snapshot: WisdLiveHardwareSnapshot
     ) -> WisdLiveEngineCompatibilityReport {
+        if !engine.isImplemented {
+            return WisdLiveEngineCompatibilityReport(engine: engine, state: .incompatible(
+                reason: "Este motor ainda não está integrado ao WisdAI Live.",
+                alternatives: compatibleAlternatives(for: languageCode, snapshot: snapshot)
+            ))
+        }
         if languageCode.lowercased().hasPrefix("pt") && !engine.supportsPortugueseBR {
             return WisdLiveEngineCompatibilityReport(
                 engine: engine,
@@ -286,19 +302,12 @@ public enum WisdLiveHardwareInspector {
             let langOK = !languageCode.lowercased().hasPrefix("pt") || candidate.supportsPortugueseBR
             let memOK = snapshot.physicalRAMGB + 0.5 >= candidate.minimumSystemRAMGB &&
                 candidate.requiredMetalWorkingSetGB <= snapshot.metalRecommendedWorkingSetGB * 0.98
-            return langOK && memOK
+            return candidate.isImplemented && langOK && memOK
         }
     }
 
     public static func recommendedDefaultEngine(for languageCode: String, snapshot: WisdLiveHardwareSnapshot) -> WisdLiveEngineKind {
-        let alternatives = compatibleAlternatives(for: languageCode, snapshot: snapshot)
-        if snapshot.tier != .lightweight, alternatives.contains(.haruFullDuplexMLX8Bit) {
-            return .haruFullDuplexMLX8Bit
-        }
-        if alternatives.contains(.lfm3PlusJarvisCloneMLX) && snapshot.freeDiskGB > 5.0 {
-            return .lfm3PlusJarvisCloneMLX
-        }
-        return alternatives.first ?? .lfm3AudioMLX4Bit
+        .lfm3AudioMLX4Bit
     }
 
     private static func sysctlString(_ name: String) -> String? {

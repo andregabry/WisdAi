@@ -260,6 +260,12 @@ struct StateSmoke {
 
         let hwSnap = WisdLiveHardwareInspector.captureSnapshot()
         precondition(!hwSnap.chipName.isEmpty && hwSnap.physicalRAMGB > 0)
+        precondition(!WisdLiveHardwareSnapshot.shouldPauseHeavyInference(thermalState: .nominal, memoryPressureLevel: "Normal"))
+        precondition(!WisdLiveHardwareSnapshot.shouldPauseHeavyInference(thermalState: .serious, memoryPressureLevel: "Moderada"))
+        precondition(!WisdLiveHardwareSnapshot.shouldPauseHeavyInference(thermalState: .nominal, memoryPressureLevel: "Indisponível"))
+        precondition(WisdLiveHardwareSnapshot.shouldPauseHeavyInference(thermalState: .critical, memoryPressureLevel: "Normal"))
+        precondition(WisdLiveHardwareSnapshot.shouldPauseHeavyInference(thermalState: .nominal, memoryPressureLevel: "Crítica"))
+        precondition(WisdLiveHardwareInspector.recommendedDefaultEngine(for: "pt-BR", snapshot: hwSnap) == .lfm3AudioMLX4Bit)
         let personaCompat = WisdLiveHardwareInspector.evaluateCompatibility(for: .personaPlexMLX8Bit, languageCode: "pt-BR", snapshot: hwSnap)
         precondition(!personaCompat.isRunnable)
         let lfm3Compat = WisdLiveHardwareInspector.evaluateCompatibility(for: .lfm3AudioMLX4Bit, languageCode: "pt-BR", snapshot: hwSnap)
@@ -309,6 +315,8 @@ struct StateSmoke {
         let statusRes = bridge.queryTasksStatusSummary()
         precondition(statusRes.state == .completed)
         let ctxSummary = bridge.buildSelectiveContextSummary()
+        let projectStatus = bridge.queryActiveProjectStatus()
+        precondition(projectStatus.state == .completed && projectStatus.projectName == selProjRes.projectName)
         precondition(ctxSummary.contains("WisdFin"))
 
         precondition(WisdLivePersonalityProfile.jarvis.defaultVoiceID != WisdLivePersonalityProfile.ultron.defaultVoiceID)

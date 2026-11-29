@@ -199,7 +199,7 @@ public final class WisdLiveCoreBridge {
         }
 
         let recent = workspace.messages
-            .filter { $0.kind == .text && ($0.author == "Você" || $0.author == "WisdAI" || $0.author == "Sistema") }
+            .filter { $0.kind == .text && ["Você", "WisdAI", "Sistema", "JARVIS", "ULTRON"].contains($0.author) }
             .suffix(maxMessages)
             .map { msg -> String in
                 let snippet = String(msg.text.replacingOccurrences(of: "\n", with: " ").prefix(140))
@@ -412,6 +412,35 @@ public final class WisdLiveCoreBridge {
             projectName: latest.projectName,
             agentName: latest.agentName,
             details: latest.currentDetail ?? latest.errorDetail
+        )
+    }
+
+    public func queryActiveProjectStatus() -> WisdLiveCoreToolResult {
+        let project = workspace.resolvedProjectContext
+        guard project.hasValidWorkspaceDirectory, let directory = project.absoluteDirectoryPath else {
+            return WisdLiveCoreToolResult(
+                state: .failed, spokenSummary: "Nenhum projeto acessível está selecionado.",
+                conversationID: workspace.selected, projectName: nil, agentName: nil, details: nil
+            )
+        }
+        let name = activeProjectDisplayName() ?? "atual"
+        var summary = "O projeto ativo é \(name)."
+        if let branch = project.gitBranch, let status = project.gitWorkingTreeStatus {
+            summary += " Na última leitura do Git, a branch era \(branch) e o estado do diretório era \(status)."
+        }
+        let latest = workspace.executionEventBus.snapshotsByConversation.values
+            .filter { $0.workingDirectory == directory }
+            .max(by: { $0.lastEventAt < $1.lastEventAt })
+        if let latest {
+            let state = WisdLiveTaskLifecycleState.fromSnapshot(latest)
+            let tests = latest.testsRun.filter(\.finished).count
+            summary += " A última tarefa com \(latest.agentName) está com estado \(state.rawValue.lowercased()), com \(tests) testes registrados."
+        } else {
+            summary += " Ainda não há tarefas registradas para este projeto nesta sessão."
+        }
+        return WisdLiveCoreToolResult(
+            state: .completed, spokenSummary: summary, conversationID: workspace.selected,
+            projectName: name, agentName: latest?.agentName, details: nil
         )
     }
 

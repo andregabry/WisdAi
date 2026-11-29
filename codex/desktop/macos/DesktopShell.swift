@@ -94,7 +94,6 @@ struct DesktopView: View {
     @State private var inspectorTab: InspectorTab = .browser
     @AppStorage("wisdcode.sidebarWidth") private var sidebarWidth: Double = 288
     @AppStorage("wisdcode.inspectorWidth") private var inspectorWidth: Double = 460
-    @AppStorage("wisdcode.liveDrawerWidth") private var liveDrawerWidth: Double = 390
     @StateObject private var inspectorBrowser = AgentBrowserState()
     @StateObject private var inspectorTerminal = AgentTerminalManager()
     @State private var showProjectModal = false
@@ -129,20 +128,16 @@ struct DesktopView: View {
                 GeometryReader { geo in
                     let totalWidth = max(620.0, Double(geo.size.width))
                     let showLeftSidebar = (page == .chat && showSidebar)
-                    let showLiveDrawer = liveCoordinator.isOpenDrawer
-                    let handlesWidth = (showLeftSidebar ? 6.0 : 0.0) + (showInspector ? 6.0 : 0.0) + (showLiveDrawer ? 6.0 : 0.0)
+                    let handlesWidth = (showLeftSidebar ? 6.0 : 0.0) + (showInspector ? 6.0 : 0.0)
                     let minSidebar: Double = 200.0
                     let minInspector: Double = 280.0
-                    let minLive: Double = 340.0
                     let usableWidth = max(320.0, totalWidth - handlesWidth)
-                    let reservedSide = (showLeftSidebar ? minSidebar : 0.0) + (showInspector ? minInspector : 0.0) + (showLiveDrawer ? minLive : 0.0)
+                    let reservedSide = (showLeftSidebar ? minSidebar : 0.0) + (showInspector ? minInspector : 0.0)
                     let minCenter: Double = min(460.0, max(280.0, usableWidth - reservedSide))
 
-                    let maxLive = max(minLive, min(560.0, usableWidth - minCenter - (showLeftSidebar ? minSidebar : 0.0) - (showInspector ? minInspector : 0.0)))
-                    let activeLiveWidth = showLiveDrawer ? min(maxLive, max(minLive, liveDrawerWidth)) : 0.0
-                    let maxInspector = max(minInspector, min(880.0, usableWidth - minCenter - activeLiveWidth - (showLeftSidebar ? minSidebar : 0.0)))
+                    let maxInspector = max(minInspector, min(880.0, usableWidth - minCenter - (showLeftSidebar ? minSidebar : 0.0)))
                     let activeInspectorWidth = showInspector ? min(maxInspector, max(minInspector, inspectorWidth)) : 0.0
-                    let maxSidebar = max(minSidebar, min(460.0, usableWidth - minCenter - activeInspectorWidth - activeLiveWidth))
+                    let maxSidebar = max(minSidebar, min(460.0, usableWidth - minCenter - activeInspectorWidth))
                     let activeSidebarWidth = showLeftSidebar ? min(maxSidebar, max(minSidebar, sidebarWidth)) : 0.0
 
                     HStack(spacing: 0) {
@@ -202,28 +197,9 @@ struct DesktopView: View {
                             .zIndex(2)
                         }
 
-                        if showLiveDrawer {
-                            WisdSplitHandle(
-                                width: $liveDrawerWidth,
-                                minWidth: minLive,
-                                maxWidth: maxLive,
-                                defaultWidth: 390,
-                                invertDelta: true
-                            )
-                            .zIndex(5)
-                            WisdLiveDrawerView(
-                                coordinator: liveCoordinator,
-                                workspace: workspace,
-                                isPresented: $liveCoordinator.isOpenDrawer,
-                                width: CGFloat(activeLiveWidth)
-                            )
-                            .transition(.move(edge: .trailing).combined(with: .opacity))
-                            .zIndex(3)
-                        }
                     }
                     .animation(.easeInOut(duration: 0.18), value: showInspector)
                     .animation(.easeInOut(duration: 0.18), value: showSidebar)
-                    .animation(.easeInOut(duration: 0.18), value: liveCoordinator.isOpenDrawer)
                 }
                 .background(DesktopStyle.canvas)
                 .clipShape(RoundedRectangle(cornerRadius: 16))
@@ -244,9 +220,7 @@ struct DesktopView: View {
                         .keyboardShortcut("b", modifiers: [.command, .option])
 
                         Button("") {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                liveCoordinator.isOpenDrawer.toggle()
-                            }
+                            liveCoordinator.presentSession()
                         }
                         .keyboardShortcut("l", modifiers: [.command, .option])
                     }
@@ -256,6 +230,13 @@ struct DesktopView: View {
             }
             .padding(.bottom, 2).padding(.trailing, 2)
         }
+        .overlay {
+            if liveCoordinator.isSessionPresented {
+                WisdLiveImmersiveView(coordinator: liveCoordinator, audio: liveCoordinator.audioEngine)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.22), value: liveCoordinator.isSessionPresented)
         .background(DesktopStyle.rail)
         .foregroundStyle(DesktopStyle.ink)
         .font(.system(size: 14))
@@ -820,16 +801,14 @@ struct DesktopView: View {
 
                     // Botão WisdAI Live (Voz Conversacional MLX Local)
                     Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            liveCoordinator.isOpenDrawer.toggle()
-                        }
+                        liveCoordinator.presentSession()
                     } label: {
                         ZStack(alignment: .topTrailing) {
                             Image(systemName: liveCoordinator.isSessionActive ? "waveform.circle.fill" : "waveform.circle")
                                 .font(.system(size: 15))
-                                .foregroundStyle(liveCoordinator.isSessionActive ? WisdTheme.success : (liveCoordinator.isOpenDrawer ? WisdTheme.iconAccent : DesktopStyle.muted))
+                                .foregroundStyle(liveCoordinator.isSessionActive ? WisdTheme.success : (liveCoordinator.isSessionPresented ? WisdTheme.iconAccent : DesktopStyle.muted))
                                 .frame(width: 32, height: 32)
-                                .background(liveCoordinator.isOpenDrawer ? WisdTheme.accent.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                                .background(liveCoordinator.isSessionPresented ? WisdTheme.accent.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
                             if liveCoordinator.isSessionActive {
                                 Circle()
                                     .fill(WisdTheme.success)
@@ -1166,12 +1145,7 @@ struct DesktopView: View {
                 // Botão de Enviar Mensagem / Parar geração / Intervir + Acesso rápido WisdAI Live
                 HStack(spacing: 6) {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            liveCoordinator.isOpenDrawer = true
-                        }
-                        if !liveCoordinator.isSessionActive {
-                            Task { await liveCoordinator.startLiveSession() }
-                        }
+                        liveCoordinator.presentSession()
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "waveform")
