@@ -302,6 +302,13 @@ struct StateSmoke {
         }
         precondition(converter.channelMap == [0] && conversionError == nil)
         precondition(output.frameLength > 300 && WisdPCMStatistics.measure(output)!.peak > 0.04)
+        precondition(WisdPCMStatistics.activeFloatChannel(input, preferred: 0) == 0)
+        precondition(WisdPCMStatistics.activeFloatChannel(input, preferred: 3) == 0)
+        for frame in 0..<1_024 {
+            input.floatChannelData![0][frame] = 0
+            input.floatChannelData![5][frame] = 0.02
+        }
+        precondition(WisdPCMStatistics.activeFloatChannel(input, preferred: 0) == 5)
 
         let vad = WisdLiveTurnDetector(hesitationMs: 120, endOfTurnMs: 240)
         let silentFrame = [Float](repeating: 0.0005, count: 320)

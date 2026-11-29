@@ -60,6 +60,10 @@ public final class WisdLiveCoordinator: ObservableObject {
     @Published public private(set) var pipelineEvents: [String] = []
     private var pipelineSessionID = UUID()
     private var detectedSpeech = false
+    private var lastVoicedSample = 0
+    private var lastVoicedAt: UInt64?
+    private var renderedUtteranceEndedAt: UInt64?
+    private var pendingTaskAnnouncements: [String] = []
     private var preRollPCM: [Float] = []
     private var probedPlainInput = false
     private var discardedCaptureFrames = 0
@@ -296,6 +300,9 @@ public final class WisdLiveCoordinator: ObservableObject {
         stopMicrophoneTest()
         pipelineSessionID = UUID()
         pipelineEvents.removeAll()
+        pendingTaskAnnouncements.removeAll()
+        lastVoicedAt = nil
+        lastVoicedSample = 0
         audioEngine.onCaptureDiagnostic = { [weak self] step, detail in self?.recordPipeline(step, result: detail) }
         detectedSpeech = false
         preRollPCM.removeAll()
@@ -380,6 +387,10 @@ public final class WisdLiveCoordinator: ObservableObject {
         stopWorkerProcess()
         utterancePCMBuffer.removeAll()
         preRollPCM.removeAll()
+        detectedSpeech = false
+        lastVoicedSample = 0
+        lastVoicedAt = nil
+        pendingTaskAnnouncements.removeAll()
         isSessionActive = false
         phase = .idle
     }
@@ -392,6 +403,7 @@ public final class WisdLiveCoordinator: ObservableObject {
     public func submitSimulatedUtteranceText(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        synchronizeVoiceThread()
         appendTranscript(role: "Você", text: trimmed)
         Task { await handleUserUtteranceText(trimmed) }
     }
@@ -451,6 +463,10 @@ public final class WisdLiveCoordinator: ObservableObject {
                     self.preRollPCM.removeAll(keepingCapacity: true)
                 }
                 self.utterancePCMBuffer.append(contentsOf: frame)
+                if case .speechOngoing = signal {
+                    self.lastVoicedSample = self.utterancePCMBuffer.count
+                    self.lastVoicedAt = DispatchTime.now().uptimeNanoseconds
+                }
                 if self.utterancePCMBuffer.count >= 30 * Int(WisdLiveAudioEngine.captureSampleRate) {
                     self.recordPipeline("vad.endpoint", result: "reason=buffer_limit")
                     self.flushUtteranceToWorker()
@@ -463,6 +479,8 @@ public final class WisdLiveCoordinator: ObservableObject {
                     self.recordPipeline("vad.discarded_short_turn")
                 }
                 self.detectedSpeech = false
+                self.lastVoicedSample = 0
+                self.lastVoicedAt = nil
                 self.discardedCaptureFrames += self.utterancePCMBuffer.count
                 self.utterancePCMBuffer.removeAll(keepingCapacity: true)
             case .silence:
@@ -488,12 +506,18 @@ public final class WisdLiveCoordinator: ObservableObject {
                 self.lastEndOfSpeechToRenderMs = elapsed
                 self.recordPipeline("response.latency", result: String(format: "submit_to_render_ms=%.0f", elapsed))
                 self.submittedAudioAt = nil
+                if let end = self.renderedUtteranceEndedAt {
+                    let fullLatency = Double(DispatchTime.now().uptimeNanoseconds - end) / 1_000_000
+                    self.recordPipeline("response.endpoint_latency", result: String(format: "last_voice_frame_to_render_ms=%.0f", fullLatency))
+                    self.renderedUtteranceEndedAt = nil
+                }
             }
             self.phase = .speaking
         }
         audioEngine.onPlaybackDrained = { [weak self] in
             guard let self, self.isSessionActive, self.phase == .speaking else { return }
             self.phase = self.synthesisFinished ? .listening : .processing
+            self.deliverPendingTaskAnnouncement()
         }
         audioEngine.onRouteFailure = { [weak self] detail in self?.failSession(detail) }
     }
@@ -503,6 +527,8 @@ public final class WisdLiveCoordinator: ObservableObject {
         audioEngine.setMuted(muted)
         if muted {
             detectedSpeech = false
+            lastVoicedAt = nil
+            lastVoicedSample = 0
             utterancePCMBuffer.removeAll(keepingCapacity: true)
             preRollPCM.removeAll(keepingCapacity: true)
         }
@@ -515,6 +541,10 @@ public final class WisdLiveCoordinator: ObservableObject {
         if utterancePCMBuffer.isEmpty { utterancePCMBuffer.append(contentsOf: preRollPCM) }
         preRollPCM.removeAll(keepingCapacity: true)
         utterancePCMBuffer.append(contentsOf: initialFrame)
+        detectedSpeech = true
+        lastVoicedSample = utterancePCMBuffer.count
+        lastVoicedAt = DispatchTime.now().uptimeNanoseconds
+        recordPipeline("playback.barge_stop", result: String(format: "buffer_cancel_ms=%.3f", cancelMs))
         phase = .interrupted
         statusBanner = String(format: "Interrupção detectada (%.1f ms)", cancelMs)
     }
@@ -523,6 +553,7 @@ public final class WisdLiveCoordinator: ObservableObject {
         responseTimeout?.cancel()
         responseTimeout = nil
         submittedAudioAt = nil
+        renderedUtteranceEndedAt = nil
         guard let turnID = currentTurnID else { return }
         currentTurnID = nil
         sendWorkerJSON(["op": "cancel", "turn_id": turnID])
@@ -539,10 +570,18 @@ public final class WisdLiveCoordinator: ObservableObject {
 
     private func flushUtteranceToWorker() {
         guard !utterancePCMBuffer.isEmpty else { return }
-        let audioToSend = utterancePCMBuffer
+        // Keep a short tail for final consonants and discard only the endpoint wait.
+        let retainedSamples = lastVoicedSample > 0 ? min(utterancePCMBuffer.count, lastVoicedSample + 2_560) : utterancePCMBuffer.count
+        let audioToSend = Array(utterancePCMBuffer.prefix(retainedSamples))
+        let tailDiscarded = utterancePCMBuffer.count - retainedSamples
+        let utteranceEndedAt = lastVoicedAt
+        lastVoicedAt = nil
+        lastVoicedSample = 0
         utterancePCMBuffer.removeAll(keepingCapacity: true)
 
+        synchronizeVoiceThread()
         cancelActiveGeneration()
+        renderedUtteranceEndedAt = utteranceEndedAt
         let turnID = UUID().uuidString
         currentTurnID = turnID
         submittedAudioAt = DispatchTime.now().uptimeNanoseconds
@@ -555,7 +594,10 @@ public final class WisdLiveCoordinator: ObservableObject {
         watchResponse(turnID)
 
         let data = audioToSend.withUnsafeBufferPointer { Data(buffer: $0) }
+        let contextStart = DispatchTime.now().uptimeNanoseconds
         let contextSummary = voiceContextSummary()
+        let contextMs = Double(DispatchTime.now().uptimeNanoseconds - contextStart) / 1_000_000
+        recordPipeline("turn.prepared", result: String(format: "context_ms=%.3f,trimmed_tail_samples=%d", contextMs, tailDiscarded))
         let voice = currentVoiceIdentity
         sendWorkerJSON([
             "op": "process_audio_turn",
@@ -576,6 +618,7 @@ public final class WisdLiveCoordinator: ObservableObject {
     private func handleUserUtteranceText(_ text: String) async {
         // Unified routing: use the active local MLX model when running, or explicit Core Bridge dispatch offline.
         guard phase != .loadingEngine else { return }
+        synchronizeVoiceThread()
         cancelActiveGeneration()
         let turnID = UUID().uuidString
         currentTurnID = turnID
@@ -655,12 +698,26 @@ public final class WisdLiveCoordinator: ObservableObject {
             "engine": selectedEngine.rawValue,
             "clauses": clauses,
             "language_name": selectedLanguage.engineLanguageName,
-            "gender": "male",
+            "gender": voice.gender,
+            "personality_id": selectedPersonalityID,
             "audio_temperature": currentPersonality.generationParameters.audioTemperature,
             "repetition_penalty": currentPersonality.generationParameters.repetitionPenalty,
             "voice_anchor_wav": resolveRepoOrBundleFile(voice.canonicalAnchorRelativePath) ?? "",
             "voice_anchor_text": voice.canonicalAnchorTranscript,
         ])
+    }
+
+    private func queueTaskAnnouncement(_ message: String) {
+        guard isSessionActive else { return }
+        if pendingTaskAnnouncements.count == 10 { pendingTaskAnnouncements.removeFirst() }
+        pendingTaskAnnouncements.append(message)
+        deliverPendingTaskAnnouncement()
+    }
+
+    private func deliverPendingTaskAnnouncement() {
+        guard isSessionActive, phase == .listening, !detectedSpeech,
+              !pendingTaskAnnouncements.isEmpty else { return }
+        speakText(pendingTaskAnnouncements.removeFirst(), turnID: UUID().uuidString)
     }
 
     private func attachCoreEventObserver(workspace: Workspace) {
@@ -674,23 +731,17 @@ public final class WisdLiveCoordinator: ObservableObject {
                 let lifeState = WisdLiveTaskLifecycleState.fromSnapshot(snap)
                 switch event.kind {
                 case .approvalRequired:
-                    let msg = "Atenção: aprovação manual pendente para \(snap.projectName ?? "o projeto") — \(event.detail ?? event.title)."
+                    let msg = "Atenção: aprovação manual pendente para \(snap.projectName ?? "o projeto")."
                     self.appendTranscript(role: self.currentPersonality.name, text: msg, taskState: lifeState)
-                    if self.isSessionActive && self.phase == .listening {
-                        self.speakText(msg, turnID: UUID().uuidString)
-                    }
+                    self.queueTaskAnnouncement(msg)
                 case .taskCompleted:
                     let msg = "Tarefa concluída em \(snap.projectName ?? "projeto") com \(snap.agentName). \(snap.filesModified.count) arquivos modificados."
                     self.appendTranscript(role: self.currentPersonality.name, text: msg, taskState: lifeState)
-                    if self.isSessionActive && self.phase == .listening {
-                        self.speakText(msg, turnID: UUID().uuidString)
-                    }
+                    self.queueTaskAnnouncement(msg)
                 case .taskFailed, .taskBlocked:
-                    let msg = "A tarefa em \(snap.projectName ?? "projeto") falhou: \(event.detail ?? snap.errorDetail ?? "verifique o registro")."
+                    let msg = "A tarefa em \(snap.projectName ?? "projeto") foi interrompida. Os detalhes estão no histórico da tarefa."
                     self.appendTranscript(role: self.currentPersonality.name, text: msg, taskState: lifeState)
-                    if self.isSessionActive && self.phase == .listening {
-                        self.speakText(msg, turnID: UUID().uuidString)
-                    }
+                    self.queueTaskAnnouncement(msg)
                 default:
                     break
                 }
@@ -722,6 +773,7 @@ public final class WisdLiveCoordinator: ObservableObject {
                 guard !Task.isCancelled, let self, self.isSessionActive else { break }
                 self.refreshHardwareAndCompatibility()
                 self.markListeningWhenReady()
+                self.deliverPendingTaskAnnouncement()
                 levelSamples += 1
                 if levelSamples.isMultiple(of: 2) {
                     let peak = self.audioEngine.takeCapturePeakRMS()
@@ -801,6 +853,14 @@ public final class WisdLiveCoordinator: ObservableObject {
     }
 
     // MARK: - Python MLX Worker Process
+
+    private func synchronizeVoiceThread() {
+        let selected = workspace?.selected
+        guard selected != voiceThreadID else { return }
+        voiceThreadID = selected
+        transcript.removeAll()
+        pendingTaskAnnouncements.removeAll()
+    }
 
     private func voiceContextSummary() -> String {
         let core = coreBridge?.buildSelectiveContextSummary() ?? ""
@@ -935,6 +995,10 @@ public final class WisdLiveCoordinator: ObservableObject {
             guard let turnID = msg["turn_id"] as? String else { return }
             let calls = msg["calls"] as? [[String: Any]] ?? []
             Task { await executeToolCallsFromWorker(calls, turnID: turnID) }
+        case "intent_complete":
+            if let elapsed = msg["decision_ms"] as? Double {
+                recordPipeline("intent.completed", result: String(format: "decision_ms=%.1f", elapsed))
+            }
         case "assistant_text":
             guard let turnID = msg["turn_id"] as? String else { return }
             guard let text = msg["text"] as? String, !text.isEmpty else { return }
@@ -1058,6 +1122,7 @@ public final class WisdLiveCoordinator: ObservableObject {
     }
 
     private func resolveRepoOrBundleFile(_ relative: String) -> String? {
+        guard !relative.isEmpty else { return nil }
         if let res = Bundle.main.resourceURL?.appendingPathComponent(relative),
            FileManager.default.fileExists(atPath: res.path) {
             return res.path

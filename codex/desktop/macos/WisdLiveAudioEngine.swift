@@ -363,6 +363,24 @@ struct WisdPCMStatistics: Sendable {
         return stats
     }
 
+    static func activeFloatChannel(_ buffer: AVAudioPCMBuffer, preferred: Int) -> Int? {
+        guard let channels = buffer.floatChannelData else { return nil }
+        let count = Int(buffer.format.channelCount)
+        guard (0..<count).contains(preferred) else { return nil }
+        func carriesSignal(_ channel: Int) -> Bool {
+            let interleaved = buffer.format.isInterleaved
+            let data = channels[interleaved ? 0 : channel]
+            let offset = interleaved ? channel : 0
+            for frame in 0..<Int(buffer.frameLength) {
+                let sample = data[frame * buffer.stride + offset]
+                if sample.isFinite && sample != 0 { return true }
+            }
+            return false
+        }
+        if carriesSignal(preferred) { return preferred }
+        return (0..<count).first(where: carriesSignal)
+    }
+
     static func measure(_ buffer: AVAudioPCMBuffer) -> WisdPCMStatistics? {
         var stats = WisdPCMStatistics()
         let format = buffer.format
@@ -738,12 +756,32 @@ public final class WisdLiveAudioEngine: ObservableObject {
         }
 
         var lastProbe = 0.0
+        var mappedChannel = 0
+        var candidateChannel: Int?
+        var candidateWindows = 0
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwInputFormat) { [weak self, weak audioEngine] pcmBuffer, time in
             let t0 = CFAbsoluteTimeGetCurrent()
             let shouldProbe = t0 - lastProbe >= 1
             if shouldProbe { lastProbe = t0 }
             let inputStats = WisdPCMStatistics.measure(pcmBuffer)
             if let inputStats { nativePeak.raisePeak(Float(inputStats.peak)) }
+            var channelChange: Int?
+            if vpioEnabled, !tapOnly, pcmBuffer.format.channelCount > 1,
+               let active = WisdPCMStatistics.activeFloatChannel(pcmBuffer, preferred: mappedChannel),
+               active != mappedChannel {
+                candidateWindows = active == candidateChannel ? candidateWindows + 1 : 1
+                candidateChannel = active
+                if candidateWindows >= 3 {
+                    captureConverter.reset()
+                    captureConverter.channelMap = [NSNumber(value: active)]
+                    mappedChannel = active
+                    channelChange = active
+                    candidateWindows = 0
+                }
+            } else {
+                candidateWindows = 0
+                candidateChannel = nil
+            }
             var outputSummary = "status=allocation_failed"
             var converterStatus = "allocation_failed"
             var suppliedInput = false
@@ -771,7 +809,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
                     _ = captureRingRef.write(UnsafeBufferPointer(start: ch0, count: Int(converted.frameLength)))
                 }
             }
-            if shouldProbe {
+            if shouldProbe || channelChange != nil {
                 let format = pcmBuffer.format
                 let inputSummary = inputStats?.summary(rate: format.sampleRate, channels: Int(format.channelCount),
                                                        pcm: String(format.commonFormat.rawValue)) ?? "status=unsupported_pcm"
@@ -780,6 +818,10 @@ public final class WisdLiveAudioEngine: ObservableObject {
                 let converterOut = "\(outputSummary),\(converterStatus)"
                 Task { @MainActor [weak self, weak audioEngine] in
                     guard let self, let audioEngine, self.engine === audioEngine else { return }
+                    if let channelChange {
+                        self.onCaptureDiagnostic?("capture.channel_changed", "channel=\(channelChange)")
+                    }
+                    guard shouldProbe else { return }
                     if tapOnly {
                         self.onCaptureDiagnostic?("capture.direct_tap", tap)
                     } else {
@@ -941,8 +983,8 @@ public final class WisdLiveAudioEngine: ObservableObject {
                     let signal = self.turnDetector.processFrame(
                         frame,
                         frameDurationMs: chunkSize16k / 16,
-                        assistantIsSpeaking: playingNow,
-                        assistantPlaybackRMS: playbackRMS,
+                        assistantIsSpeaking: self.isAssistantPlaying,
+                        assistantPlaybackRMS: self.currentPlaybackRMSBox.load(),
                         vpioEchoCancellationActive: self.isVPIOActive,
                         speechProbability: speechProbability
                     )

@@ -54,8 +54,8 @@ public struct WisdLiveVoiceIdentity: Identifiable, Codable, Equatable, Sendable 
         timbreNotes: "Timbre masculino profundo, analítico e pausado (perfil reservado para calibração futura)",
         medianF0Hz: 94.0,
         referenceDirectoryRelativePath: "voice-profiles/ultron",
-        canonicalAnchorRelativePath: "experiments/wisdai-live-lab/processed_jarvis/jarvis_reference_anchor_24k.wav",
-        canonicalAnchorTranscript: "Bem, isso não estava exatamente nos planos. Parece que o computador resolveu testar nossa paciência novamente."
+        canonicalAnchorRelativePath: "",
+        canonicalAnchorTranscript: ""
     )
 
     public static let allBuiltIn: [WisdLiveVoiceIdentity] = [.jarvisPTBR, .ultronPTBR]

@@ -1,5 +1,4 @@
 """Translate a synthetic PCM fixture into requests to the real WisdAI voice worker."""
-import base64
 import json
 import os
 import subprocess
@@ -39,15 +38,17 @@ with subprocess.Popen([python, worker], stdin=subprocess.PIPE, stdout=subprocess
                 break
         assert text == "Sim, estou ouvindo. Pode falar.", text
         send("speak_clauses", turn_id=turn, clauses=[text], language_name="Portuguese")
-        blocks = []
+        chunks = 0
         while True:
             event = receive()
             if event["op"] == "turn_done":
                 assert not event["cancelled"]
                 print(f"Metal {event['peak_metal_mb']:.1f} MiB", file=sys.stderr, flush=True)
                 break
-            blocks.append(base64.b64decode(event["pcm_f32_b64"], validate=True))
-        assert blocks
-        print(json.dumps({"op": "audio", "pcm": base64.b64encode(b"".join(blocks)).decode()}), flush=True)
+            assert event["op"] == "audio_chunk"
+            print(json.dumps({"op": "audio", "pcm": event["pcm_f32_b64"]}), flush=True)
+            chunks += 1
+        assert chunks
+        print(json.dumps({"op": "done"}), flush=True)
     send("shutdown")
     assert receive()["op"] == "bye"

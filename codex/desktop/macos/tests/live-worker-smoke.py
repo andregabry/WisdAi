@@ -46,6 +46,8 @@ def main():
 
             send("cancel", turn_id="cancelled-fixture")
             assert receive()["op"] == "cancelled"
+            send("cancel", turn_id="second-cancelled-fixture")
+            assert receive()["op"] == "cancelled"
             send("process_text_turn", turn_id="cancelled-fixture", text="Bom dia.")
             cancelled = receive()
             assert cancelled["op"] == "turn_done" and cancelled["cancelled"], cancelled
@@ -131,6 +133,14 @@ def main():
                 reply = receive()
                 assert reply["op"] == "assistant_text", reply
                 assert receive()["has_tools"] is False
+
+            send("process_text_turn", turn_id="context-reference",
+                 text="Qual foi o codinome que eu acabei de te dizer?",
+                 context_summary="[Você]: O codinome desta conversa é Aurora.\n[Jarvis]: Vou lembrar de Aurora.",
+                 system_prompt="Você é JARVIS. Converse em português brasileiro.", language_name="Portuguese")
+            reference = receive()
+            assert reference["op"] == "assistant_text" and "aurora" in reference["text"].lower(), reference
+            assert receive()["has_tools"] is False
 
             send("shutdown")
             assert receive()["op"] == "bye"

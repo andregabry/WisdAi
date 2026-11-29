@@ -7,6 +7,9 @@ deterministic barge-in cancellation, real memory accounting, and zero orphan soc
 
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+
 import base64
 import json
 import os
@@ -142,17 +145,18 @@ class LiveWorkerState:
         self.engine_kind: str = "lfm3_mlx_q4"
         self.voice_anchor_wav: str | None = None
         self.voice_anchor_text: str | None = None
-        self.cancel_turn_id: str | None = None
+        self.cancelled_turns: deque[str] = deque(maxlen=128)
+        self.stopping = threading.Event()
         self.cancel_lock = threading.Lock()
         self.inference_lock = threading.Lock()
 
     def set_cancelled(self, turn_id: str) -> None:
         with self.cancel_lock:
-            self.cancel_turn_id = turn_id
+            self.cancelled_turns.append(turn_id)
 
     def is_cancelled(self, turn_id: str) -> bool:
         with self.cancel_lock:
-            return self.cancel_turn_id == turn_id
+            return self.stopping.is_set() or turn_id in self.cancelled_turns
 
     def load_engine(
         self,
@@ -215,11 +219,11 @@ class LiveWorkerState:
         audio_temp: float,
         rep_penalty: float,
         t_turn_start: float,
+        reference_path: str | None = None,
+        voice_style: str = "",
     ) -> float | None:
         first_audio_ms: float | None = None
-        if self.qwen_clone_tts is not None:
-            if not self.voice_anchor_wav or not Path(self.voice_anchor_wav).is_file():
-                raise ValueError("A referência vocal local do JARVIS não está disponível.")
+        if self.qwen_clone_tts is not None and reference_path and Path(reference_path).is_file():
             lang_code = "portuguese" if language_name.lower().startswith("portug") else "english"
             text = " ".join(clauses).strip()
             if not text or self.is_cancelled(turn_id):
@@ -230,7 +234,7 @@ class LiveWorkerState:
             for result in self.qwen_clone_tts.generate(
                 text=text,
                 lang_code=lang_code,
-                ref_audio=self.voice_anchor_wav,
+                ref_audio=reference_path,
                 stream=True,
                 streaming_interval=0.5,
             ):
@@ -260,7 +264,7 @@ class LiveWorkerState:
                 break
             inputs = self.sts_model.processor.prepare(
                 [
-                    {"role": "system", "content": f"Perform TTS in {language_name} using a {gender} voice."},
+                    {"role": "system", "content": f"Perform TTS in {language_name} using a {gender} voice. {voice_style}".strip()},
                     {"role": "user", "content": clause},
                 ],
                 sample_rate=16000,
@@ -383,6 +387,7 @@ def evaluate_intent_and_reply(
         return
     permitted = eligible_tools(command)
     available_tools = [tool for tool in WISDAI_TOOLS_SCHEMA if tool["function"]["name"] in permitted]
+    decision_started = time.perf_counter()
     sys_prompt = (
         f"{req.get('system_prompt', '')}\n\n"
         f"Contexto atual do WisdAI Core:\n{req.get('context_summary', '')}\n\n"
@@ -395,6 +400,15 @@ def evaluate_intent_and_reply(
         "- Use `select_project`, `query_task_status`, `cancel_task`, `list_agents_and_quotas` ou `query_github_issues` apenas quando corresponderem explicitamente ao pedido.\n"
         "- Se for saudação, comentário solto ou conversa sem pedido de ação no projeto, NÃO emita `<tool_call>` e responda naturalmente em 1 a 2 frases curtas em português brasileiro falado."
     )
+    if not available_tools:
+        sys_prompt = (
+            f"{req.get('system_prompt', '')}\n"
+            f"Contexto e últimas trocas:\n{req.get('context_summary', '')}\n"
+            "Converse no idioma solicitado. Responda diretamente, com frases prontas para falar. "
+            "Use as últimas trocas para resolver referências e correções. "
+            "Se o usuário mudar de assunto, siga o assunto novo. "
+            "Evite repetir a saudação, formatação Markdown e introduções genéricas."
+        )
     intent_out = state.sts_model.generate(
         messages=[
             {"role": "system", "content": sys_prompt},
@@ -402,9 +416,12 @@ def evaluate_intent_and_reply(
         ],
         tools=available_tools or None,
         task="chat",
-        max_new_tokens=180,
+        max_new_tokens=180 if available_tools else 110,
         temperature=float(req.get("temperature", 0.2)),
     )
+    if state.is_cancelled(turn_id):
+        emit({"op": "turn_done", "turn_id": turn_id, "cancelled": True})
+        return
     raw_calls = parse_tool_calls(intent_out.text)
     calls = [c for c in raw_calls if c.get("name") in permitted]
     reply_text = re.sub(r"<[^>]+>", "", intent_out.text).strip()
@@ -423,6 +440,9 @@ def evaluate_intent_and_reply(
             max_new_tokens=110,
             temperature=float(req.get("temperature", 0.25)),
         )
+        if state.is_cancelled(turn_id):
+            emit({"op": "turn_done", "turn_id": turn_id, "cancelled": True})
+            return
         reply_text = re.sub(r"<[^>]+>", "", conv_out.text).strip()
         if normalized_speech(reply_text) == utterance or not reply_text:
             reply_text = "Ouvi a pergunta, mas não consegui responder. Pode reformular?"
@@ -443,6 +463,7 @@ def evaluate_intent_and_reply(
             "op": "intent_complete",
             "turn_id": turn_id,
             "has_tools": bool(calls),
+            "decision_ms": round((time.perf_counter() - decision_started) * 1000.0, 1),
             "total_ms": round((time.perf_counter() - t0) * 1000.0, 1),
             "peak_metal_mb": round(mx.get_peak_memory() / (1024**2), 1),
         }
@@ -543,6 +564,9 @@ def handle_request(state: LiveWorkerState, req: dict[str, Any]) -> None:
                 audio_temp=float(req.get("audio_temperature", 0.45)),
                 rep_penalty=float(req.get("repetition_penalty", 1.15)),
                 t_turn_start=t0,
+                reference_path=req.get("voice_anchor_wav", state.voice_anchor_wav),
+                voice_style={"jarvis": "Calm, clear, warm baritone.",
+                             "ultron": "Deep and deliberate, with crisp phrasing."}.get(req.get("personality_id"), ""),
             )
             emit(
                 {
@@ -560,36 +584,42 @@ def main() -> None:
     # Dependency diagnostics must never interleave with NDJSON frames.
     sys.stdout = sys.stderr
     state = LiveWorkerState()
-    worker_lock = threading.Lock()
     emit({"op": "ready", "pid": os.getpid()})
+    shutdown_requested = False
 
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
+    def run_req(req: dict[str, Any]) -> None:
         try:
-            req = json.loads(line)
-        except json.JSONDecodeError as exc:
-            emit({"op": "error", "error": f"JSON inválido: {exc}"})
-            continue
+            handle_request(state, req)
+        except Exception as exc:
+            emit({"op": "error", "turn_id": req.get("turn_id"), "error": str(exc)})
 
-        if req.get("op") == "cancel":
-            state.set_cancelled(str(req.get("turn_id", "")))
-            emit({"op": "cancelled", "turn_id": str(req.get("turn_id", ""))})
-            continue
-        if req.get("op") == "shutdown":
-            state.unload()
-            emit({"op": "bye"})
-            break
-
-        def run_req(r: dict[str, Any] = req) -> None:
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wisdai-live")
+    try:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
             try:
-                handle_request(state, r)
-            except Exception as exc:
-                emit({"op": "error", "turn_id": r.get("turn_id"), "error": str(exc)})
-
-        with worker_lock:
-            threading.Thread(target=run_req, daemon=True).start()
+                req = json.loads(line)
+            except json.JSONDecodeError as exc:
+                emit({"op": "error", "error": f"JSON inválido: {exc}"})
+                continue
+            op = req.get("op")
+            if op == "cancel":
+                turn_id = str(req.get("turn_id", ""))
+                state.set_cancelled(turn_id)
+                emit({"op": "cancelled", "turn_id": turn_id})
+            elif op == "shutdown":
+                shutdown_requested = True
+                break
+            else:
+                executor.submit(run_req, req)
+    finally:
+        state.stopping.set()
+        executor.shutdown(wait=True, cancel_futures=True)
+        state.unload()
+    if shutdown_requested:
+        emit({"op": "bye"})
 
 
 if __name__ == "__main__":
