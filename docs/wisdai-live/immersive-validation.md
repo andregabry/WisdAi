@@ -18,3 +18,10 @@ A regra anterior podia pausar por menos de 384 MiB estimados como disponíveis o
 ## Limites desta rodada
 
 A prova digital de fala passa pelo reconhecimento, interpretação e emissão de PCM. Microfone físico, alto-falante, eco, interrupção acústica, sessão de quinze minutos com agentes e voz JARVIS aprovada exigem validação no app. O LFM3 permanece um pipeline por turnos com reprodução incremental. A entrada generativa duplex contínua e a avaliação de motores alternativos seguem em aberto.
+
+## Resultados
+
+- StateSmoke e RecoverySmoke aprovados com a consulta contextual e as condições de pressão críticas.
+- O teste PT-BR offline reconheceu “Jarvis, você está me ouvindo?” e gerou “Sim, estou ouvindo. Pode falar.” O teste também confirmou o roteamento da consulta de projeto. Em duas requisições de síntese separadas, o primeiro áudio chegou em 173,0 e 167,9 ms no worker, com pico Metal de 1668,1 MB.
+- RecoveryLive encaminhou uma tarefa descartável pela ponte real de voz. O Codex executou dois turnos na assinatura oficial, trocou de modelo após um limite injetado e passou os três testes preservando a implementação anterior.
+- O app ARM64 foi compilado, assinado localmente, instalado em Aplicativos e iniciado. A automação de interface do macOS estava desativada. A abertura automática a partir do ícone e a reprodução acústica não foram testemunhadas por automação.
