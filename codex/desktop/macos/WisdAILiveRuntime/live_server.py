@@ -211,38 +211,40 @@ class LiveWorkerState:
         t_turn_start: float,
     ) -> float | None:
         first_audio_ms: float | None = None
-        if self.qwen_clone_tts is not None and self.voice_anchor_wav and Path(self.voice_anchor_wav).exists():
-            lang_code = "pt" if language_name.lower().startswith("portug") else "en"
-            for idx, clause in enumerate(clauses):
+        if self.qwen_clone_tts is not None:
+            if not self.voice_anchor_wav or not Path(self.voice_anchor_wav).is_file():
+                raise ValueError("A referência vocal local do JARVIS não está disponível.")
+            lang_code = "portuguese" if language_name.lower().startswith("portug") else "english"
+            text = " ".join(clauses).strip()
+            if not text or self.is_cancelled(turn_id):
+                return None
+            chunk_index = 0
+            # Use the reference speaker embedding. Full audio/text ICL exceeded the
+            # real-time budget on the 8 GB M2 with both models loaded.
+            for result in self.qwen_clone_tts.generate(
+                text=text,
+                lang_code=lang_code,
+                ref_audio=self.voice_anchor_wav,
+                stream=True,
+                streaming_interval=0.5,
+            ):
                 if self.is_cancelled(turn_id):
                     break
-                for res in self.qwen_clone_tts.generate(
-                    text=clause,
-                    lang_code=lang_code,
-                    ref_audio=self.voice_anchor_wav,
-                    ref_text=self.voice_anchor_text,
-                    stream=True,
-                    streaming_interval=0.5,
-                ):
-                    if self.is_cancelled(turn_id):
-                        break
-                    pcm = np.asarray(res.audio, dtype=np.float32).reshape(-1)
-                    if pcm.size == 0:
-                        continue
-                    now_ms = round((time.perf_counter() - t_turn_start) * 1000.0, 2)
-                    if first_audio_ms is None:
-                        first_audio_ms = now_ms
-                    emit(
-                        {
-                            "op": "audio_chunk",
-                            "turn_id": turn_id,
-                            "chunk_index": idx,
-                            "sample_rate": 24000,
-                            "pcm_f32_b64": base64.b64encode(pcm.astype(np.float32).tobytes()).decode("ascii"),
-                            "first_audio_ms": first_audio_ms,
-                            "peak_metal_mb": round(mx.get_peak_memory() / (1024**2), 1),
-                        }
-                    )
+                pcm = np.asarray(result.audio, dtype=np.float32).reshape(-1)
+                if pcm.size == 0:
+                    continue
+                if first_audio_ms is None:
+                    first_audio_ms = round((time.perf_counter() - t_turn_start) * 1000.0, 2)
+                emit({
+                    "op": "audio_chunk",
+                    "turn_id": turn_id,
+                    "chunk_index": chunk_index,
+                    "sample_rate": 24000,
+                    "pcm_f32_b64": base64.b64encode(pcm.tobytes()).decode("ascii"),
+                    "first_audio_ms": first_audio_ms,
+                    "peak_metal_mb": round(mx.get_peak_memory() / (1024**2), 1),
+                })
+                chunk_index += 1
             return first_audio_ms
 
         assert self.sts_model is not None and self.sts_codec is not None
