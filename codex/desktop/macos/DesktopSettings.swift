@@ -691,6 +691,23 @@ struct DesktopSettings: View {
                     if let detail = liveCoordinator.statusBanner {
                         settingsRow("Último diagnóstico", value: detail)
                     }
+                    Divider()
+                    HStack {
+                        Button(liveCoordinator.isSessionPresented ? "Encerrar diagnóstico" : "Testar sessão de voz") {
+                            if liveCoordinator.isSessionPresented { liveCoordinator.dismissSession() }
+                            else { liveCoordinator.presentSession() }
+                        }
+                        Button("Testar saída de áudio") { liveCoordinator.testPipelinePlayback() }
+                            .disabled(liveCoordinator.phase != .listening || !liveAudio.playbackEnabled)
+                        Button("Copiar relatório") { liveCoordinator.copyPipelineReport() }
+                            .disabled(liveCoordinator.pipelineEvents.isEmpty)
+                    }
+                    .buttonStyle(.bordered)
+                    ForEach(Array(liveCoordinator.pipelineEvents.suffix(10).enumerated()), id: \.offset) { _, event in
+                        Text(event)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                    }
                 }
             }
         }

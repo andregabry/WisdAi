@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import OSLog
 
 public enum WisdLiveSessionPhase: String, Equatable, Sendable {
     case idle = "Inativo"
@@ -55,6 +57,33 @@ public final class WisdLiveCoordinator: ObservableObject {
     @Published public private(set) var sentVoiceTurns = 0
     @Published public private(set) var recognizedVoiceTurns = 0
     @Published public private(set) var receivedVoiceChunks = 0
+    @Published public private(set) var pipelineEvents: [String] = []
+    private var pipelineSessionID = UUID()
+    private var detectedSpeech = false
+    private var renderedTurnID: String?
+    private let pipelineClock = ISO8601DateFormatter()
+    private let pipelineLogger = Logger(subsystem: "local.wisdai.desktop", category: "LivePipeline")
+
+    private func recordPipeline(_ step: String, result: String = "ok") {
+        let timestamp = pipelineClock.string(from: Date())
+        let event = "\(timestamp) session=\(pipelineSessionID.uuidString) step=\(step) result=\(result)"
+        pipelineEvents.append(event)
+        pipelineLogger.notice("\(event, privacy: .public)")
+        if pipelineEvents.count > 200 { pipelineEvents.removeFirst() }
+    }
+
+    func copyPipelineReport() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(pipelineEvents.joined(separator: "\n"), forType: .string)
+    }
+
+    func testPipelinePlayback() {
+        guard phase == .listening, audioEngine.playbackEnabled else { return }
+        recordPipeline("diagnostic.playback_requested")
+        cancelActiveGeneration()
+        speakText(selectedLanguage == .enUS ? "This is a sound test." : "Este é um teste de áudio.",
+                  turnID: UUID().uuidString)
+    }
     @Published public private(set) var transcript: [WisdLiveTranscriptItem] = []
 
     @Published public var selectedPersonalityID: String {
@@ -202,6 +231,11 @@ public final class WisdLiveCoordinator: ObservableObject {
 
     public func presentSession() {
         guard !isSessionPresented else { return }
+        pipelineSessionID = UUID()
+        pipelineEvents.removeAll()
+        detectedSpeech = false
+        renderedTurnID = nil
+        recordPipeline("session.requested")
         isSessionPresented = true
         attemptedResourceRecovery = false
         greetedInSession = false
@@ -215,6 +249,7 @@ public final class WisdLiveCoordinator: ObservableObject {
     }
 
     public func dismissSession() {
+        if isSessionPresented { recordPipeline("session.closed") }
         isSessionPresented = false
         sessionStartTask?.cancel()
         sessionStartTask = nil
@@ -244,18 +279,22 @@ public final class WisdLiveCoordinator: ObservableObject {
 
         phase = .loadingEngine
         statusBanner = nil
+        recordPipeline("session.starting")
         watchStartup()
 
         do {
             try startWorkerProcess()
             let startingWorker = workerProcess
             let audioStarted = await audioEngine.start()
+            recordPipeline("microphone.authorization", result: audioEngine.microphoneAuthorizationDiagnostic)
+            recordPipeline("audio.engine", result: audioStarted ? "running" : "failed")
             guard !Task.isCancelled, isSessionPresented, workerProcess === startingWorker else { return }
             guard audioStarted else {
                 failSession(audioEngine.lastAudioError ?? "Erro ao inicializar a captura de áudio.")
                 return
             }
             isSessionActive = true
+            recordPipeline("audio.formats", result: "input=\(Int(audioEngine.inputDeviceSampleRate)),capture=16000,output=\(Int(audioEngine.outputDeviceSampleRate)),render=24000,vpio=\(audioEngine.isVPIOActive)")
             sendLoadCommand()
             startTelemetryMonitor()
         } catch {
@@ -306,6 +345,7 @@ public final class WisdLiveCoordinator: ObservableObject {
     }
 
     private func failSession(_ detail: String) {
+        recordPipeline("session.failed", result: phase.rawValue)
         sessionStartTask?.cancel()
         resourceRecoveryTask?.cancel()
         stopLiveSession()
@@ -317,6 +357,7 @@ public final class WisdLiveCoordinator: ObservableObject {
         guard phase == .ready, audioEngine.isRunning, audioEngine.captureFrames > 0 else { return }
         startupTimeout?.cancel()
         startupTimeout = nil
+        recordPipeline("capture.physical_pcm", result: "samples=\(audioEngine.captureFrames)")
         phase = .listening
         if !greetedInSession {
             greetedInSession = true
@@ -335,6 +376,10 @@ public final class WisdLiveCoordinator: ObservableObject {
             case .bargeInDetected:
                 self.handleUserBargeIn(initialFrame: frame)
             case .speechOngoing, .hesitationPause:
+                if !self.detectedSpeech {
+                    self.detectedSpeech = true
+                    self.recordPipeline("vad.speech")
+                }
                 self.utterancePCMBuffer.append(contentsOf: frame)
                 if self.utterancePCMBuffer.count >= 30 * Int(WisdLiveAudioEngine.captureSampleRate) {
                     self.flushUtteranceToWorker()
@@ -342,6 +387,10 @@ public final class WisdLiveCoordinator: ObservableObject {
             case .endOfTurn:
                 self.flushUtteranceToWorker()
             case .discardShortTurn:
+                if self.detectedSpeech && self.utterancePCMBuffer.count >= 640 {
+                    self.recordPipeline("vad.discarded_short_turn")
+                }
+                self.detectedSpeech = false
                 self.utterancePCMBuffer.removeAll(keepingCapacity: true)
             case .silence:
                 break
@@ -352,6 +401,10 @@ public final class WisdLiveCoordinator: ObservableObject {
                   self.phase == .processing || self.phase == .speaking else { return }
             self.responseTimeout?.cancel()
             self.responseTimeout = nil
+            if self.currentTurnID != self.renderedTurnID {
+                self.renderedTurnID = self.currentTurnID
+                self.recordPipeline("playback.core_audio_render")
+            }
             if let submitted = self.submittedAudioAt {
                 self.lastEndOfSpeechToRenderMs = Double(DispatchTime.now().uptimeNanoseconds - submitted) / 1_000_000
                 self.submittedAudioAt = nil
@@ -372,6 +425,7 @@ public final class WisdLiveCoordinator: ObservableObject {
     }
 
     private func handleUserBargeIn(initialFrame: [Float]) {
+        recordPipeline("playback.interrupted")
         let cancelMs = audioEngine.abortPlaybackForBargeIn()
         cancelActiveGeneration()
         utterancePCMBuffer = initialFrame
@@ -407,6 +461,8 @@ public final class WisdLiveCoordinator: ObservableObject {
         currentTurnID = turnID
         submittedAudioAt = DispatchTime.now().uptimeNanoseconds
         sentVoiceTurns += 1
+        detectedSpeech = false
+        recordPipeline("vad.end_of_turn", result: "samples=\(audioToSend.count)")
         phase = .processing
         watchResponse(turnID)
 
@@ -650,6 +706,7 @@ public final class WisdLiveCoordinator: ObservableObject {
                 userInfo: [NSLocalizedDescriptionKey: "Runtime Python MLX ou script WisdAILiveRuntime/live_server.py não localizado."]
             )
         }
+        recordPipeline("python.resolved")
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: pythonPath)
         proc.arguments = ["-u", scriptPath]
@@ -661,12 +718,14 @@ public final class WisdLiveCoordinator: ObservableObject {
         proc.terminationHandler = { [weak self] child in
             Task { @MainActor [weak self] in
                 guard let self, self.workerProcess === child else { return }
+                self.recordPipeline("worker.exit", result: "code=\(child.terminationStatus)")
                 self.stopLiveSession()
                 self.statusBanner = "O motor de voz foi encerrado (código \(child.terminationStatus))."
                 self.phase = .error
             }
         }
         try proc.run()
+        recordPipeline("worker.started")
 
         self.workerProcess = proc
         self.stdinHandle = stdinPipe.fileHandleForWriting
@@ -699,7 +758,14 @@ public final class WisdLiveCoordinator: ObservableObject {
               let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
         var line = data
         line.append(0x0A)
-        try? stdinHandle.write(contentsOf: line)
+        do {
+            try stdinHandle.write(contentsOf: line)
+            if let step = obj["op"] as? String, ["load", "process_audio_turn", "speak_clauses"].contains(step) {
+                recordPipeline("worker.send.\(step)")
+            }
+        } catch {
+            recordPipeline("worker.write", result: "failed")
+        }
     }
 
     private func listenWorkerStdout(_ handle: FileHandle) {
@@ -728,9 +794,12 @@ public final class WisdLiveCoordinator: ObservableObject {
         guard let op = msg["op"] as? String else { return }
         if let turnID = msg["turn_id"] as? String, turnID != currentTurnID { return }
         switch op {
+        case "ready":
+            recordPipeline("worker.ndjson_ready")
         case "loaded":
             guard msg["engine"] as? String == selectedEngine.rawValue else { return }
             peakMetalMB = msg["active_metal_mb"] as? Double ?? peakMetalMB
+            recordPipeline("model.loaded", result: "\(selectedEngine.rawValue),metal_mib=\(Int(peakMetalMB))")
             guard isSessionActive else { return }
             phase = .ready
             markListeningWhenReady()
@@ -739,7 +808,10 @@ public final class WisdLiveCoordinator: ObservableObject {
         case "user_transcript":
             if let text = msg["text"] as? String, !text.isEmpty {
                 recognizedVoiceTurns += 1
+                recordPipeline("asr.completed")
                 appendTranscript(role: "Você", text: text)
+            } else {
+                recordPipeline("asr.empty", result: "no_text")
             }
         case "tool_calls":
             guard let turnID = msg["turn_id"] as? String else { return }
@@ -748,6 +820,7 @@ public final class WisdLiveCoordinator: ObservableObject {
         case "assistant_text":
             guard let turnID = msg["turn_id"] as? String else { return }
             guard let text = msg["text"] as? String, !text.isEmpty else { return }
+            recordPipeline("response.generated")
             appendTranscript(role: currentPersonality.name, text: text)
             speakText(text, turnID: turnID)
         case "audio_chunk":
@@ -764,7 +837,13 @@ public final class WisdLiveCoordinator: ObservableObject {
                 let samples = pcmData.withUnsafeBytes { raw -> [Float] in
                     Array(raw.bindMemory(to: Float.self).prefix(count))
                 }
+                if (msg["chunk_index"] as? Int) == 0 {
+                    recordPipeline("worker.pcm_received", result: "samples=\(samples.count)")
+                }
                 audioEngine.enqueuePlayback24k(samples)
+                if (msg["chunk_index"] as? Int) == 0 {
+                    recordPipeline("playback.enqueued", result: audioEngine.playbackEnabled ? "ok" : "muted")
+                }
             }
         case "turn_done":
             synthesisFinished = true
@@ -776,6 +855,7 @@ public final class WisdLiveCoordinator: ObservableObject {
             }
         case "error":
             if let err = msg["error"] as? String {
+                recordPipeline("worker.error", result: "failed")
                 stopLiveSession()
                 statusBanner = err
                 phase = .error

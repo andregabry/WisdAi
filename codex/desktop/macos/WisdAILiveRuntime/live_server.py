@@ -109,9 +109,15 @@ WISDAI_TOOLS_SCHEMA = [
     },
 ]
 
+PROTOCOL_OUTPUT = sys.stdout
+PROTOCOL_OUTPUT_LOCK = threading.Lock()
+
+
 def emit(payload: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    line = json.dumps(payload, ensure_ascii=False) + "\n"
+    with PROTOCOL_OUTPUT_LOCK:
+        PROTOCOL_OUTPUT.write(line)
+        PROTOCOL_OUTPUT.flush()
 
 
 def parse_tool_calls(text: str) -> list[dict[str, Any]]:
@@ -495,11 +501,19 @@ def handle_request(state: LiveWorkerState, req: dict[str, Any]) -> None:
                 temperature=0.0,
             )
             encode_ms = round((time.perf_counter() - t_asr0) * 1000.0, 1)
+            if state.is_cancelled(turn_id):
+                emit({"op": "turn_done", "turn_id": turn_id, "cancelled": True})
+                return
             transcript = asr_out.text.strip()
             emit({"op": "user_transcript", "turn_id": turn_id, "text": transcript, "encode_ms": encode_ms})
 
-            if state.is_cancelled(turn_id) or not transcript:
-                emit({"op": "turn_done", "turn_id": turn_id, "cancelled": state.is_cancelled(turn_id)})
+            if not transcript:
+                clarification = (
+                    "Não consegui entender. Pode repetir?"
+                    if lang_name.lower().startswith("portug")
+                    else "I couldn't understand. Could you repeat that?"
+                )
+                emit({"op": "assistant_text", "turn_id": turn_id, "text": clarification})
                 return
 
             evaluate_intent_and_reply(state, req, turn_id, transcript, t0)
@@ -543,6 +557,8 @@ def handle_request(state: LiveWorkerState, req: dict[str, Any]) -> None:
 
 
 def main() -> None:
+    # Dependency diagnostics must never interleave with NDJSON frames.
+    sys.stdout = sys.stderr
     state = LiveWorkerState()
     worker_lock = threading.Lock()
     emit({"op": "ready", "pid": os.getpid()})
