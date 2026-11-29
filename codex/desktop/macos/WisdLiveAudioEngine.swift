@@ -112,6 +112,7 @@ public enum WisdLiveTurnSignal: Equatable, Sendable {
     case speechOngoing(rms: Float)
     case hesitationPause(silenceMs: Int)
     case endOfTurn(utteranceDurationMs: Int)
+    case discardShortTurn
     case bargeInDetected(rms: Float)
 }
 
@@ -178,16 +179,20 @@ public final class WisdLiveTurnDetector: @unchecked Sendable {
             consecutiveSpeechMs = 0
             if inUserTurn {
                 consecutiveSilenceMs += frameDurationMs
-                if consecutiveSilenceMs >= endOfTurnSilenceMs && utteranceSpeechMs >= 180 {
+                if consecutiveSilenceMs >= endOfTurnSilenceMs {
                     let totalMs = utteranceSpeechMs
                     inUserTurn = false
                     utteranceSpeechMs = 0
                     consecutiveSilenceMs = 0
-                    return .endOfTurn(utteranceDurationMs: totalMs)
+                    return totalMs >= 80 ? .endOfTurn(utteranceDurationMs: totalMs) : .discardShortTurn
                 }
                 if consecutiveSilenceMs >= hesitationPauseThresholdMs {
                     return .hesitationPause(silenceMs: consecutiveSilenceMs)
                 }
+            }
+            if !inUserTurn && utteranceSpeechMs > 0 {
+                utteranceSpeechMs = 0
+                return .discardShortTurn
             }
             return .silence
         }
@@ -276,6 +281,12 @@ private final class WisdLiveAtomicFloat: @unchecked Sendable {
         os_unfair_lock_unlock(&lock)
     }
 
+    func add(_ value: Float) {
+        os_unfair_lock_lock(&lock)
+        storage += value
+        os_unfair_lock_unlock(&lock)
+    }
+
     func load() -> Float {
         os_unfair_lock_lock(&lock)
         let v = storage
@@ -308,20 +319,28 @@ public final class WisdLiveAudioEngine: ObservableObject {
 
     public var onCaptureFrame16k: (([Float], WisdLiveTurnSignal) -> Void)?
     public var onPlaybackDrained: (() -> Void)?
+    public var onPlaybackStarted: (() -> Void)?
+    public var onRouteFailure: ((String) -> Void)?
+    public private(set) var captureFrames = 0
+    public private(set) var playbackFrames = 0
+    public private(set) var inputDeviceSampleRate: Double = 0
+    public private(set) var outputDeviceSampleRate: Double = 0
 
     private var engine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
     private var pumpTask: Task<Void, Never>?
     private var configObserver: NSObjectProtocol?
     private var restartAttempts = 0
-    private var isAssistantPlaying: Bool { playbackRing.availableSamples > 0 }
+    private var isAssistantPlaying: Bool { currentPlaybackRMSBox.load() > 0 || playbackRing.availableSamples > 0 }
     private var wasAssistantPlaying = false
     private let currentPlaybackRMSBox = WisdLiveAtomicFloat()
+    private let renderedFramesBox = WisdLiveAtomicFloat()
 
     public init() {}
 
     public func setMuted(_ muted: Bool) {
         isMuted = muted
+        turnDetector.reset()
     }
 
     public func setPlaybackEnabled(_ enabled: Bool) {
@@ -356,6 +375,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
     }
 
     public func start() async -> Bool {
+        guard !Task.isCancelled else { return false }
         guard !isRunning else { return true }
         lastAudioError = nil
 
@@ -367,7 +387,10 @@ public final class WisdLiveAudioEngine: ObservableObject {
         }
 
         do {
-            try configureAndStartEngine()
+            try startWithVoiceProcessingFallback()
+            captureFrames = 0
+            playbackFrames = 0
+            renderedFramesBox.store(0)
             restartAttempts = 0
             startCapturePumpLoop()
             observeConfigurationChanges()
@@ -393,6 +416,8 @@ public final class WisdLiveAudioEngine: ObservableObject {
         turnDetector.reset()
         micLevelRMS = 0
         speakerLevelRMS = 0
+        currentPlaybackRMSBox.store(0)
+        wasAssistantPlaying = false
         isRunning = false
     }
 
@@ -413,7 +438,15 @@ public final class WisdLiveAudioEngine: ObservableObject {
         }
     }
 
-    private func configureAndStartEngine() throws {
+    private func startWithVoiceProcessingFallback() throws {
+        do {
+            try configureAndStartEngine(voiceProcessing: true)
+        } catch {
+            try configureAndStartEngine(voiceProcessing: false)
+        }
+    }
+
+    private func configureAndStartEngine(voiceProcessing: Bool) throws {
         teardownEngine()
         let audioEngine = AVAudioEngine()
         let inputNode = audioEngine.inputNode
@@ -422,11 +455,9 @@ public final class WisdLiveAudioEngine: ObservableObject {
         // Try enabling Apple VoiceProcessingIO (hardware AEC + AGC + noise suppression)
         // cleanly, verifying output format remains valid before connecting graph nodes (-10875 guard).
         var vpioEnabled = false
-        do {
+        if voiceProcessing {
             try inputNode.setVoiceProcessingEnabled(true)
             vpioEnabled = true
-        } catch {
-            vpioEnabled = false
         }
 
         let hwInputFormat = inputNode.outputFormat(forBus: 0)
@@ -455,11 +486,15 @@ public final class WisdLiveAudioEngine: ObservableObject {
             throw NSError(domain: "WisdLiveAudioEngine", code: -10876, userInfo: [NSLocalizedDescriptionKey: "Falha ao criar formatos PCM alvo."])
         }
 
-        let captureConverter = AVAudioConverter(from: hwInputFormat, to: targetCapFormat)
+        guard let captureConverter = AVAudioConverter(from: hwInputFormat, to: targetCapFormat) else {
+            throw NSError(domain: "WisdLiveAudioEngine", code: -10877,
+                          userInfo: [NSLocalizedDescriptionKey: "Não foi possível converter o microfone para PCM mono a 16 kHz."])
+        }
         let captureRingRef = captureRing
         let playbackRingRef = playbackRing
         let captureTracker = latencyTracker
         let playbackRMSBox = currentPlaybackRMSBox
+        let renderedFrames = renderedFramesBox
 
         // Real-time Source Node pulling cleanly from playbackRing at 24 kHz mono (zero locks/allocs that block capture!)
         let srcNode = AVAudioSourceNode(format: sourcePlayFormat) { _, _, frameCount, audioBufferList -> OSStatus in
@@ -468,7 +503,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
             let count = Int(frameCount)
             let ptr = mData.bindMemory(to: Float.self, capacity: count)
             let outBuf = UnsafeMutableBufferPointer(start: ptr, count: count)
-            _ = playbackRingRef.read(into: outBuf)
+            renderedFrames.add(Float(playbackRingRef.read(into: outBuf)))
             var sq: Float = 0
             for i in 0..<count { sq += ptr[i] * ptr[i] }
             let rms = count > 0 ? sqrt(sq / Float(count)) : 0
@@ -481,14 +516,13 @@ public final class WisdLiveAudioEngine: ObservableObject {
 
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwInputFormat) { pcmBuffer, _ in
             let t0 = CFAbsoluteTimeGetCurrent()
-            if let converter = captureConverter,
-               let converted = AVAudioPCMBuffer(
+            if let converted = AVAudioPCMBuffer(
                    pcmFormat: targetCapFormat,
                    frameCapacity: AVAudioFrameCount(Double(pcmBuffer.frameLength) * (Self.captureSampleRate / hwInputFormat.sampleRate) + 32)
                ) {
                 var consumed = false
                 var convError: NSError?
-                converter.convert(to: converted, error: &convError) { _, outStatus in
+                captureConverter.convert(to: converted, error: &convError) { _, outStatus in
                     if consumed {
                         outStatus.pointee = .noDataNow
                         return nil
@@ -500,17 +534,17 @@ public final class WisdLiveAudioEngine: ObservableObject {
                 if convError == nil, let ch0 = converted.floatChannelData?[0] {
                     _ = captureRingRef.write(UnsafeBufferPointer(start: ch0, count: Int(converted.frameLength)))
                 }
-            } else if let ch0 = pcmBuffer.floatChannelData?[0] {
-                _ = captureRingRef.write(UnsafeBufferPointer(start: ch0, count: Int(pcmBuffer.frameLength)))
             }
             captureTracker.recordCaptureMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
         }
 
+        self.engine = audioEngine
+        self.sourceNode = srcNode
         audioEngine.prepare()
         try audioEngine.start()
 
-        self.engine = audioEngine
-        self.sourceNode = srcNode
+        inputDeviceSampleRate = hwInputFormat.sampleRate
+        outputDeviceSampleRate = audioEngine.outputNode.inputFormat(forBus: 0).sampleRate
         self.isVPIOActive = vpioEnabled
         self.activeInputDeviceName = AVCaptureDevice.default(for: .audio)?.localizedName ?? "Microfone padrão"
     }
@@ -530,7 +564,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
         if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
         configObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
-            object: nil,
+            object: engine,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -542,17 +576,24 @@ public final class WisdLiveAudioEngine: ObservableObject {
     private func recoverAudioRouteIfNeeded() async {
         guard isRunning else { return }
         guard restartAttempts < 3 else {
-            lastAudioError = "Dispositivo de áudio desconectado repetidamente; sessão pausada para recuperação."
+            let detail = "Dispositivo de áudio desconectado repetidamente."
+            lastAudioError = detail
             stop()
+            onRouteFailure?(detail)
             return
         }
         restartAttempts += 1
         try? await Task.sleep(nanoseconds: UInt64(150_000_000 * restartAttempts))
         do {
-            try configureAndStartEngine()
+            guard isRunning else { return }
+            try startWithVoiceProcessingFallback()
+            observeConfigurationChanges()
             lastAudioError = nil
         } catch {
-            lastAudioError = "Recuperação de áudio falhou (\(error.localizedDescription))."
+            let detail = "Recuperação de áudio falhou (\(error.localizedDescription))."
+            lastAudioError = detail
+            stop()
+            onRouteFailure?(detail)
         }
     }
 
@@ -565,7 +606,12 @@ public final class WisdLiveAudioEngine: ObservableObject {
                 guard let self, self.isRunning else { break }
 
                 let playingNow = self.isAssistantPlaying
-                let playbackRMS = playingNow ? self.currentPlaybackRMSBox.load() : 0
+                let playbackRMS = self.currentPlaybackRMSBox.load()
+                let rendered = Int(self.renderedFramesBox.load())
+                if rendered > self.playbackFrames && self.playbackEnabled {
+                    self.onPlaybackStarted?()
+                }
+                self.playbackFrames = rendered
                 if self.wasAssistantPlaying && !playingNow {
                     self.speakerLevelRMS = 0
                     self.onPlaybackDrained?()
@@ -577,6 +623,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
 
                 while self.captureRing.availableSamples >= chunkSize16k {
                     let frame = self.captureRing.readArray(maxSamples: chunkSize16k)
+                    self.captureFrames += frame.count
                     if self.isMuted {
                         self.micLevelRMS = 0
                         continue

@@ -678,6 +678,14 @@ struct DesktopSettings: View {
                     settingsRow("Disco livre", value: String(format: "%.2f GB", snap.freeDiskGB))
                     settingsRow("Motor", value: liveCoordinator.phase.rawValue)
                     settingsRow("Pico Metal do motor", value: String(format: "%.0f MB", liveCoordinator.peakMetalMB))
+                    let liveAudio = liveCoordinator.audioEngine
+                    settingsRow("Microfone", value: liveAudio.activeInputDeviceName)
+                    settingsRow("Entrada física → PCM", value: "\(Int(liveAudio.inputDeviceSampleRate)) Hz → 16.000 Hz · \(liveAudio.captureFrames) amostras")
+                    settingsRow("PCM → saída física", value: "24.000 Hz → \(Int(liveAudio.outputDeviceSampleRate)) Hz · \(liveAudio.playbackFrames) amostras renderizadas")
+                    settingsRow("Processamento de voz do macOS", value: liveAudio.isVPIOActive ? "Ativo" : "Inativo")
+                    if let elapsed = liveCoordinator.lastEndOfSpeechToRenderMs {
+                        settingsRow("Envio da fala → primeiro render", value: String(format: "%.0f ms", elapsed))
+                    }
                     if let detail = liveCoordinator.statusBanner {
                         settingsRow("Último diagnóstico", value: detail)
                     }

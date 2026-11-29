@@ -3,9 +3,12 @@ import Foundation
 public enum WisdLiveSessionPhase: String, Equatable, Sendable {
     case idle = "Inativo"
     case loadingEngine = "Carregando motor MLX"
+    case ready = "Motor pronto, aguardando microfone"
     case listening = "Escutando"
     case processing = "Processando"
     case speaking = "Falando"
+    case interrupted = "Interrompido"
+    case stopping = "Encerrando"
     case executingTask = "Executando tarefa"
     case pausedResourceLimit = "Pausado por memória/térmica"
     case error = "Erro"
@@ -48,6 +51,7 @@ public final class WisdLiveCoordinator: ObservableObject {
     @Published public private(set) var hardwareSnapshot: WisdLiveHardwareSnapshot
     @Published public private(set) var compatibilityReports: [WisdLiveEngineCompatibilityReport] = []
     @Published public private(set) var peakMetalMB: Double = 0
+    @Published public private(set) var lastEndOfSpeechToRenderMs: Double?
     @Published public private(set) var transcript: [WisdLiveTranscriptItem] = []
 
     @Published public var selectedPersonalityID: String {
@@ -68,6 +72,7 @@ public final class WisdLiveCoordinator: ObservableObject {
                 utterancePCMBuffer.removeAll()
                 phase = .loadingEngine
                 sendLoadCommand()
+                watchStartup()
             }
         }
     }
@@ -94,6 +99,9 @@ public final class WisdLiveCoordinator: ObservableObject {
     private var utterancePCMBuffer: [Float] = []
     private var currentTurnID: String?
     private var sessionStartTask: Task<Void, Never>?
+    private var startupTimeout: Task<Void, Never>?
+    private var synthesisFinished = false
+    private var submittedAudioAt: UInt64?
     private var resourceRecoveryTask: Task<Void, Never>?
     private var attemptedResourceRecovery = false
     private var voiceThreadID: String?
@@ -191,6 +199,7 @@ public final class WisdLiveCoordinator: ObservableObject {
         guard !isSessionPresented else { return }
         isSessionPresented = true
         attemptedResourceRecovery = false
+        lastEndOfSpeechToRenderMs = nil
         transcript.removeAll()
         voiceThreadID = workspace?.selected
         sessionStartTask = Task { await startLiveSession() }
@@ -208,7 +217,7 @@ public final class WisdLiveCoordinator: ObservableObject {
     }
 
     private func startLiveSession() async {
-        guard !isSessionActive, phase != .loadingEngine else { return }
+        guard !Task.isCancelled, isSessionPresented, !isSessionActive, phase != .loadingEngine else { return }
         refreshHardwareAndCompatibility()
 
         if let report = compatibilityReport(for: selectedEngine),
@@ -226,32 +235,29 @@ public final class WisdLiveCoordinator: ObservableObject {
 
         phase = .loadingEngine
         statusBanner = nil
+        watchStartup()
 
         do {
             try startWorkerProcess()
+            let startingWorker = workerProcess
             let audioStarted = await audioEngine.start()
-            guard !Task.isCancelled, isSessionPresented else {
-                audioEngine.stop()
-                stopWorkerProcess()
-                return
-            }
+            guard !Task.isCancelled, isSessionPresented, workerProcess === startingWorker else { return }
             guard audioStarted else {
-                stopWorkerProcess()
-                statusBanner = audioEngine.lastAudioError ?? "Erro ao inicializar captura full-duplex."
-                phase = .error
+                failSession(audioEngine.lastAudioError ?? "Erro ao inicializar a captura de áudio.")
                 return
             }
             isSessionActive = true
             sendLoadCommand()
             startTelemetryMonitor()
         } catch {
-            stopWorkerProcess()
-            statusBanner = "Falha ao iniciar servidor MLX do WisdAI Live: \(error.localizedDescription)"
-            phase = .error
+            failSession("Falha ao iniciar servidor MLX do WisdAI Live: \(error.localizedDescription)")
         }
     }
 
     public func stopLiveSession() {
+        phase = .stopping
+        startupTimeout?.cancel()
+        startupTimeout = nil
         telemetryTimer?.cancel()
         telemetryTimer = nil
         cancelActiveGeneration()
@@ -274,42 +280,91 @@ public final class WisdLiveCoordinator: ObservableObject {
         Task { await handleUserUtteranceText(trimmed) }
     }
 
+    private func watchStartup() {
+        startupTimeout?.cancel()
+        startupTimeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(45))
+            guard !Task.isCancelled, let self else { return }
+            switch self.phase {
+            case .loadingEngine:
+                self.failSession("O motor ou a permissão do microfone não respondeu em 45 segundos.")
+            case .ready:
+                self.failSession("O motor carregou, mas o microfone não entregou quadros PCM.")
+            default:
+                break
+            }
+        }
+    }
+
+    private func failSession(_ detail: String) {
+        sessionStartTask?.cancel()
+        resourceRecoveryTask?.cancel()
+        stopLiveSession()
+        statusBanner = detail
+        phase = .error
+    }
+
+    private func markListeningWhenReady() {
+        guard phase == .ready, audioEngine.isRunning, audioEngine.captureFrames > 0 else { return }
+        startupTimeout?.cancel()
+        startupTimeout = nil
+        phase = .listening
+    }
+
     private func setupAudioCallbacks() {
         audioEngine.onCaptureFrame16k = { [weak self] frame, signal in
-            Task { @MainActor [weak self] in
-                guard let self, self.isSessionActive,
-                      self.phase != .loadingEngine, self.phase != .error else { return }
-                switch signal {
-                case .bargeInDetected:
-                    self.handleUserBargeIn(initialFrame: frame)
-                case .speechOngoing:
-                    self.utterancePCMBuffer.append(contentsOf: frame)
-                case .hesitationPause:
-                    self.utterancePCMBuffer.append(contentsOf: frame)
-                case .endOfTurn:
+            guard let self, self.isSessionActive,
+                  self.phase != .loadingEngine, self.phase != .error else { return }
+            self.markListeningWhenReady()
+            if self.phase == .interrupted { self.phase = .listening }
+            switch signal {
+            case .bargeInDetected:
+                self.handleUserBargeIn(initialFrame: frame)
+            case .speechOngoing, .hesitationPause:
+                self.utterancePCMBuffer.append(contentsOf: frame)
+                if self.utterancePCMBuffer.count >= 30 * Int(WisdLiveAudioEngine.captureSampleRate) {
                     self.flushUtteranceToWorker()
-                case .silence:
-                    break
                 }
+            case .endOfTurn:
+                self.flushUtteranceToWorker()
+            case .discardShortTurn:
+                self.utterancePCMBuffer.removeAll(keepingCapacity: true)
+            case .silence:
+                break
             }
+        }
+        audioEngine.onPlaybackStarted = { [weak self] in
+            guard let self, self.isSessionActive, self.currentTurnID != nil,
+                  self.phase == .processing || self.phase == .speaking else { return }
+            if let submitted = self.submittedAudioAt {
+                self.lastEndOfSpeechToRenderMs = Double(DispatchTime.now().uptimeNanoseconds - submitted) / 1_000_000
+                self.submittedAudioAt = nil
+            }
+            self.phase = .speaking
         }
         audioEngine.onPlaybackDrained = { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.isSessionActive, self.phase == .speaking else { return }
-                self.phase = .listening
-            }
+            guard let self, self.isSessionActive, self.phase == .speaking else { return }
+            self.phase = self.synthesisFinished ? .listening : .processing
         }
+        audioEngine.onRouteFailure = { [weak self] detail in self?.failSession(detail) }
+    }
+
+    public func toggleMicrophone() {
+        let muted = !audioEngine.isMuted
+        audioEngine.setMuted(muted)
+        if muted { utterancePCMBuffer.removeAll(keepingCapacity: true) }
     }
 
     private func handleUserBargeIn(initialFrame: [Float]) {
         let cancelMs = audioEngine.abortPlaybackForBargeIn()
         cancelActiveGeneration()
         utterancePCMBuffer = initialFrame
-        phase = .listening
+        phase = .interrupted
         statusBanner = String(format: "Interrupção detectada (%.1f ms)", cancelMs)
     }
 
     private func cancelActiveGeneration() {
+        submittedAudioAt = nil
         guard let turnID = currentTurnID else { return }
         currentTurnID = nil
         sendWorkerJSON(["op": "cancel", "turn_id": turnID])
@@ -323,6 +378,7 @@ public final class WisdLiveCoordinator: ObservableObject {
         cancelActiveGeneration()
         let turnID = UUID().uuidString
         currentTurnID = turnID
+        submittedAudioAt = DispatchTime.now().uptimeNanoseconds
         phase = .processing
 
         let data = audioToSend.withUnsafeBufferPointer { Data(buffer: $0) }
@@ -416,7 +472,8 @@ public final class WisdLiveCoordinator: ObservableObject {
             return
         }
         currentTurnID = turnID
-        phase = .speaking
+        synthesisFinished = false
+        phase = .processing
         let voice = currentVoiceIdentity
         sendWorkerJSON([
             "op": "speak_clauses",
@@ -489,6 +546,7 @@ public final class WisdLiveCoordinator: ObservableObject {
                 try? await Task.sleep(for: .seconds(2))
                 guard !Task.isCancelled, let self, self.isSessionActive else { break }
                 self.refreshHardwareAndCompatibility()
+                self.markListeningWhenReady()
                 criticalSamples = self.hardwareSnapshot.shouldPauseHeavyInference ? criticalSamples + 1 : 0
                 if criticalSamples >= 2 {
                     self.pauseForResources("Pressão crítica de memória ou temperatura confirmada pelo macOS.")
@@ -643,7 +701,9 @@ public final class WisdLiveCoordinator: ObservableObject {
         case "loaded":
             guard msg["engine"] as? String == selectedEngine.rawValue else { return }
             peakMetalMB = msg["active_metal_mb"] as? Double ?? peakMetalMB
-            phase = isSessionActive ? .listening : .idle
+            guard isSessionActive else { return }
+            phase = .ready
+            markListeningWhenReady()
         case "unloaded":
             peakMetalMB = msg["active_metal_mb"] as? Double ?? 0
         case "user_transcript":
@@ -672,12 +732,12 @@ public final class WisdLiveCoordinator: ObservableObject {
                 let samples = pcmData.withUnsafeBytes { raw -> [Float] in
                     Array(raw.bindMemory(to: Float.self).prefix(count))
                 }
-                phase = .speaking
                 audioEngine.enqueuePlayback24k(samples)
             }
         case "turn_done":
+            synthesisFinished = true
             if let mem = msg["peak_metal_mb"] as? Double { peakMetalMB = mem }
-            if audioEngine.playbackRing.availableSamples == 0 && isSessionActive {
+            if audioEngine.playbackRing.availableSamples == 0 && audioEngine.speakerLevelRMS == 0 && isSessionActive {
                 phase = .listening
             }
         case "error":

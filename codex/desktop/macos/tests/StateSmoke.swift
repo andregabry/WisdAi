@@ -289,7 +289,18 @@ struct StateSmoke {
         precondition({ if case .speechOngoing = sigOngoing { return true }; return false }())
         let sigBargeIn = vad.processFrame(speechFrame, frameDurationMs: 20, assistantIsSpeaking: true, assistantPlaybackRMS: 0.02, vpioEchoCancellationActive: true)
         precondition({ if case .bargeInDetected = sigBargeIn { return true }; return false }())
-        _ = silentFrame
+        vad.reset()
+        _ = vad.processFrame(speechFrame, frameDurationMs: 20, assistantIsSpeaking: false, assistantPlaybackRMS: 0, vpioEchoCancellationActive: true)
+        let afterTransient = vad.processFrame(silentFrame, frameDurationMs: 20, assistantIsSpeaking: false, assistantPlaybackRMS: 0, vpioEchoCancellationActive: true)
+        precondition(afterTransient == .discardShortTurn)
+        for _ in 0..<4 {
+            _ = vad.processFrame(speechFrame, frameDurationMs: 20, assistantIsSpeaking: false, assistantPlaybackRMS: 0, vpioEchoCancellationActive: true)
+        }
+        var endOfShortWord = WisdLiveTurnSignal.silence
+        for _ in 0..<12 {
+            endOfShortWord = vad.processFrame(silentFrame, frameDurationMs: 20, assistantIsSpeaking: false, assistantPlaybackRMS: 0, vpioEchoCancellationActive: true)
+        }
+        precondition(endOfShortWord == .endOfTurn(utteranceDurationMs: 80))
 
         let tracker = WisdLiveLatencyTracker()
         tracker.recordInferenceTtfaMs(120); tracker.recordInferenceTtfaMs(140); tracker.recordInferenceTtfaMs(220)

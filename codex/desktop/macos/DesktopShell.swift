@@ -220,7 +220,7 @@ struct DesktopView: View {
                         .keyboardShortcut("b", modifiers: [.command, .option])
 
                         Button("") {
-                            liveCoordinator.presentSession()
+                            if page == .chat { liveCoordinator.presentSession() }
                         }
                         .keyboardShortcut("l", modifiers: [.command, .option])
                     }
@@ -230,13 +230,6 @@ struct DesktopView: View {
             }
             .padding(.bottom, 2).padding(.trailing, 2)
         }
-        .overlay {
-            if liveCoordinator.isSessionPresented {
-                WisdLiveImmersiveView(coordinator: liveCoordinator, audio: liveCoordinator.audioEngine)
-                    .transition(.opacity)
-            }
-        }
-        .animation(.easeInOut(duration: 0.22), value: liveCoordinator.isSessionPresented)
         .background(DesktopStyle.rail)
         .foregroundStyle(DesktopStyle.ink)
         .font(.system(size: 14))
@@ -246,7 +239,18 @@ struct DesktopView: View {
         .onReceive(timer) { _ in workspace.recovery.tick(); local.runDue(using: workspace) }
         .onChange(of: workspace.ready) { local.runDue(using: workspace) }
         .onChange(of: workspace.accountIdentity) { local.runDue(using: workspace) }
-        .onChange(of: workspace.project) { rememberProject() }
+        .onChange(of: workspace.project) {
+            if liveCoordinator.isSessionPresented { liveCoordinator.dismissSession() }
+            rememberProject()
+        }
+        .onChange(of: workspace.selected) { old, new in
+            if old != nil && old != new && liveCoordinator.isSessionPresented {
+                liveCoordinator.dismissSession()
+            }
+        }
+        .onChange(of: page) {
+            if page != .chat && liveCoordinator.isSessionPresented { liveCoordinator.dismissSession() }
+        }
         .sheet(isPresented: $showSearch) { searchDialog.presentationBackground(.clear) }
         .sheet(item: $renameThread) { thread in renameDialog(thread).presentationBackground(.clear) }
         .sheet(isPresented: $showSettings) {
@@ -849,7 +853,7 @@ struct DesktopView: View {
                 transcript
                 approvals
                 errorBanner
-                composer.padding(.horizontal, 28).padding(.bottom, 18)
+                chatComposer.padding(.horizontal, 28).padding(.bottom, 18)
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
@@ -903,7 +907,7 @@ struct DesktopView: View {
                     Text(workspace.temporaryChat ? "Chat temporário" : currentProjectName != nil ? "O que vamos fazer em \(currentProjectName!)?" : "Por onde começamos?")
                         .font(.system(size: 26, weight: .regular)).multilineTextAlignment(.center)
                         .padding(.bottom, 36)
-                    composer
+                    chatComposer
                     VStack(spacing: 6) {
                         suggestion("Revisar as alterações do projeto", icon: "arrow.triangle.branch",
                                    prompt: "Revise as alterações atuais do projeto e aponte riscos e testes pendentes.")
@@ -930,6 +934,17 @@ struct DesktopView: View {
                 Image(systemName: "arrow.up.left").font(.system(size: 11)).opacity(0.4)
             }.foregroundStyle(DesktopStyle.muted).padding(.horizontal, 16).frame(height: 45).modifier(DesktopHover())
         }
+    }
+
+    private var chatComposer: some View {
+        VStack(spacing: 18) {
+            if liveCoordinator.isSessionPresented {
+                WisdLiveVoiceOrb(coordinator: liveCoordinator, audio: liveCoordinator.audioEngine)
+                    .transition(.opacity)
+            }
+            composer
+        }
+        .animation(.easeInOut(duration: 0.18), value: liveCoordinator.isSessionPresented)
     }
 
     private var composer: some View {
@@ -1142,53 +1157,56 @@ struct DesktopView: View {
 
                 Spacer(minLength: 4)
 
-                // Botão de Enviar Mensagem / Parar geração / Intervir + Acesso rápido WisdAI Live
-                HStack(spacing: 6) {
-                    Button {
-                        liveCoordinator.presentSession()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "waveform")
-                                .font(.system(size: 12.5, weight: .semibold))
-                            if liveCoordinator.isSessionActive {
-                                Text(liveCoordinator.currentPersonality.name)
-                                    .font(.system(size: 11, weight: .semibold))
+                if liveCoordinator.isSessionPresented {
+                    WisdLiveComposerControls(coordinator: liveCoordinator, audio: liveCoordinator.audioEngine)
+                } else {
+                    HStack(spacing: 6) {
+                        Button {
+                            liveCoordinator.presentSession()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "waveform")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                if liveCoordinator.isSessionActive {
+                                    Text(liveCoordinator.currentPersonality.name)
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
                             }
-                        }
-                        .padding(.horizontal, liveCoordinator.isSessionActive ? 9 : 0)
-                        .frame(minWidth: 32, minHeight: 32, maxHeight: 32)
-                        .foregroundStyle(liveCoordinator.isSessionActive ? .white : DesktopStyle.muted)
-                        .background(
-                            liveCoordinator.isSessionActive ? WisdTheme.success : DesktopStyle.hover,
-                            in: Capsule()
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                    .accessibilityLabel("Conversar ao vivo com WisdAI Live")
-                    .help("Abrir WisdAI Live e iniciar voz local (\(liveCoordinator.currentPersonality.name))")
-
-                    Button {
-                        if workspace.busy && !hasPromptText {
-                            workspace.interrupt()
-                        } else if canSend {
-                            send()
-                        }
-                    } label: {
-                        let isStop = workspace.busy && !hasPromptText
-                        Image(systemName: isStop ? "stop.fill" : "arrow.up")
-                            .font(.system(size: 14, weight: .bold))
-                            .frame(width: 32, height: 32)
-                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, liveCoordinator.isSessionActive ? 9 : 0)
+                            .frame(minWidth: 32, minHeight: 32, maxHeight: 32)
+                            .foregroundStyle(liveCoordinator.isSessionActive ? .white : DesktopStyle.muted)
                             .background(
-                                isStop ? Color.red : (canSend ? Color(red: 0.43, green: 0.28, blue: 0.72) : Color(white: 0.28)),
-                                in: Circle()
+                                liveCoordinator.isSessionActive ? WisdTheme.success : DesktopStyle.hover,
+                                in: Capsule()
                             )
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .accessibilityLabel("Conversar ao vivo com WisdAI Live")
+                        .help("Abrir WisdAI Live e iniciar voz local (\(liveCoordinator.currentPersonality.name))")
+
+                        Button {
+                            if workspace.busy && !hasPromptText {
+                                workspace.interrupt()
+                            } else if canSend {
+                                send()
+                            }
+                        } label: {
+                            let isStop = workspace.busy && !hasPromptText
+                            Image(systemName: isStop ? "stop.fill" : "arrow.up")
+                                .font(.system(size: 14, weight: .bold))
+                                .frame(width: 32, height: 32)
+                                .foregroundStyle(Color.white)
+                                .background(
+                                    isStop ? Color.red : (canSend ? Color(red: 0.43, green: 0.28, blue: 0.72) : Color(white: 0.28)),
+                                    in: Circle()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .disabled(!canSend && !workspace.busy)
+                        .accessibilityLabel(workspace.busy && !hasPromptText ? "Parar geração" : "Enviar mensagem")
                     }
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                    .disabled(!canSend && !workspace.busy)
-                    .accessibilityLabel(workspace.busy && !hasPromptText ? "Parar geração" : "Enviar mensagem")
                 }
             }
             .padding(.horizontal, 14)
