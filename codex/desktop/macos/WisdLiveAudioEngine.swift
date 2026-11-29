@@ -111,6 +111,7 @@ public enum WisdLiveTurnSignal: Equatable, Sendable {
     case silence
     case speechOngoing(rms: Float)
     case hesitationPause(silenceMs: Int)
+    case continuingSilence
     case endOfTurn(utteranceDurationMs: Int)
     case discardShortTurn
     case bargeInDetected(rms: Float)
@@ -180,7 +181,8 @@ public final class WisdLiveTurnDetector: @unchecked Sendable {
             consecutiveSpeechMs = 0
             if inUserTurn {
                 consecutiveSilenceMs += frameDurationMs
-                if consecutiveSilenceMs >= endOfTurnSilenceMs {
+                let endpoint = endOfTurnSilenceMs + (utteranceSpeechMs >= 1_400 ? 160 : 0)
+                if consecutiveSilenceMs >= endpoint {
                     let totalMs = utteranceSpeechMs
                     inUserTurn = false
                     utteranceSpeechMs = 0
@@ -190,6 +192,7 @@ public final class WisdLiveTurnDetector: @unchecked Sendable {
                 if consecutiveSilenceMs >= hesitationPauseThresholdMs {
                     return .hesitationPause(silenceMs: consecutiveSilenceMs)
                 }
+                return .continuingSilence
             }
             if !inUserTurn && utteranceSpeechMs > 0 {
                 utteranceSpeechMs = 0
@@ -291,6 +294,20 @@ private final class WisdLiveAtomicFloat: @unchecked Sendable {
         os_unfair_lock_unlock(&lock)
     }
 
+    func raisePeak(_ value: Float) {
+        os_unfair_lock_lock(&lock)
+        storage = max(storage, value)
+        os_unfair_lock_unlock(&lock)
+    }
+
+    func take() -> Float {
+        os_unfair_lock_lock(&lock)
+        let value = storage
+        storage = 0
+        os_unfair_lock_unlock(&lock)
+        return value
+    }
+
     func load() -> Float {
         os_unfair_lock_lock(&lock)
         let v = storage
@@ -326,6 +343,8 @@ public final class WisdLiveAudioEngine: ObservableObject {
     public var onPlaybackStarted: (() -> Void)?
     public var onRouteFailure: ((String) -> Void)?
     public private(set) var captureFrames = 0
+    public private(set) var mutedCaptureFrames = 0
+    public private(set) var hasCaptureSignal = false
     private var capturePeakSinceProbe: Float = 0
     public private(set) var playbackFrames = 0
     public private(set) var inputDeviceSampleRate: Double = 0
@@ -336,10 +355,12 @@ public final class WisdLiveAudioEngine: ObservableObject {
     private var pumpTask: Task<Void, Never>?
     private var configObserver: NSObjectProtocol?
     private var restartAttempts = 0
+    private var usePlainInputForSession = false
     private var isAssistantPlaying: Bool { currentPlaybackRMSBox.load() > 0 || playbackRing.availableSamples > 0 }
     private var wasAssistantPlaying = false
     private let currentPlaybackRMSBox = WisdLiveAtomicFloat()
     private let renderedFramesBox = WisdLiveAtomicFloat()
+    private let nativeCapturePeak = WisdLiveAtomicFloat()
 
     public init() {}
 
@@ -392,8 +413,11 @@ public final class WisdLiveAudioEngine: ObservableObject {
         }
 
         do {
+            usePlainInputForSession = false
             try startWithVoiceProcessingFallback()
             captureFrames = 0
+            mutedCaptureFrames = 0
+            hasCaptureSignal = false
             capturePeakSinceProbe = 0
             playbackFrames = 0
             renderedFramesBox.store(0)
@@ -424,6 +448,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
         speakerLevelRMS = 0
         currentPlaybackRMSBox.store(0)
         wasAssistantPlaying = false
+        hasCaptureSignal = false
         isRunning = false
     }
 
@@ -440,6 +465,19 @@ public final class WisdLiveAudioEngine: ObservableObject {
     func takeCapturePeakRMS() -> Float {
         defer { capturePeakSinceProbe = 0 }
         return capturePeakSinceProbe
+    }
+
+    func takeNativeCapturePeak() -> Float { nativeCapturePeak.take() }
+
+    func recoverZeroCapture() throws {
+        usePlainInputForSession = true
+        if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
+        configObserver = nil
+        captureRing.clear()
+        turnDetector.reset()
+        nativeCapturePeak.store(0)
+        try configureAndStartEngine(voiceProcessing: false)
+        observeConfigurationChanges()
     }
 
     private func requestMicrophonePermissionIfNeeded() async -> Bool {
@@ -460,6 +498,10 @@ public final class WisdLiveAudioEngine: ObservableObject {
     }
 
     private func startWithVoiceProcessingFallback() throws {
+        if usePlainInputForSession {
+            try configureAndStartEngine(voiceProcessing: false)
+            return
+        }
         do {
             try configureAndStartEngine(voiceProcessing: true)
         } catch {
@@ -516,6 +558,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
         let captureTracker = latencyTracker
         let playbackRMSBox = currentPlaybackRMSBox
         let renderedFrames = renderedFramesBox
+        let nativePeak = nativeCapturePeak
 
         // Real-time Source Node pulling cleanly from playbackRing at 24 kHz mono (zero locks/allocs that block capture!)
         let srcNode = AVAudioSourceNode(format: sourcePlayFormat) { _, _, frameCount, audioBufferList -> OSStatus in
@@ -537,6 +580,18 @@ public final class WisdLiveAudioEngine: ObservableObject {
 
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwInputFormat) { pcmBuffer, _ in
             let t0 = CFAbsoluteTimeGetCurrent()
+            if let channels = pcmBuffer.floatChannelData {
+                let stride = pcmBuffer.stride
+                var peak: Float = 0
+                for channel in 0..<Int(pcmBuffer.format.channelCount) {
+                    let pointer = channels[pcmBuffer.format.isInterleaved ? 0 : channel]
+                    let offset = pcmBuffer.format.isInterleaved ? channel : 0
+                    for frame in 0..<Int(pcmBuffer.frameLength) {
+                        peak = max(peak, abs(pointer[frame * stride + offset]))
+                    }
+                }
+                nativePeak.raisePeak(peak)
+            }
             if let converted = AVAudioPCMBuffer(
                    pcmFormat: targetCapFormat,
                    frameCapacity: AVAudioFrameCount(Double(pcmBuffer.frameLength) * (Self.captureSampleRate / hwInputFormat.sampleRate) + 32)
@@ -587,15 +642,16 @@ public final class WisdLiveAudioEngine: ObservableObject {
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] notification in
+            let changedEngine = notification.object as? AVAudioEngine
             Task { @MainActor [weak self] in
-                await self?.recoverAudioRouteIfNeeded()
+                await self?.recoverAudioRouteIfNeeded(changedEngine)
             }
         }
     }
 
-    private func recoverAudioRouteIfNeeded() async {
-        guard isRunning else { return }
+    private func recoverAudioRouteIfNeeded(_ changedEngine: AVAudioEngine?) async {
+        guard isRunning, let changedEngine, engine === changedEngine else { return }
         guard restartAttempts < 3 else {
             let detail = "Dispositivo de áudio desconectado repetidamente."
             lastAudioError = detail
@@ -606,7 +662,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
         restartAttempts += 1
         try? await Task.sleep(nanoseconds: UInt64(150_000_000 * restartAttempts))
         do {
-            guard isRunning else { return }
+            guard isRunning, engine === changedEngine else { return }
             try startWithVoiceProcessingFallback()
             observeConfigurationChanges()
             lastAudioError = nil
@@ -646,12 +702,14 @@ public final class WisdLiveAudioEngine: ObservableObject {
                     let frame = self.captureRing.readArray(maxSamples: chunkSize16k)
                     self.captureFrames += frame.count
                     if self.isMuted {
+                        self.mutedCaptureFrames += frame.count
                         self.micLevelRMS = 0
                         continue
                     }
                     var sq: Float = 0
                     for s in frame { sq += s * s }
                     self.micLevelRMS = sqrt(sq / Float(max(1, frame.count)))
+                    if self.micLevelRMS > 0 { self.hasCaptureSignal = true }
                     self.capturePeakSinceProbe = max(self.capturePeakSinceProbe, self.micLevelRMS)
                     let signal = self.turnDetector.processFrame(
                         frame,

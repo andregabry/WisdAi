@@ -60,6 +60,9 @@ public final class WisdLiveCoordinator: ObservableObject {
     @Published public private(set) var pipelineEvents: [String] = []
     private var pipelineSessionID = UUID()
     private var detectedSpeech = false
+    private var preRollPCM: [Float] = []
+    private var probedPlainInput = false
+    private var discardedCaptureFrames = 0
     private var renderedTurnID: String?
     private let pipelineClock = ISO8601DateFormatter()
     private let pipelineLogger = Logger(subsystem: "local.wisdai.desktop", category: "LivePipeline")
@@ -234,6 +237,9 @@ public final class WisdLiveCoordinator: ObservableObject {
         pipelineSessionID = UUID()
         pipelineEvents.removeAll()
         detectedSpeech = false
+        preRollPCM.removeAll()
+        probedPlainInput = false
+        discardedCaptureFrames = 0
         renderedTurnID = nil
         recordPipeline("session.requested")
         isSessionPresented = true
@@ -312,6 +318,7 @@ public final class WisdLiveCoordinator: ObservableObject {
         audioEngine.stop()
         stopWorkerProcess()
         utterancePCMBuffer.removeAll()
+        preRollPCM.removeAll()
         isSessionActive = false
         phase = .idle
     }
@@ -354,7 +361,7 @@ public final class WisdLiveCoordinator: ObservableObject {
     }
 
     private func markListeningWhenReady() {
-        guard phase == .ready, audioEngine.isRunning, audioEngine.captureFrames > 0 else { return }
+        guard phase == .ready, audioEngine.isRunning, audioEngine.hasCaptureSignal else { return }
         startupTimeout?.cancel()
         startupTimeout = nil
         recordPipeline("capture.physical_pcm", result: "samples=\(audioEngine.captureFrames)")
@@ -375,25 +382,35 @@ public final class WisdLiveCoordinator: ObservableObject {
             switch signal {
             case .bargeInDetected:
                 self.handleUserBargeIn(initialFrame: frame)
-            case .speechOngoing, .hesitationPause:
+            case .speechOngoing, .hesitationPause, .continuingSilence:
                 if !self.detectedSpeech {
                     self.detectedSpeech = true
                     self.recordPipeline("vad.speech")
+                    self.utterancePCMBuffer.append(contentsOf: self.preRollPCM)
+                    self.preRollPCM.removeAll(keepingCapacity: true)
                 }
                 self.utterancePCMBuffer.append(contentsOf: frame)
                 if self.utterancePCMBuffer.count >= 30 * Int(WisdLiveAudioEngine.captureSampleRate) {
+                    self.recordPipeline("vad.endpoint", result: "reason=buffer_limit")
                     self.flushUtteranceToWorker()
                 }
-            case .endOfTurn:
+            case .endOfTurn(let spokenMs):
+                self.recordPipeline("vad.endpoint", result: "reason=pause,speech_ms=\(spokenMs)")
                 self.flushUtteranceToWorker()
             case .discardShortTurn:
                 if self.detectedSpeech && self.utterancePCMBuffer.count >= 640 {
                     self.recordPipeline("vad.discarded_short_turn")
                 }
                 self.detectedSpeech = false
+                self.discardedCaptureFrames += self.utterancePCMBuffer.count
                 self.utterancePCMBuffer.removeAll(keepingCapacity: true)
             case .silence:
-                break
+                self.preRollPCM.append(contentsOf: frame)
+                let excess = self.preRollPCM.count - 2_560
+                if excess > 0 {
+                    self.discardedCaptureFrames += excess
+                    self.preRollPCM.removeFirst(excess)
+                }
             }
         }
         audioEngine.onPlaybackStarted = { [weak self] in
@@ -406,7 +423,9 @@ public final class WisdLiveCoordinator: ObservableObject {
                 self.recordPipeline("playback.core_audio_render")
             }
             if let submitted = self.submittedAudioAt {
-                self.lastEndOfSpeechToRenderMs = Double(DispatchTime.now().uptimeNanoseconds - submitted) / 1_000_000
+                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - submitted) / 1_000_000
+                self.lastEndOfSpeechToRenderMs = elapsed
+                self.recordPipeline("response.latency", result: String(format: "submit_to_render_ms=%.0f", elapsed))
                 self.submittedAudioAt = nil
             }
             self.phase = .speaking
@@ -421,14 +440,20 @@ public final class WisdLiveCoordinator: ObservableObject {
     public func toggleMicrophone() {
         let muted = !audioEngine.isMuted
         audioEngine.setMuted(muted)
-        if muted { utterancePCMBuffer.removeAll(keepingCapacity: true) }
+        if muted {
+            detectedSpeech = false
+            utterancePCMBuffer.removeAll(keepingCapacity: true)
+            preRollPCM.removeAll(keepingCapacity: true)
+        }
     }
 
     private func handleUserBargeIn(initialFrame: [Float]) {
         recordPipeline("playback.interrupted")
         let cancelMs = audioEngine.abortPlaybackForBargeIn()
         cancelActiveGeneration()
-        utterancePCMBuffer = initialFrame
+        if utterancePCMBuffer.isEmpty { utterancePCMBuffer.append(contentsOf: preRollPCM) }
+        preRollPCM.removeAll(keepingCapacity: true)
+        utterancePCMBuffer.append(contentsOf: initialFrame)
         phase = .interrupted
         statusBanner = String(format: "Interrupção detectada (%.1f ms)", cancelMs)
     }
@@ -637,8 +662,30 @@ public final class WisdLiveCoordinator: ObservableObject {
                 levelSamples += 1
                 if levelSamples.isMultiple(of: 2) {
                     let peak = self.audioEngine.takeCapturePeakRMS()
+                    let nativePeak = self.audioEngine.takeNativeCapturePeak()
                     let threshold = self.audioEngine.turnDetector.currentListeningThresholdRMS
-                    self.recordPipeline("capture.level", result: String(format: "peak=%.5f,threshold=%.5f,muted=%@", peak, threshold, self.audioEngine.isMuted ? "true" : "false"))
+                    let audio = self.audioEngine
+                    let levels = String(format: "native_peak=%.3g,pcm_rms_peak=%.3g,noise_floor=%.3g,threshold=%.3g",
+                                        nativePeak, peak, audio.turnDetector.currentNoiseFloorRMS, threshold)
+                    self.recordPipeline("capture.level", result: "\(levels),samples=\(audio.captureFrames),discarded=\(self.discardedCaptureFrames + audio.mutedCaptureFrames),vad=\(self.detectedSpeech ? "speech" : "idle")")
+                    if !audio.isMuted, audio.captureFrames > 0, !audio.hasCaptureSignal {
+                        if audio.isVPIOActive, !self.probedPlainInput {
+                            self.probedPlainInput = true
+                            let stage = nativePeak > 0 ? "converted_pcm_zero" : "native_pcm_zero"
+                            self.recordPipeline("capture.fallback", result: stage)
+                            do {
+                                try audio.recoverZeroCapture()
+                            } catch {
+                                self.failSession("Não foi possível reabrir o microfone sem o processamento de voz do macOS.")
+                                break
+                            }
+                        } else {
+                            self.failSession(nativePeak > 0
+                                ? "O microfone entrega sinal, mas a conversão para PCM saiu nula."
+                                : "O dispositivo de entrada está entregando apenas silêncio digital.")
+                            break
+                        }
+                    }
                 }
                 criticalSamples = self.hardwareSnapshot.shouldPauseHeavyInference ? criticalSamples + 1 : 0
                 if criticalSamples >= 2 {
@@ -815,7 +862,8 @@ public final class WisdLiveCoordinator: ObservableObject {
         case "user_transcript":
             if let text = msg["text"] as? String, !text.isEmpty {
                 recognizedVoiceTurns += 1
-                recordPipeline("asr.completed")
+                let ms = submittedAudioAt.map { Double(DispatchTime.now().uptimeNanoseconds - $0) / 1_000_000 }
+                recordPipeline("asr.completed", result: ms.map { String(format: "submit_to_asr_ms=%.0f", $0) } ?? "ok")
                 appendTranscript(role: "Você", text: text)
             } else {
                 recordPipeline("asr.empty", result: "no_text")
