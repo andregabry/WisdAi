@@ -34,3 +34,9 @@ Em 24 turnos digitais com a mesma frase como controle, no M2 de 8 GiB, as distri
 O pico Metal do worker foi 1.683,7 MiB. As medições começam no envio do PCM após o endpoint e excluem espera de fim de fala, caminho acústico e decisões abertas do modelo, pois a pergunta de teste segue o caminho determinístico de verificação do microfone. A medição anterior de 1,67–1,90 s aguardava todos os blocos antes de os enfileirar. O harness agora envia cada bloco ao Core Audio imediatamente. A diferença entre esses resultados mede também a mudança do harness. Com 24 observações, P99 corresponde ao máximo observado. A meta de ASR abaixo de 300 ms ainda não foi alcançada nesse teste.
 
 O diagnóstico da sessão mede o tempo desde o último frame classificado como fala, do preparo de contexto e da decisão no worker, além do tempo até ao render. O tempo de esvaziamento do buffer durante a interrupção não é uma medida acústica de corte no alto-falante.
+
+## Revisão instalada
+
+O build `5d22f53` foi compilado, verificado e instalado em Aplicativos. Passaram StateSmoke, RecoverySmoke, os dez cenários Silero, ciclo de vida offline do chat e o teste do worker LFM3 com cancelamentos consecutivos, intenção de ferramenta, reconhecimento PT-BR e recuperação da referência textual «Aurora». O carregamento a frio nesse teste levou 3,43 s. A meta de inicialização com o modelo já residente ainda não foi medida separadamente.
+
+No teste local do modo híbrido, JARVIS com a referência autorizada produziu sete blocos e entregou o primeiro em 1.028 ms. ULTRON usou LFM3 sem a referência JARVIS e produziu oito blocos, com o primeiro em 468 ms. O processo híbrido atingiu 3.879,2 MiB de pico Metal cumulativo e manteve os pesos carregados durante as duas sínteses. Os números mostram custo e funcionamento do encaminhamento, sem avaliar semelhança vocal, expressividade ou pronúncia. O LFM3 permanece como padrão. Os áudios do teste não foram guardados nem publicados.
