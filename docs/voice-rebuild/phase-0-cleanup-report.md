@@ -129,16 +129,16 @@ Todas as verificações abaixo foram executadas após o último commit de códig
 
 ---
 
-## 6. Diretórios Locais de Modelos e Runtimes Legados (Não Deletados — Aguardando Autorização)
+## 6. Diretórios Locais de Modelos e Runtimes Legados (Limpeza Local Autorizada)
 
-Conforme diretriz de segurança operacional, os caches e runtimes legados armazenados fora do repositório **não foram apagados fisicamente** para evitar perda acidental antes da confirmação do utilizador. Totais medidos com `du -shL` (resolvendo blobs de cache):
+Conforme autorização explícita do utilizador em `2026-11-29`, os diretórios e caches legados abaixo foram **removidos do disco local** sem afetar `Database` (`1,5 MB`), `Chats` (`12 KB`), `Recovery` (`12 KB`), `Projects` (`0 B`) nem `voice-profiles/jarvis/`:
 
-| Diretório Local | Conteúdo Identificado | Espaço Ocupado | Ação Recomendada (após sua autorização) |
+| Diretório Local | Conteúdo Identificado | Tamanho Medido | Estado Atual |
 | :--- | :--- | :--- | :--- |
-| `~/Library/Application Support/WisdAI/Voice` | `kokoro-82m-ptbr-onnx`, `supertonic-3-multilang-int8`, `qwen3-1.7b-q4_k_m`, `llama-cpp-b12809-metal`, `sherpa-onnx-v1.13.8-arm64` | `1,5 GB` | Pode ser removido para liberar espaço (`rm -rf`) |
-| `~/Library/Application Support/WisdAI/OpenJarvis` | Ambiente `venv`, `bin/uv`, `memory`, `logs`, `run` | `336 MB` | Pode ser removido para liberar espaço (`rm -rf`) |
-| `~/.cache/huggingface/hub/models--Systran--faster-whisper-base` | Blobs em cache do modelo `Systran/faster-whisper-base` | `282 MB` | Opcional: remover se não for usado por outros projetos |
-| **Total elegível para limpeza local** | — | **`~2,1 GB`** | **Aguardando autorização explícita** |
+| `~/Library/Application Support/WisdAI/Voice` | `kokoro-82m-ptbr-onnx`, `supertonic-3-multilang-int8`, `qwen3-1.7b-q4_k_m`, `llama-cpp-b12809-metal`, `sherpa-onnx-v1.13.8-arm64` | `1,5 GB` | **Removido** (`rm -rf`) |
+| `~/Library/Application Support/WisdAI/OpenJarvis` | Ambiente `venv`, `bin/uv`, `memory`, `logs`, `run` | `336 MB` | **Removido** (`rm -rf`) |
+| `~/.cache/huggingface/hub/models--Systran--faster-whisper-base` | Referência + blob compartilhado (`blobs/0c/0c4d8d81...`, `~145 MB` reais) e `.locks` de `Systran/faster-whisper-base` | `282 MB` (`~145 MB` blob) | **Removido** (`rm -rf`) |
+| `~/.cache/huggingface/hub/` (blob residual órfão) | Blob compartilhado (`blobs/0c/0c0ac263...`, `312 MB`) + `.locks/models--hexgrad--Kokoro-82M` sem pasta `models--hexgrad--Kokoro-82M` ativa | `312 MB` | Preservado até autorização adicional |
 
 > **Nota adicional sobre artefatos locais ignorados:** o diretório `dist/` na raiz (com `WisdAI-V6.dmg` e `WisdAI.app` de 2026-11-27) e `codex/desktop/windows/dist/` estão listados no `.gitignore`, não integram o código versionado e contêm apenas builds locais anteriores; `/Applications/WisdAI.app` já foi atualizado com o build limpo desta fase.
 
