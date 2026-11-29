@@ -628,11 +628,18 @@ public final class WisdLiveCoordinator: ObservableObject {
         telemetryTimer?.cancel()
         telemetryTimer = Task { [weak self] in
             var criticalSamples = 0
+            var levelSamples = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
                 guard !Task.isCancelled, let self, self.isSessionActive else { break }
                 self.refreshHardwareAndCompatibility()
                 self.markListeningWhenReady()
+                levelSamples += 1
+                if levelSamples.isMultiple(of: 2) {
+                    let peak = self.audioEngine.takeCapturePeakRMS()
+                    let threshold = self.audioEngine.turnDetector.currentListeningThresholdRMS
+                    self.recordPipeline("capture.level", result: String(format: "peak=%.5f,threshold=%.5f,muted=%@", peak, threshold, self.audioEngine.isMuted ? "true" : "false"))
+                }
                 criticalSamples = self.hardwareSnapshot.shouldPauseHeavyInference ? criticalSamples + 1 : 0
                 if criticalSamples >= 2 {
                     self.pauseForResources("Pressão crítica de memória ou temperatura confirmada pelo macOS.")

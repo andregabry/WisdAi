@@ -118,14 +118,14 @@ public enum WisdLiveTurnSignal: Equatable, Sendable {
 
 /// Real-time adaptive VAD + hesitation vs end-of-turn detector + echo-aware barge-in gate.
 public final class WisdLiveTurnDetector: @unchecked Sendable {
-    private var noiseFloorRMS: Float = 0.002
+    private var noiseFloorRMS: Float = 0.00055
     private var consecutiveSpeechMs: Int = 0
     private var consecutiveSilenceMs: Int = 0
     private var utteranceSpeechMs: Int = 0
     private var inUserTurn: Bool = false
 
     public var baseSpeechMarginMultiplier: Float = 2.6
-    public var minimumSpeechThresholdRMS: Float = 0.006
+    public var minimumSpeechThresholdRMS: Float = 0.0015
     public var hesitationPauseThresholdMs: Int = 340
     public var endOfTurnSilenceMs: Int = 680
 
@@ -135,6 +135,7 @@ public final class WisdLiveTurnDetector: @unchecked Sendable {
     }
 
     public func reset() {
+        noiseFloorRMS = 0.00055
         consecutiveSpeechMs = 0
         consecutiveSilenceMs = 0
         utteranceSpeechMs = 0
@@ -168,7 +169,7 @@ public final class WisdLiveTurnDetector: @unchecked Sendable {
             ? (vpioEchoCancellationActive ? max(0.012, assistantPlaybackRMS * 0.35) : max(0.032, assistantPlaybackRMS * 0.95))
             : 0.0
 
-        let effectiveThreshold = max(minimumSpeechThresholdRMS, noiseFloorRMS * baseSpeechMarginMultiplier) + echoGuardBoost
+        let effectiveThreshold = currentListeningThresholdRMS + echoGuardBoost
         let looksLikeSpeech = rms > effectiveThreshold && zcr < 0.38
 
         if !looksLikeSpeech {
@@ -213,6 +214,9 @@ public final class WisdLiveTurnDetector: @unchecked Sendable {
     }
 
     public var currentNoiseFloorRMS: Float { noiseFloorRMS }
+    var currentListeningThresholdRMS: Float {
+        max(minimumSpeechThresholdRMS, noiseFloorRMS * baseSpeechMarginMultiplier)
+    }
 }
 
 /// Exact P50/P95/P99 latency metrics separating capture, inference, playback, and barge-in.
@@ -322,6 +326,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
     public var onPlaybackStarted: (() -> Void)?
     public var onRouteFailure: ((String) -> Void)?
     public private(set) var captureFrames = 0
+    private var capturePeakSinceProbe: Float = 0
     public private(set) var playbackFrames = 0
     public private(set) var inputDeviceSampleRate: Double = 0
     public private(set) var outputDeviceSampleRate: Double = 0
@@ -389,6 +394,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
         do {
             try startWithVoiceProcessingFallback()
             captureFrames = 0
+            capturePeakSinceProbe = 0
             playbackFrames = 0
             renderedFramesBox.store(0)
             restartAttempts = 0
@@ -429,6 +435,11 @@ public final class WisdLiveAudioEngine: ObservableObject {
         case .restricted: return "restricted"
         @unknown default: return "unknown"
         }
+    }
+
+    func takeCapturePeakRMS() -> Float {
+        defer { capturePeakSinceProbe = 0 }
+        return capturePeakSinceProbe
     }
 
     private func requestMicrophonePermissionIfNeeded() async -> Bool {
@@ -641,6 +652,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
                     var sq: Float = 0
                     for s in frame { sq += s * s }
                     self.micLevelRMS = sqrt(sq / Float(max(1, frame.count)))
+                    self.capturePeakSinceProbe = max(self.capturePeakSinceProbe, self.micLevelRMS)
                     let signal = self.turnDetector.processFrame(
                         frame,
                         frameDurationMs: 20,
