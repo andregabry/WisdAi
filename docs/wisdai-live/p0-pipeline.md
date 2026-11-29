@@ -64,3 +64,9 @@ O motor agora define explicitamente o mapa de canal na conversão mono do VPIO m
 O Silero v6 usa Core ML em CPU, com janelas de 32 ms, contexto recorrente, histerese e os mecanismos existentes de pre-roll, endpoint e interrupção. A compilação verifica os SHA-256 do modelo MIT e empacota uma cópia local. O modelo Core ML vem da conversão FluidInference fixada em `b419383c55c110e2c9271fa6ee0ea83d03c70d96`. Os dez cenários digitais passaram. Se o Core ML falhar, o log identifica a recuperação para o VAD de energia.
 
 - [Conversão Core ML fixada](https://huggingface.co/FluidInference/silero-vad-coreml/tree/b419383c55c110e2c9271fa6ee0ea83d03c70d96)
+
+A repetição HAL na entrada padrão de 48 kHz confirmou 240.128 amostras, RMS 0,0147 e pico 0,0675. O teste com o motor corrigido, microfone e áudio sintético apresentou RMS após conversão de 0,0161 e pico 0,0732 em uma janela de fala. Um ensaio acústico separado chegou ao reconhecimento, mas a transcrição não correspondeu à frase sintética esperada. Esse ensaio não valida o reconhecimento de fala humana no ambiente.
+
+O harness com entrada digital conhecida executou dois turnos em português no mesmo worker e recebeu respostas renderizadas no Core Audio. O reconhecimento levou 476–586 ms, o envio ao primeiro render levou 1,53–2,04 s e o pico Metal do LFM3 foi 1683,7 MiB. Os tempos excluem a fala física e a espera de endpoint. StateSmoke e RecoverySmoke também passaram. O harness é executado por `codex/desktop/macos/tests/run-live-digital-e2e.sh <python-do-runtime>`.
+
+A revisão `0391377` foi instalada em Aplicativos. O pacote contém o Silero compilado e foi verificado por hdiutil e codesign. A conclusão requer a sessão física no aplicativo instalado, incluindo fala baixa, reprodução audível, continuidade de contexto, projeto ativo, tarefa não destrutiva, interrupção e encerramento.
