@@ -20,3 +20,12 @@ O modelo continua LFM3-Audio-2B-MLX-4bit, licença LFM 1.0, revisão `221ddc7784
 - [PersonaPlex da NVIDIA](https://github.com/NVIDIA/personaplex)
 
 O anexo recebido continha apenas o texto. A comparação direta com a segunda imagem exige a própria imagem. A sessão do macOS reportou automação de interface desativada. Testes que dependem de clique, permissão de microfone, fala física, saída audível, interrupção física, continuidade de dez turnos e quinze minutos de carga não foram aprovados por inferência a partir do worker.
+
+## Resultados da revisão
+
+- StateSmoke e RecoverySmoke passaram, com teste novo de descarte de um transiente e aceitação de uma palavra curta.
+- O caso de estresse com dez prompts textuais revelou ferramentas indevidas em duas perguntas comuns e depois atingiu timeout. Na revalidação dirigida, as duas perguntas geraram respostas de conversa sem ferramentas, mesmo com contexto de projeto e Codex. A solicitação explícita ao Codex gerou exatamente um despacho, que não foi executado durante o teste do worker.
+- O teste de fala digital PT-BR reconheceu a pergunta e produziu resposta PCM; as duas medições de síntese deram 166,7 e 156,9 ms até o primeiro bloco, com pico de 1668,1 MB Metal. Estes tempos continuam restritos ao worker.
+- A prévia AppKit usa a hierarquia SwiftUI do app e mensagens descartáveis. Ela verifica a disposição da sidebar, do histórico, da esfera e dos controles, sem substituir a captura da sessão ativa.
+- Bundle ARM64 de `6dc480d` compilado, assinado localmente, verificado e instalado em paralelo em Aplicativos com o nome WisdAI Live Chat. A instância anterior estava aberta. O instalador ficou em `dist/WisdAI-Live-Chat.dmg`.
+- RecoveryLive executou a tarefa descartável pela ponte de voz com dois turnos da assinatura oficial. Confirmou troca de modelo, mesma conversa, três testes aprovados e limpeza da conversa descartável. Foi exercitado separadamente do teste de entrada falada.
