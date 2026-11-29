@@ -57,7 +57,7 @@ class EngineManager {
           { id: 'acc-claude-1', label: 'Claude Code CLI', provider: 'claude', email: 'claude@wisdai.local', active: false },
           { id: 'acc-deepseek-1', label: 'DeepSeek AI', provider: 'deepseek', email: 'deepseek@wisdai.local', active: false }
         ]
-      ], null, 2));
+      }, null, 2));
     }
 
     if (!fs.existsSync(this.apiKeysPath)) {
