@@ -109,9 +109,6 @@ WISDAI_TOOLS_SCHEMA = [
     },
 ]
 
-VALID_TOOL_NAMES: set[str] = {tool["function"]["name"] for tool in WISDAI_TOOLS_SCHEMA}
-
-
 def emit(payload: dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
     sys.stdout.flush()
@@ -322,6 +319,38 @@ def normalized_speech(text: str) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", "".join(c for c in unaccented if not unicodedata.combining(c))))
 
 
+def eligible_tools(utterance: str) -> set[str]:
+    """Only the current spoken request can enable Core tools."""
+    words = set(utterance.split())
+    project = bool(words & {"projeto", "projetos", "repositorio", "repositorios"})
+    task = bool(words & {"tarefa", "tarefas", "execucao", "testes"})
+    agent = bool(words & {"codex", "antigravity", "claude", "agente", "agentes"})
+    status = bool(words & {"estado", "status", "andamento", "resultado", "resultados"})
+    allowed = set()
+    if project and words & {"liste", "lista", "listar", "quais", "existem"}:
+        allowed.add("list_projects")
+    if project and (status or utterance.startswith("como esta ")):
+        allowed.add("query_active_project_status")
+    if task and status:
+        allowed.add("query_task_status")
+    if words & {"cotas", "cota", "limites", "agentes"}:
+        allowed.add("list_agents_and_quotas")
+    if words & {"issue", "issues"}:
+        allowed.add("query_github_issues")
+    if "nao" in words or utterance.startswith(("como ", "por que ", "o que ")):
+        return allowed
+    if task and words & {"cancele", "cancela", "cancelar", "interrompa"}:
+        allowed.add("cancel_task")
+    if project and words & {"selecione", "seleciona", "selecionar", "abra", "abre"}:
+        allowed.add("select_project")
+    target = project or task or agent or bool(words & {"backend", "frontend", "codigo", "build", "arquivo", "arquivos"})
+    action = words & {"pede", "peca", "analisa", "analise", "analisar", "verifica", "verifique", "revise",
+                      "audita", "audite", "corrige", "corrija", "corrigir", "implemente", "execute", "roda", "rode"}
+    if target and action:
+        allowed.add("dispatch_agent_task")
+    return allowed
+
+
 def evaluate_intent_and_reply(
     state: LiveWorkerState,
     req: dict[str, Any],
@@ -344,10 +373,13 @@ def evaluate_intent_and_reply(
               "calls": [{"name": "query_active_project_status", "arguments": {}}]})
         emit({"op": "intent_complete", "turn_id": turn_id, "has_tools": True})
         return
+    permitted = eligible_tools(command)
+    available_tools = [tool for tool in WISDAI_TOOLS_SCHEMA if tool["function"]["name"] in permitted]
     sys_prompt = (
         f"{req.get('system_prompt', '')}\n\n"
         f"Contexto atual do WisdAI Core:\n{req.get('context_summary', '')}\n\n"
         "Regras estritas de decisão:\n"
+        "- Você é o assistente. O usuário é a outra pessoa. Não atribua ao assistente o nome ou as ações do usuário.\n"
         "- NUNCA invente nomes de ferramentas (como greeting, reply ou chat). Use APENAS ferramentas da lista fornecida e SOMENTE quando houver pedido explícito de ação.\n"
         "- Se o usuário pedir para verificar, auditar, analisar código, corrigir erro, implementar, rodar testes ou acionar Codex/Antigravity/Claude (ex.: 'verifica o projeto WisdFin e pede ao Antigravity para corrigir o backend'), chame SEMPRE `dispatch_agent_task` (NUNCA `list_projects`).\n"
         "- Use `list_projects` SOMENTE para perguntas de listagem ('quais projetos existem', 'listar projetos').\n"
@@ -360,13 +392,13 @@ def evaluate_intent_and_reply(
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": transcript},
         ],
-        tools=WISDAI_TOOLS_SCHEMA,
+        tools=available_tools or None,
         task="chat",
         max_new_tokens=180,
         temperature=float(req.get("temperature", 0.2)),
     )
     raw_calls = parse_tool_calls(intent_out.text)
-    calls = [c for c in raw_calls if c.get("name") in VALID_TOOL_NAMES]
+    calls = [c for c in raw_calls if c.get("name") in permitted]
     reply_text = re.sub(r"<[^>]+>", "", intent_out.text).strip()
 
     if not calls and (raw_calls or normalized_speech(reply_text) == utterance or not reply_text):

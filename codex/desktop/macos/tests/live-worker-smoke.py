@@ -125,6 +125,13 @@ def main():
                 ], routing
                 assert receive()["op"] == "intent_complete"
 
+            for index, question in enumerate(("Quanto é dois mais três?", "Que dia vem depois de terça-feira?")):
+                send("process_text_turn", turn_id=f"conversation-{index}", text=question,
+                     context_summary="O projeto ativo tem tarefas do Codex em andamento.")
+                reply = receive()
+                assert reply["op"] == "assistant_text", reply
+                assert receive()["has_tools"] is False
+
             send("shutdown")
             assert receive()["op"] == "bye"
             assert worker.wait(timeout=10) == 0
