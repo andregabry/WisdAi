@@ -181,55 +181,6 @@ struct StateSmoke {
         let autoEffort = Workspace.resolveAgyModelAndEffort(requestedModel: "auto", accountModels: agyCatalog, selectedEffort: "high", level: .alto)
         precondition(autoEffort.model == "auto" && autoEffort.effortArg == "high")
 
-        // Natural voice synthesis helpers & Mulher/Homem gender options
-        precondition(AgentVoiceGender.female.displayName == "Mulher" && AgentVoiceGender.female.openAIVoiceName == "nova")
-        precondition(AgentVoiceGender.male.displayName == "Homem" && AgentVoiceGender.male.openAIVoiceName == "onyx")
-
-        let cleanedSpeech = VoiceController.cleanForSpeech("""
-        ✨ **Pronto!** Veja [notes.md](file:///Users/andregabry/Project/notes.md) e acesse https://example.com/docs.
-        ```swift
-        let x = 1
-        ```
-        Tudo compilado em `WisdAI`.
-        """)
-        precondition(!cleanedSpeech.contains("https://") && !cleanedSpeech.contains("file://") && !cleanedSpeech.contains("let x = 1") && !cleanedSpeech.contains("**"))
-        precondition(cleanedSpeech.contains("notes.md") && cleanedSpeech.contains("WisdAI"))
-
-        let longReply = "Primeiro analisamos os arquivos do projeto com calma. Em seguida aplicamos a correção no módulo de voz para soar mais humano! Por fim compilamos tudo sem erros."
-        let chunks = VoiceController.splitIntoNaturalSentences(longReply)
-        precondition(chunks.count == 3)
-
-        let backupGender = UserDefaults.standard.string(forKey: "wisdcode.voice.gender")
-        let backupCodexVoice = UserDefaults.standard.string(forKey: "wisdcode.voice.codexVoice")
-        defer {
-            if let backupGender {
-                UserDefaults.standard.set(backupGender, forKey: "wisdcode.voice.gender")
-            } else {
-                UserDefaults.standard.removeObject(forKey: "wisdcode.voice.gender")
-            }
-            if let backupCodexVoice {
-                UserDefaults.standard.set(backupCodexVoice, forKey: "wisdcode.voice.codexVoice")
-            } else {
-                UserDefaults.standard.removeObject(forKey: "wisdcode.voice.codexVoice")
-            }
-        }
-        let voiceCtrl = VoiceController()
-        voiceCtrl.voiceGender = .male
-        precondition(voiceCtrl.voiceGender == .male && voiceCtrl.activeCodexVoice.id == "cedar")
-        voiceCtrl.selectedCodexVoiceID = "coral"
-        precondition(voiceCtrl.voiceGender == .female && voiceCtrl.activeCodexVoice.id == "coral")
-
-        let conversationalInstr = Workspace.wrapConversationalVoiceInstruction("oi, me explica esse arquivo", projectName: "WisdAI")
-        precondition(conversationalInstr.contains("Assistente de Voz no Chat") && conversationalInstr.contains("oi, me explica esse arquivo"))
-        let codexPrompt = Workspace.codexVoiceSystemPrompt(projectName: "WisdAI")
-        precondition(codexPrompt.contains("Codex") && !codexPrompt.contains("Siri"))
-
-        // Garante ausência de rótulos Siri no catálogo de vozes exibido ao usuário
-        for opt in VoiceController.discoverPortugueseVoices() {
-            precondition(!opt.qualityBadge.localizedCaseInsensitiveContains("siri"))
-            precondition(!opt.name.localizedCaseInsensitiveContains("siri"))
-        }
-
         // Edição de mensagem já enviada: trunca histórico e mantém apenas contexto até a mensagem editada
         let m1 = Message(author: "Você", text: "Primeira pergunta", turnId: "t1")
         let m2 = Message(author: "WisdAI", text: "Primeira resposta", turnId: "t1")
@@ -253,61 +204,30 @@ struct StateSmoke {
         let firstEditCtx = Workspace.prepareContextForEditedMessage(in: history, messageID: m1.id, newText: "Nova primeira pergunta")
         precondition(firstEditCtx != nil && firstEditCtx!.truncatedMessages.isEmpty && firstEditCtx!.editedTitle == "Nova primeira pergunta")
 
-        // Regra de silêncio sensível ao contexto para evitar cortes prematuros no meio da frase
-        precondition(VoiceController.recommendedSilenceDelay(for: "Eu quero que você") == 2.9)
-        precondition(VoiceController.recommendedSilenceDelay(for: "Oi, tudo bem?") == 1.65)
-        precondition(VoiceController.recommendedSilenceDelay(for: "Analise os arquivos agora") == 2.15)
-        precondition(VoiceController.recommendedSilenceDelay(for: "") == 2.5)
+        // Migração segura de UserDefaults legados de voz preserva chaves Core (contas/projetos/modelo)
+        let cleanupSuite = "local.wisdai.cleanup.smoke.\(UUID().uuidString)"
+        let cleanupDefaults = UserDefaults(suiteName: cleanupSuite)!
+        defer { cleanupDefaults.removePersistentDomain(forName: cleanupSuite) }
+        cleanupDefaults.set("supertonic_3", forKey: "wisdai.voice.ttsEngineKind")
+        cleanupDefaults.set("male", forKey: "wisdcode.voice.gender")
+        cleanupDefaults.set("gpt-5", forKey: "wisdcode.model")
+        cleanupDefaults.set(1, forKey: "wisdcode.mode")
+        Workspace.cleanupObsoleteLegacyVoiceDefaults(defaults: cleanupDefaults)
+        precondition(cleanupDefaults.object(forKey: "wisdai.voice.ttsEngineKind") == nil)
+        precondition(cleanupDefaults.object(forKey: "wisdcode.voice.gender") == nil)
+        precondition(cleanupDefaults.string(forKey: "wisdcode.model") == "gpt-5")
+        precondition(cleanupDefaults.integer(forKey: "wisdcode.mode") == 1)
 
-        // Paridade 1:1 Codex Voice: prompts, saudação, continuidade JSON, catálogo e estado inicial
-        let catalogIds = Set(CodexVoicePreset.catalog.map(\.id))
-        precondition(Set(["marin", "coral", "juniper", "breeze", "cedar", "cove", "arbor", "spruce"]).isSubset(of: catalogIds))
-        precondition(CodexRealtimePromptCatalog.backendPrompt(userFirstName: "André Gabry", projectName: "WisdAI").contains("You are Codex"))
-        precondition(CodexRealtimePromptCatalog.startInstructions.contains("Realtime conversation started"))
-        precondition(CodexRealtimePromptCatalog.endInstructions.contains("Realtime conversation ended"))
-        precondition(CodexRealtimePromptCatalog.greetingDeveloperMessage(userFirstName: "André").contains("André"))
+        // Validação estrita de diretórios e ExecutionEventBus preservados no Core
+        let missingCheck = ProjectContextResolver.validateDirectorySync(path: "/tmp/wisdai-nonexistent-\(UUID().uuidString)")
+        precondition(!missingCheck.exists && !missingCheck.accessible && missingCheck.error != nil)
+        let validCtx = ProjectContextResolver.resolve(projectID: nil, projectName: "CoreTest", directoryPath: folder.path, inspectGit: false)
+        precondition(validCtx.hasValidWorkspaceDirectory && validCtx.projectName == "CoreTest")
+        let bus = ExecutionEventBus()
+        let meta = UnifiedMessageMetadata(conversationID: "c1", projectName: "CoreTest", workingDirectory: folder.path, agentID: "a1", agentDisplayName: "Codex", providerID: "openai", modelID: "gpt-5", reasoningEffort: "medium", reasoningEffortTitle: "Médio", inputSource: .text, permissionsMode: 1, sandboxPolicy: "workspace-write", approvalPolicy: "on-request")
+        bus.registerTaskMetadata(meta, prompt: "Teste Core")
+        precondition(bus.snapshot(for: "c1")?.status == "running")
 
-        let continuityTemp = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("wisdai-continuity-smoke-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: continuityTemp) }
-        let continuityStore = CodexRealtimeContinuityStore(fileURL: continuityTemp)
-        continuityStore.recordItem(threadId: "thread-smoke-1", role: "user", text: "Olá Codex")
-        continuityStore.recordItem(threadId: "thread-smoke-1", role: "assistant", text: "Oi! Tudo pronto.")
-        let reloadedContinuity = continuityStore.loadItems(for: "thread-smoke-1")
-        precondition(reloadedContinuity.count == 2)
-        precondition(reloadedContinuity[0].role == "user" && reloadedContinuity[0].text == "Olá Codex")
-        precondition(reloadedContinuity[1].role == "assistant" && reloadedContinuity[1].text == "Oi! Tudo pronto.")
-        let wavHeaderCheck = CodexVoiceAudioCues.makeWAVContainer(pcm16Mono: Data(repeating: 0, count: 64), sampleRate: 16_000, channels: 1)
-        precondition(wavHeaderCheck.count == 44 + 64 && String(data: wavHeaderCheck.prefix(4), encoding: .ascii) == "RIFF")
-        precondition(voiceCtrl.voicePhase == .inactive && voiceCtrl.voiceActivity == .idle && voiceCtrl.dictationPhase == .idle)
-
-        // Avisos naturais de espera longa e transição na conclusão
-        let toolWaitMsg = Workspace.longTaskWaitNoticeText(isToolExecution: true)
-        precondition(toolWaitMsg.contains("tempo") && toolWaitMsg.contains("aviso"))
-        let thinkWaitMsg = Workspace.longTaskWaitNoticeText(isToolExecution: false)
-        precondition(thinkWaitMsg.contains("tempo") && thinkWaitMsg.contains("concluída"))
-        let prefReply = Workspace.formatCompletedReplyForSpeech("Arquivo atualizado.", hadWaitNotice: true)
-        precondition(prefReply.hasPrefix("Pronto, a tarefa foi concluída.") && prefReply.contains("Arquivo atualizado."))
-        let alreadyPrefReply = Workspace.formatCompletedReplyForSpeech("Pronto, terminei tudo.", hadWaitNotice: true)
-        precondition(alreadyPrefReply == "Pronto, terminei tudo.")
-        let directReply = Workspace.formatCompletedReplyForSpeech("Oi, tudo bem!", hadWaitNotice: false)
-        precondition(directReply == "Oi, tudo bem!")
-
-        // Saudação automática inicial e seleção rápida de modelo conversacional em modo voz
-        let greetNew = Workspace.buildVoiceActivationGreeting(userFullName: "André Gabry", hasExistingMessages: false, projectName: "WisdAI")
-        precondition(greetNew.contains("André") && greetNew.contains("WisdAI"))
-        let greetExisting = Workspace.buildVoiceActivationGreeting(userFullName: "André Gabry", hasExistingMessages: true, projectName: nil)
-        precondition(greetExisting.contains("André"))
-        let gemAcc = AIAccount(
-            name: "Gemini",
-            provider: .gemini,
-            emailOrIdentity: "a@b.com",
-            cliInstalled: true,
-            models: ["gemini-4-hydrogen-high", "gemini-3.8-flash-low"]
-        )
-        precondition(Workspace.resolveFastVoiceModelIfConversational(chosenModel: "gemini-4-hydrogen-high", task: "Oi, tudo bem com você?", account: gemAcc) == "gemini-3.8-flash-low")
-        precondition(Workspace.resolveFastVoiceModelIfConversational(chosenModel: "gemini-4-hydrogen-high", task: "Analise os arquivos do projeto", account: gemAcc) == "gemini-4-hydrogen-high")
-
-        print("PASS: project edits/removal preserve files; same-provider accounts persist; catalogs stay scoped; revoked sessions blocked; plaintext credentials rejected; catalog parsing validated; real-time in-memory quota routing verified; internal SQLite chat persistence verified; reasoning effort decoupled from model switching; cross-provider model routing & fallback verified; Codex-style Mulher/Homem voice assistant & prosody verified; message editing & truncated context verified; voice silence detection verified; Codex 1:1 WebRTC continuity, prompts & WAV framing verified; minimal orb + chat wait/completion voice flow verified; natural voice greeting + fast conversational routing verified")
+        print("PASS: project edits/removal preserve files; same-provider accounts persist; catalogs stay scoped; revoked sessions blocked; plaintext credentials rejected; catalog parsing validated; real-time in-memory quota routing verified; internal SQLite chat persistence verified; reasoning effort decoupled from model switching; cross-provider model routing & fallback verified; message editing & truncated context verified; safe legacy voice defaults migration & core pipeline verified")
     }
 }
