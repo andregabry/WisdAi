@@ -1,0 +1,599 @@
+@preconcurrency import AVFoundation
+import Foundation
+import os
+
+/// Thread-safe circular PCM buffer decoupling CoreAudio real-time callbacks from inference workers.
+public final class WisdLivePCMBuffer: @unchecked Sendable {
+    private var storage: [Float]
+    private var readIndex: Int = 0
+    private var writeIndex: Int = 0
+    private var count: Int = 0
+    private var lock = os_unfair_lock_s()
+
+    public let capacity: Int
+    public private(set) var underrunCount: Int = 0
+    public private(set) var overrunCount: Int = 0
+
+    public init(capacity: Int) {
+        self.capacity = max(1024, capacity)
+        self.storage = [Float](repeating: 0, count: max(1024, capacity))
+    }
+
+    public var availableSamples: Int {
+        os_unfair_lock_lock(&lock)
+        let n = count
+        os_unfair_lock_unlock(&lock)
+        return n
+    }
+
+    public func write(_ samples: UnsafeBufferPointer<Float>) -> Int {
+        guard let base = samples.baseAddress, !samples.isEmpty else { return 0 }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        var writable = min(samples.count, capacity - count)
+        if writable < samples.count {
+            // Backpressure policy for live capture/playback: drop oldest frames instead of blocking real-time thread.
+            let drop = samples.count - writable
+            readIndex = (readIndex + drop) % capacity
+            count = max(0, count - drop)
+            overrunCount += 1
+            writable = min(samples.count, capacity - count)
+        }
+        let first = min(writable, capacity - writeIndex)
+        for i in 0..<first {
+            storage[writeIndex + i] = base[i]
+        }
+        let second = writable - first
+        for i in 0..<second {
+            storage[i] = base[first + i]
+        }
+        writeIndex = (writeIndex + writable) % capacity
+        count += writable
+        return writable
+    }
+
+    public func read(into destination: UnsafeMutableBufferPointer<Float>) -> Int {
+        guard let dst = destination.baseAddress, !destination.isEmpty else { return 0 }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        let readable = min(destination.count, count)
+        let first = min(readable, capacity - readIndex)
+        for i in 0..<first {
+            dst[i] = storage[readIndex + i]
+        }
+        let second = readable - first
+        for i in 0..<second {
+            dst[first + i] = storage[i]
+        }
+        if readable < destination.count {
+            for i in readable..<destination.count {
+                dst[i] = 0
+            }
+            if readable == 0 {
+                underrunCount += 1
+            }
+        }
+        readIndex = (readIndex + readable) % capacity
+        count -= readable
+        return readable
+    }
+
+    public func readArray(maxSamples: Int) -> [Float] {
+        guard maxSamples > 0 else { return [] }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        let readable = min(maxSamples, count)
+        guard readable > 0 else { return [] }
+        var out = [Float](repeating: 0, count: readable)
+        let first = min(readable, capacity - readIndex)
+        for i in 0..<first {
+            out[i] = storage[readIndex + i]
+        }
+        let second = readable - first
+        for i in 0..<second {
+            out[first + i] = storage[i]
+        }
+        readIndex = (readIndex + readable) % capacity
+        count -= readable
+        return out
+    }
+
+    public func clear() {
+        os_unfair_lock_lock(&lock)
+        readIndex = 0
+        writeIndex = 0
+        count = 0
+        os_unfair_lock_unlock(&lock)
+    }
+}
+
+public enum WisdLiveTurnSignal: Equatable, Sendable {
+    case silence
+    case speechOngoing(rms: Float)
+    case hesitationPause(silenceMs: Int)
+    case endOfTurn(utteranceDurationMs: Int)
+    case bargeInDetected(rms: Float)
+}
+
+/// Real-time adaptive VAD + hesitation vs end-of-turn detector + echo-aware barge-in gate.
+public final class WisdLiveTurnDetector: @unchecked Sendable {
+    private var noiseFloorRMS: Float = 0.004
+    private var consecutiveSpeechMs: Int = 0
+    private var consecutiveSilenceMs: Int = 0
+    private var utteranceSpeechMs: Int = 0
+    private var inUserTurn: Bool = false
+
+    public var baseSpeechMarginMultiplier: Float = 3.2
+    public var minimumSpeechThresholdRMS: Float = 0.014
+    public var hesitationPauseThresholdMs: Int = 340
+    public var endOfTurnSilenceMs: Int = 680
+
+    public init(hesitationMs: Int = 340, endOfTurnMs: Int = 680) {
+        self.hesitationPauseThresholdMs = hesitationMs
+        self.endOfTurnSilenceMs = endOfTurnMs
+    }
+
+    public func reset() {
+        consecutiveSpeechMs = 0
+        consecutiveSilenceMs = 0
+        utteranceSpeechMs = 0
+        inUserTurn = false
+    }
+
+    public func processFrame(
+        _ samples: [Float],
+        frameDurationMs: Int,
+        assistantIsSpeaking: Bool,
+        assistantPlaybackRMS: Float,
+        vpioEchoCancellationActive: Bool
+    ) -> WisdLiveTurnSignal {
+        guard !samples.isEmpty else { return .silence }
+        var sumSq: Float = 0
+        var zeroCrossings = 0
+        var prev = samples[0]
+        for s in samples {
+            sumSq += s * s
+            if (s >= 0 && prev < 0) || (s < 0 && prev >= 0) {
+                zeroCrossings += 1
+            }
+            prev = s
+        }
+        let rms = sqrt(sumSq / Float(samples.count))
+        let zcr = Float(zeroCrossings) / Float(max(1, samples.count))
+
+        // Echo protection: if speaker output is active without VPIO AEC or with residual bleed,
+        // require user mic energy well above expected echo reflection before triggering barge-in.
+        let echoGuardBoost: Float = assistantIsSpeaking
+            ? (vpioEchoCancellationActive ? max(0.012, assistantPlaybackRMS * 0.35) : max(0.032, assistantPlaybackRMS * 0.95))
+            : 0.0
+
+        let effectiveThreshold = max(minimumSpeechThresholdRMS, noiseFloorRMS * baseSpeechMarginMultiplier) + echoGuardBoost
+        let looksLikeSpeech = rms > effectiveThreshold && zcr < 0.38
+
+        if !looksLikeSpeech {
+            if !assistantIsSpeaking && !inUserTurn {
+                // Smoothly adapt ambient noise floor when room is quiet.
+                noiseFloorRMS = noiseFloorRMS * 0.94 + min(rms, 0.03) * 0.06
+            }
+            consecutiveSpeechMs = 0
+            if inUserTurn {
+                consecutiveSilenceMs += frameDurationMs
+                if consecutiveSilenceMs >= endOfTurnSilenceMs && utteranceSpeechMs >= 180 {
+                    let totalMs = utteranceSpeechMs
+                    inUserTurn = false
+                    utteranceSpeechMs = 0
+                    consecutiveSilenceMs = 0
+                    return .endOfTurn(utteranceDurationMs: totalMs)
+                }
+                if consecutiveSilenceMs >= hesitationPauseThresholdMs {
+                    return .hesitationPause(silenceMs: consecutiveSilenceMs)
+                }
+            }
+            return .silence
+        }
+
+        consecutiveSilenceMs = 0
+        consecutiveSpeechMs += frameDurationMs
+        utteranceSpeechMs += frameDurationMs
+
+        if assistantIsSpeaking && consecutiveSpeechMs >= 60 {
+            inUserTurn = true
+            return .bargeInDetected(rms: rms)
+        }
+
+        if consecutiveSpeechMs >= 40 {
+            inUserTurn = true
+        }
+        return .speechOngoing(rms: rms)
+    }
+
+    public var currentNoiseFloorRMS: Float { noiseFloorRMS }
+}
+
+/// Exact P50/P95/P99 latency metrics separating capture, inference, playback, and barge-in.
+public struct WisdLiveLatencyMetrics: Equatable, Sendable {
+    public let captureP50Ms: Double
+    public let inferenceTtfaP50Ms: Double
+    public let inferenceTtfaP95Ms: Double
+    public let inferenceTtfaP99Ms: Double
+    public let playbackQueueP50Ms: Double
+    public let bargeInLastMs: Double
+    public let bargeInP95Ms: Double
+
+    public static let empty = WisdLiveLatencyMetrics(
+        captureP50Ms: 0, inferenceTtfaP50Ms: 0, inferenceTtfaP95Ms: 0, inferenceTtfaP99Ms: 0,
+        playbackQueueP50Ms: 0, bargeInLastMs: 0, bargeInP95Ms: 0
+    )
+}
+
+public final class WisdLiveLatencyTracker: @unchecked Sendable {
+    private var captureSamples: [Double] = []
+    private var ttfaSamples: [Double] = []
+    private var playbackSamples: [Double] = []
+    private var bargeInSamples: [Double] = []
+    private let maxHistory = 64
+
+    public init() {}
+
+    public func recordCaptureMs(_ ms: Double) { append(&captureSamples, ms) }
+    public func recordInferenceTtfaMs(_ ms: Double) { append(&ttfaSamples, ms) }
+    public func recordPlaybackMs(_ ms: Double) { append(&playbackSamples, ms) }
+    public func recordBargeInMs(_ ms: Double) { append(&bargeInSamples, ms) }
+
+    public func snapshot() -> WisdLiveLatencyMetrics {
+        WisdLiveLatencyMetrics(
+            captureP50Ms: percentile(captureSamples, 50),
+            inferenceTtfaP50Ms: percentile(ttfaSamples, 50),
+            inferenceTtfaP95Ms: percentile(ttfaSamples, 95),
+            inferenceTtfaP99Ms: percentile(ttfaSamples, 99),
+            playbackQueueP50Ms: percentile(playbackSamples, 50),
+            bargeInLastMs: bargeInSamples.last ?? 0,
+            bargeInP95Ms: percentile(bargeInSamples, 95)
+        )
+    }
+
+    private func append(_ arr: inout [Double], _ value: Double) {
+        guard value.isFinite, value >= 0 else { return }
+        arr.append((value * 100).rounded() / 100)
+        if arr.count > maxHistory { arr.removeFirst() }
+    }
+
+    private func percentile(_ arr: [Double], _ p: Double) -> Double {
+        guard !arr.isEmpty else { return 0 }
+        let sorted = arr.sorted()
+        let idx = min(sorted.count - 1, max(0, Int(((p / 100.0) * Double(sorted.count - 1)).rounded())))
+        return sorted[idx]
+    }
+}
+
+private final class WisdLiveAtomicFloat: @unchecked Sendable {
+    private var lock = os_unfair_lock_s()
+    private var storage: Float = 0
+
+    func store(_ value: Float) {
+        os_unfair_lock_lock(&lock)
+        storage = value
+        os_unfair_lock_unlock(&lock)
+    }
+
+    func load() -> Float {
+        os_unfair_lock_lock(&lock)
+        let v = storage
+        os_unfair_lock_unlock(&lock)
+        return v
+    }
+}
+
+/// Native full-duplex CoreAudio I/O engine with VPIO hardware AEC/AGC/NS, decoupled ring buffers,
+/// automatic route-change recovery, and sub-150ms barge-in playback flush.
+@MainActor
+public final class WisdLiveAudioEngine: ObservableObject {
+    public static let captureSampleRate: Double = 16000.0
+    public static let playbackSampleRate: Double = 24000.0
+
+    @Published public private(set) var isRunning = false
+    @Published public private(set) var isMuted = false
+    @Published public private(set) var playbackEnabled = true
+    @Published public private(set) var isVPIOActive = false
+    @Published public private(set) var micLevelRMS: Float = 0
+    @Published public private(set) var speakerLevelRMS: Float = 0
+    @Published public private(set) var lastAudioError: String?
+    @Published public private(set) var activeInputDeviceName: String = "Padrão do sistema"
+    @Published public private(set) var latencyMetrics: WisdLiveLatencyMetrics = .empty
+
+    public let captureRing = WisdLivePCMBuffer(capacity: 16000 * 8)   // 8 s non-blocking 16 kHz capture ring
+    public let playbackRing = WisdLivePCMBuffer(capacity: 24000 * 12) // 12 s non-blocking 24 kHz playback ring
+    public let turnDetector = WisdLiveTurnDetector()
+    public let latencyTracker = WisdLiveLatencyTracker()
+
+    public var onCaptureFrame16k: (([Float], WisdLiveTurnSignal) -> Void)?
+    public var onPlaybackDrained: (() -> Void)?
+
+    private var engine: AVAudioEngine?
+    private var sourceNode: AVAudioSourceNode?
+    private var pumpTask: Task<Void, Never>?
+    private var configObserver: NSObjectProtocol?
+    private var restartAttempts = 0
+    private var isAssistantPlaying: Bool { playbackRing.availableSamples > 0 }
+    private var wasAssistantPlaying = false
+    private let currentPlaybackRMSBox = WisdLiveAtomicFloat()
+
+    public init() {}
+
+    public func setMuted(_ muted: Bool) {
+        isMuted = muted
+    }
+
+    public func setPlaybackEnabled(_ enabled: Bool) {
+        playbackEnabled = enabled
+        if !enabled {
+            playbackRing.clear()
+        }
+    }
+
+    /// Enqueues synthesized 24 kHz mono PCM chunks into the lock-free playback ring immediately.
+    public func enqueuePlayback24k(_ samples: [Float]) {
+        guard playbackEnabled, !samples.isEmpty else { return }
+        let t0 = CFAbsoluteTimeGetCurrent()
+        samples.withUnsafeBufferPointer { ptr in
+            _ = playbackRing.write(ptr)
+        }
+        latencyTracker.recordPlaybackMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+    }
+
+    /// Aborts speaker output immediately on user barge-in and records real cancellation latency in ms.
+    @discardableResult
+    public func abortPlaybackForBargeIn() -> Double {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        playbackRing.clear()
+        currentPlaybackRMSBox.store(0)
+        speakerLevelRMS = 0
+        wasAssistantPlaying = false
+        let elapsedMs = max(0.05, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+        latencyTracker.recordBargeInMs(elapsedMs)
+        latencyMetrics = latencyTracker.snapshot()
+        return elapsedMs
+    }
+
+    public func start() async -> Bool {
+        guard !isRunning else { return true }
+        lastAudioError = nil
+
+        let authorized = await requestMicrophonePermissionIfNeeded()
+        guard authorized else {
+            lastAudioError = "Permissão de microfone negada no macOS. Autorize em Ajustes do Sistema > Privacidade e Segurança > Microfone."
+            return false
+        }
+
+        do {
+            try configureAndStartEngine()
+            restartAttempts = 0
+            startCapturePumpLoop()
+            observeConfigurationChanges()
+            isRunning = true
+            return true
+        } catch {
+            teardownEngine()
+            lastAudioError = "Falha ao iniciar motor de áudio full-duplex: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    public func stop() {
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+            self.configObserver = nil
+        }
+        pumpTask?.cancel()
+        pumpTask = nil
+        teardownEngine()
+        captureRing.clear()
+        playbackRing.clear()
+        turnDetector.reset()
+        micLevelRMS = 0
+        speakerLevelRMS = 0
+        isRunning = false
+    }
+
+    private func requestMicrophonePermissionIfNeeded() async -> Bool {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            return true
+        case .notDetermined:
+            return await withCheckedContinuation { cont in
+                AVCaptureDevice.requestAccess(for: .audio) { granted in
+                    cont.resume(returning: granted)
+                }
+            }
+        case .denied, .restricted:
+            return false
+        @unknown default:
+            return false
+        }
+    }
+
+    private func configureAndStartEngine() throws {
+        teardownEngine()
+        let audioEngine = AVAudioEngine()
+        let inputNode = audioEngine.inputNode
+        let mainMixer = audioEngine.mainMixerNode
+
+        // Try enabling Apple VoiceProcessingIO (hardware AEC + AGC + noise suppression)
+        // cleanly, verifying output format remains valid before connecting graph nodes (-10875 guard).
+        var vpioEnabled = false
+        do {
+            try inputNode.setVoiceProcessingEnabled(true)
+            vpioEnabled = true
+        } catch {
+            vpioEnabled = false
+        }
+
+        let hwInputFormat = inputNode.outputFormat(forBus: 0)
+        let hwOutputFormat = mainMixer.outputFormat(forBus: 0)
+        guard hwInputFormat.sampleRate > 0, hwInputFormat.channelCount > 0,
+              hwOutputFormat.sampleRate > 0, hwOutputFormat.channelCount > 0 else {
+            throw NSError(
+                domain: "WisdLiveAudioEngine",
+                code: -10875,
+                userInfo: [NSLocalizedDescriptionKey: "Dispositivo de áudio com formato inválido (\(hwInputFormat.sampleRate) Hz / \(hwInputFormat.channelCount) ch)."]
+            )
+        }
+
+        guard let targetCapFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: Self.captureSampleRate,
+            channels: 1,
+            interleaved: false
+        ),
+        let sourcePlayFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: Self.playbackSampleRate,
+            channels: 1,
+            interleaved: false
+        ) else {
+            throw NSError(domain: "WisdLiveAudioEngine", code: -10876, userInfo: [NSLocalizedDescriptionKey: "Falha ao criar formatos PCM alvo."])
+        }
+
+        let captureConverter = AVAudioConverter(from: hwInputFormat, to: targetCapFormat)
+        let captureRingRef = captureRing
+        let playbackRingRef = playbackRing
+        let captureTracker = latencyTracker
+        let playbackRMSBox = currentPlaybackRMSBox
+
+        // Real-time Source Node pulling cleanly from playbackRing at 24 kHz mono (zero locks/allocs that block capture!)
+        let srcNode = AVAudioSourceNode(format: sourcePlayFormat) { _, _, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            guard let firstBuf = abl.first, let mData = firstBuf.mData else { return noErr }
+            let count = Int(frameCount)
+            let ptr = mData.bindMemory(to: Float.self, capacity: count)
+            let outBuf = UnsafeMutableBufferPointer(start: ptr, count: count)
+            _ = playbackRingRef.read(into: outBuf)
+            var sq: Float = 0
+            for i in 0..<count { sq += ptr[i] * ptr[i] }
+            let rms = count > 0 ? sqrt(sq / Float(count)) : 0
+            playbackRMSBox.store(rms)
+            return noErr
+        }
+
+        audioEngine.attach(srcNode)
+        audioEngine.connect(srcNode, to: mainMixer, format: sourcePlayFormat)
+
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwInputFormat) { pcmBuffer, _ in
+            let t0 = CFAbsoluteTimeGetCurrent()
+            if let converter = captureConverter,
+               let converted = AVAudioPCMBuffer(
+                   pcmFormat: targetCapFormat,
+                   frameCapacity: AVAudioFrameCount(Double(pcmBuffer.frameLength) * (Self.captureSampleRate / hwInputFormat.sampleRate) + 32)
+               ) {
+                var consumed = false
+                var convError: NSError?
+                converter.convert(to: converted, error: &convError) { _, outStatus in
+                    if consumed {
+                        outStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    consumed = true
+                    outStatus.pointee = .haveData
+                    return pcmBuffer
+                }
+                if convError == nil, let ch0 = converted.floatChannelData?[0] {
+                    _ = captureRingRef.write(UnsafeBufferPointer(start: ch0, count: Int(converted.frameLength)))
+                }
+            } else if let ch0 = pcmBuffer.floatChannelData?[0] {
+                _ = captureRingRef.write(UnsafeBufferPointer(start: ch0, count: Int(pcmBuffer.frameLength)))
+            }
+            captureTracker.recordCaptureMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+        }
+
+        audioEngine.prepare()
+        try audioEngine.start()
+
+        self.engine = audioEngine
+        self.sourceNode = srcNode
+        self.isVPIOActive = vpioEnabled
+        self.activeInputDeviceName = AVCaptureDevice.default(for: .audio)?.localizedName ?? "Microfone padrão"
+    }
+
+    private func teardownEngine() {
+        if let engine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+            engine.reset()
+        }
+        engine = nil
+        sourceNode = nil
+        isVPIOActive = false
+    }
+
+    private func observeConfigurationChanges() {
+        if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.recoverAudioRouteIfNeeded()
+            }
+        }
+    }
+
+    private func recoverAudioRouteIfNeeded() async {
+        guard isRunning else { return }
+        guard restartAttempts < 3 else {
+            lastAudioError = "Dispositivo de áudio desconectado repetidamente; sessão pausada para recuperação."
+            stop()
+            return
+        }
+        restartAttempts += 1
+        try? await Task.sleep(nanoseconds: UInt64(150_000_000 * restartAttempts))
+        do {
+            try configureAndStartEngine()
+            lastAudioError = nil
+        } catch {
+            lastAudioError = "Recuperação de áudio falhou (\(error.localizedDescription))."
+        }
+    }
+
+    private func startCapturePumpLoop() {
+        pumpTask?.cancel()
+        pumpTask = Task { [weak self] in
+            let chunkSize16k = 320 // 20 ms at 16 kHz
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                guard let self, self.isRunning else { break }
+
+                let playingNow = self.isAssistantPlaying
+                let playbackRMS = playingNow ? self.currentPlaybackRMSBox.load() : 0
+                if self.wasAssistantPlaying && !playingNow {
+                    self.speakerLevelRMS = 0
+                    self.onPlaybackDrained?()
+                }
+                self.wasAssistantPlaying = playingNow
+                if playingNow {
+                    self.speakerLevelRMS = playbackRMS
+                }
+
+                while self.captureRing.availableSamples >= chunkSize16k {
+                    let frame = self.captureRing.readArray(maxSamples: chunkSize16k)
+                    if self.isMuted {
+                        self.micLevelRMS = 0
+                        continue
+                    }
+                    var sq: Float = 0
+                    for s in frame { sq += s * s }
+                    self.micLevelRMS = sqrt(sq / Float(max(1, frame.count)))
+                    let signal = self.turnDetector.processFrame(
+                        frame,
+                        frameDurationMs: 20,
+                        assistantIsSpeaking: playingNow,
+                        assistantPlaybackRMS: playbackRMS,
+                        vpioEchoCancellationActive: self.isVPIOActive
+                    )
+                    self.onCaptureFrame16k?(frame, signal)
+                }
+                self.latencyMetrics = self.latencyTracker.snapshot()
+            }
+        }
+    }
+}

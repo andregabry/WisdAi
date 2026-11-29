@@ -1,0 +1,720 @@
+import Foundation
+
+public enum WisdLiveSessionPhase: String, Equatable, Sendable {
+    case idle = "Inativo"
+    case loadingEngine = "Carregando motor MLX"
+    case listening = "Escutando"
+    case processing = "Processando"
+    case speaking = "Falando"
+    case executingTask = "Executando tarefa"
+    case pausedResourceLimit = "Pausado por memória/térmica"
+    case error = "Erro"
+}
+
+public struct WisdLiveTranscriptItem: Identifiable, Codable, Equatable, Sendable {
+    public let id: UUID
+    public let timestamp: Date
+    public let role: String // "Você" | "JARVIS" | "ULTRON" | "Sistema"
+    public let text: String
+    public let taskState: WisdLiveTaskLifecycleState?
+
+    public init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        role: String,
+        text: String,
+        taskState: WisdLiveTaskLifecycleState? = nil
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.role = role
+        self.text = text
+        self.taskState = taskState
+    }
+}
+
+public struct WisdLiveToolInvocation: Equatable, Sendable {
+    public let name: String
+    public let arguments: [String: String]
+}
+
+/// Manages the local Python MLX live speech daemon and real-time audio/telemetry events.
+@MainActor
+public final class WisdLiveCoordinator: ObservableObject {
+    @Published public var isSessionActive = false
+    @Published public var isOpenDrawer = false
+    @Published public private(set) var phase: WisdLiveSessionPhase = .idle
+    @Published public private(set) var statusBanner: String?
+    @Published public private(set) var hardwareSnapshot: WisdLiveHardwareSnapshot
+    @Published public private(set) var compatibilityReports: [WisdLiveEngineCompatibilityReport] = []
+    @Published public private(set) var peakMetalMB: Double = 0
+    @Published public private(set) var transcript: [WisdLiveTranscriptItem] = []
+
+    @Published public var selectedPersonalityID: String {
+        didSet { UserDefaults.standard.set(selectedPersonalityID, forKey: Self.personalityDefaultsKey) }
+    }
+    @Published public var selectedLanguage: WisdLiveLanguage {
+        didSet {
+            UserDefaults.standard.set(selectedLanguage.rawValue, forKey: Self.languageDefaultsKey)
+            refreshHardwareAndCompatibility()
+        }
+    }
+    @Published public var selectedEngine: WisdLiveEngineKind {
+        didSet {
+            UserDefaults.standard.set(selectedEngine.rawValue, forKey: Self.engineDefaultsKey)
+            if isSessionActive && workerProcess?.isRunning == true {
+                cancelActiveGeneration()
+                _ = audioEngine.abortPlaybackForBargeIn()
+                utterancePCMBuffer.removeAll()
+                phase = .loadingEngine
+                sendLoadCommand()
+            }
+        }
+    }
+    @Published public var privacyPolicy: WisdLivePrivacyPolicy {
+        didSet {
+            if let data = try? JSONEncoder().encode(privacyPolicy) {
+                UserDefaults.standard.set(data, forKey: Self.privacyDefaultsKey)
+            }
+            if !privacyPolicy.persistTranscripts {
+                UserDefaults.standard.removeObject(forKey: Self.transcriptDefaultsKey)
+            }
+        }
+    }
+
+    public let audioEngine = WisdLiveAudioEngine()
+
+    private weak var workspace: Workspace?
+    private var coreBridge: WisdLiveCoreBridge?
+    private var workerProcess: Process?
+    private var stdinHandle: FileHandle?
+    private var stdoutTask: Task<Void, Never>?
+    private var telemetryTimer: Task<Void, Never>?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var utterancePCMBuffer: [Float] = []
+    private var currentTurnID: String?
+    private var eventBusHooked = false
+
+    private static let personalityDefaultsKey = "wisdai.live.personalityID"
+    private static let languageDefaultsKey = "wisdai.live.language"
+    private static let engineDefaultsKey = "wisdai.live.engine"
+    private static let privacyDefaultsKey = "wisdai.live.privacyPolicy"
+    private static let transcriptDefaultsKey = "wisdai.live.recentTranscript"
+
+    public var currentPersonality: WisdLivePersonalityProfile {
+        WisdLivePersonalityProfile.profile(id: selectedPersonalityID)
+    }
+
+    public var currentVoiceIdentity: WisdLiveVoiceIdentity {
+        let vid = currentPersonality.defaultVoiceID
+        return WisdLiveVoiceIdentity.allBuiltIn.first(where: { $0.id == vid }) ?? .jarvisPTBR
+    }
+
+    deinit {
+        memoryPressureSource?.cancel()
+    }
+
+    init(workspace: Workspace? = nil) {
+        let initialHardware = WisdLiveHardwareInspector.captureSnapshot()
+        self.hardwareSnapshot = initialHardware
+
+        let savedLangRaw = UserDefaults.standard.string(forKey: Self.languageDefaultsKey) ?? WisdLiveLanguage.ptBR.rawValue
+        let initialLang = WisdLiveLanguage(rawValue: savedLangRaw) ?? .ptBR
+        self.selectedLanguage = initialLang
+
+        let savedPersonality = UserDefaults.standard.string(forKey: Self.personalityDefaultsKey) ?? WisdLivePersonalityProfile.jarvis.id
+        self.selectedPersonalityID = savedPersonality
+
+        let savedEngineRaw = UserDefaults.standard.string(forKey: Self.engineDefaultsKey)
+        self.selectedEngine = savedEngineRaw.flatMap(WisdLiveEngineKind.init(rawValue:))
+            ?? WisdLiveHardwareInspector.recommendedDefaultEngine(for: initialLang.rawValue, snapshot: initialHardware)
+
+        if let data = UserDefaults.standard.data(forKey: Self.privacyDefaultsKey),
+           let decoded = try? JSONDecoder().decode(WisdLivePrivacyPolicy.self, from: data) {
+            self.privacyPolicy = decoded
+        } else {
+            self.privacyPolicy = WisdLivePrivacyPolicy()
+        }
+
+        if privacyPolicy.persistTranscripts,
+           let data = UserDefaults.standard.data(forKey: Self.transcriptDefaultsKey),
+           let savedItems = try? JSONDecoder().decode([WisdLiveTranscriptItem].self, from: data) {
+            self.transcript = savedItems
+        }
+
+        self.workspace = workspace
+        if let workspace {
+            self.coreBridge = WisdLiveCoreBridge(workspace: workspace)
+            attachCoreEventObserver(workspace: workspace)
+        }
+        refreshHardwareAndCompatibility()
+        setupAudioCallbacks()
+        setupMemoryPressureGuard()
+    }
+
+    func attachWorkspace(_ workspace: Workspace) {
+        self.workspace = workspace
+        self.coreBridge = WisdLiveCoreBridge(workspace: workspace)
+        attachCoreEventObserver(workspace: workspace)
+    }
+
+    public func switchPersonality(to id: String) {
+        selectedPersonalityID = id
+        let profile = WisdLivePersonalityProfile.profile(id: id)
+        appendTranscript(
+            role: "Sistema",
+            text: "Personalidade alternada para \(profile.name) mantendo projetos, histórico e tarefas em execução intactos."
+        )
+    }
+
+    public func refreshHardwareAndCompatibility() {
+        let snap = WisdLiveHardwareInspector.captureSnapshot()
+        hardwareSnapshot = snap
+        compatibilityReports = WisdLiveEngineKind.allCases.map {
+            WisdLiveHardwareInspector.evaluateCompatibility(
+                for: $0,
+                languageCode: selectedLanguage.rawValue,
+                snapshot: snap
+            )
+        }
+    }
+
+    public func compatibilityReport(for engine: WisdLiveEngineKind) -> WisdLiveEngineCompatibilityReport? {
+        compatibilityReports.first(where: { $0.engine == engine })
+    }
+
+    public func startLiveSession() async {
+        guard !isSessionActive, phase != .loadingEngine else { return }
+        refreshHardwareAndCompatibility()
+
+        if let report = compatibilityReport(for: selectedEngine),
+           case .incompatible(let reason, let alts) = report.state {
+            let altText = alts.map(\.displayName).joined(separator: ", ")
+            statusBanner = "Motor incompatível: \(reason) Alternativas compatíveis: \(altText)"
+            phase = .error
+            return
+        }
+
+        if hardwareSnapshot.shouldPauseHeavyInference {
+            statusBanner = "Memória crítica ou sobrecarga térmica detectada. Sessão não iniciada para preservar o macOS e os agentes."
+            phase = .pausedResourceLimit
+            return
+        }
+
+        phase = .loadingEngine
+        statusBanner = nil
+
+        do {
+            try startWorkerProcess()
+            let audioStarted = await audioEngine.start()
+            guard audioStarted else {
+                stopWorkerProcess()
+                statusBanner = audioEngine.lastAudioError ?? "Erro ao inicializar captura full-duplex."
+                phase = .error
+                return
+            }
+            isSessionActive = true
+            isOpenDrawer = true
+            sendLoadCommand()
+            startTelemetryMonitor()
+        } catch {
+            stopWorkerProcess()
+            statusBanner = "Falha ao iniciar servidor MLX do WisdAI Live: \(error.localizedDescription)"
+            phase = .error
+        }
+    }
+
+    public func stopLiveSession() {
+        telemetryTimer?.cancel()
+        telemetryTimer = nil
+        cancelActiveGeneration()
+        audioEngine.stop()
+        stopWorkerProcess()
+        utterancePCMBuffer.removeAll()
+        isSessionActive = false
+        phase = .idle
+    }
+
+    public func clearTranscriptHistory() {
+        transcript.removeAll()
+        UserDefaults.standard.removeObject(forKey: Self.transcriptDefaultsKey)
+    }
+
+    public func submitSimulatedUtteranceText(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        appendTranscript(role: "Você", text: trimmed)
+        Task { await handleUserUtteranceText(trimmed) }
+    }
+
+    private func setupAudioCallbacks() {
+        audioEngine.onCaptureFrame16k = { [weak self] frame, signal in
+            Task { @MainActor [weak self] in
+                guard let self, self.isSessionActive,
+                      self.phase != .loadingEngine, self.phase != .error else { return }
+                switch signal {
+                case .bargeInDetected:
+                    self.handleUserBargeIn(initialFrame: frame)
+                case .speechOngoing:
+                    self.utterancePCMBuffer.append(contentsOf: frame)
+                case .hesitationPause:
+                    self.utterancePCMBuffer.append(contentsOf: frame)
+                case .endOfTurn:
+                    self.flushUtteranceToWorker()
+                case .silence:
+                    break
+                }
+            }
+        }
+        audioEngine.onPlaybackDrained = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isSessionActive, self.phase == .speaking else { return }
+                self.phase = .listening
+            }
+        }
+    }
+
+    private func handleUserBargeIn(initialFrame: [Float]) {
+        let cancelMs = audioEngine.abortPlaybackForBargeIn()
+        cancelActiveGeneration()
+        utterancePCMBuffer = initialFrame
+        phase = .listening
+        statusBanner = String(format: "Interrupção detectada (%.1f ms)", cancelMs)
+    }
+
+    private func cancelActiveGeneration() {
+        guard let turnID = currentTurnID else { return }
+        currentTurnID = nil
+        sendWorkerJSON(["op": "cancel", "turn_id": turnID])
+    }
+
+    private func flushUtteranceToWorker() {
+        guard !utterancePCMBuffer.isEmpty else { return }
+        let audioToSend = utterancePCMBuffer
+        utterancePCMBuffer.removeAll(keepingCapacity: true)
+
+        cancelActiveGeneration()
+        let turnID = UUID().uuidString
+        currentTurnID = turnID
+        phase = .processing
+
+        let data = audioToSend.withUnsafeBufferPointer { Data(buffer: $0) }
+        let contextSummary = coreBridge?.buildSelectiveContextSummary() ?? ""
+        let voice = currentVoiceIdentity
+        sendWorkerJSON([
+            "op": "process_audio_turn",
+            "turn_id": turnID,
+            "engine": selectedEngine.rawValue,
+            "sample_rate": 16000,
+            "pcm_f32_b64": data.base64EncodedString(),
+            "language_name": selectedLanguage.engineLanguageName,
+            "personality_id": selectedPersonalityID,
+            "system_prompt": currentPersonality.systemInstructions(for: selectedLanguage),
+            "context_summary": contextSummary,
+            "temperature": currentPersonality.generationParameters.temperature,
+            "voice_anchor_wav": resolveRepoOrBundleFile(voice.canonicalAnchorRelativePath) ?? "",
+            "voice_anchor_text": voice.canonicalAnchorTranscript,
+        ])
+    }
+
+    private func handleUserUtteranceText(_ text: String) async {
+        // Unified routing: use the active local MLX model when running, or explicit Core Bridge dispatch offline.
+        guard phase != .loadingEngine else { return }
+        cancelActiveGeneration()
+        let turnID = UUID().uuidString
+        currentTurnID = turnID
+        phase = .processing
+
+        if isSessionActive && workerProcess?.isRunning == true {
+            let voice = currentVoiceIdentity
+            sendWorkerJSON([
+                "op": "process_text_turn",
+                "turn_id": turnID,
+                "engine": selectedEngine.rawValue,
+                "text": text,
+                "language_name": selectedLanguage.engineLanguageName,
+                "personality_id": selectedPersonalityID,
+                "system_prompt": currentPersonality.systemInstructions(for: selectedLanguage),
+                "context_summary": coreBridge?.buildSelectiveContextSummary() ?? "",
+                "temperature": currentPersonality.generationParameters.temperature,
+                "voice_anchor_wav": resolveRepoOrBundleFile(voice.canonicalAnchorRelativePath) ?? "",
+                "voice_anchor_text": voice.canonicalAnchorTranscript,
+            ])
+            return
+        }
+
+        guard let bridge = coreBridge else {
+            speakText(text, turnID: turnID)
+            return
+        }
+        let lower = text.lowercased()
+        let isShortGreeting = ["olá", "ola", "oi", "bom dia", "boa tarde", "boa noite", "tudo bem"].contains(where: { lower.contains($0) }) && lower.split(separator: " ").count <= 6
+        if isShortGreeting {
+            let reply = "\(currentPersonality.name) pronto em modo local. Inicie o áudio ao vivo ou diga qual projeto devemos analisar."
+            appendTranscript(role: currentPersonality.name, text: reply, taskState: .completed)
+            speakText(reply, turnID: turnID)
+            return
+        }
+
+        let result: WisdLiveCoreToolResult
+        if lower.contains("lista") && lower.contains("projeto") {
+            result = bridge.listProjectsSummary()
+        } else if lower.contains("agente") || lower.contains("cota") || lower.contains("quota") {
+            result = bridge.listAgentsAndQuotasSummary()
+        } else if lower.contains("issue") || lower.contains("github") {
+            result = await bridge.queryGitHubIssuesReadOnly()
+        } else if lower.contains("sess") && lower.contains("recent") {
+            result = bridge.queryRecentSessionsSummary()
+        } else if lower.contains("cancel") {
+            result = bridge.cancelActiveTask()
+        } else if lower.contains("status") || lower.contains("tarefa") || lower.contains("andamento") {
+            result = bridge.queryTasksStatusSummary()
+        } else {
+            result = bridge.dispatchAgentTask(instruction: text)
+        }
+        guard currentTurnID == turnID else { return }
+        appendTranscript(role: currentPersonality.name, text: result.spokenSummary, taskState: result.state)
+        speakText(result.spokenSummary, turnID: turnID)
+    }
+
+    private func speakText(_ rawText: String, turnID: String) {
+        let normalized = WisdLivePortugueseSpeechNormalizer.normalizeForSpeech(rawText, language: selectedLanguage)
+        let clauses = WisdLivePortugueseSpeechNormalizer.splitIncrementalClauses(normalized)
+        guard !clauses.isEmpty else {
+            phase = isSessionActive ? .listening : .idle
+            return
+        }
+        guard workerProcess?.isRunning == true else {
+            phase = isSessionActive ? .listening : .idle
+            return
+        }
+        currentTurnID = turnID
+        phase = .speaking
+        let voice = currentVoiceIdentity
+        sendWorkerJSON([
+            "op": "speak_clauses",
+            "turn_id": turnID,
+            "engine": selectedEngine.rawValue,
+            "clauses": clauses,
+            "language_name": selectedLanguage.engineLanguageName,
+            "gender": "male",
+            "audio_temperature": currentPersonality.generationParameters.audioTemperature,
+            "repetition_penalty": currentPersonality.generationParameters.repetitionPenalty,
+            "voice_anchor_wav": resolveRepoOrBundleFile(voice.canonicalAnchorRelativePath) ?? "",
+            "voice_anchor_text": voice.canonicalAnchorTranscript,
+        ])
+    }
+
+    private func attachCoreEventObserver(workspace: Workspace) {
+        guard !eventBusHooked else { return }
+        eventBusHooked = true
+        let existing = workspace.executionEventBus.onEventPublished
+        workspace.executionEventBus.onEventPublished = { [weak self] event, snap in
+            existing?(event, snap)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let lifeState = WisdLiveTaskLifecycleState.fromSnapshot(snap)
+                switch event.kind {
+                case .approvalRequired:
+                    let msg = "Atenção: aprovação manual pendente para \(snap.projectName ?? "o projeto") — \(event.detail ?? event.title)."
+                    self.appendTranscript(role: self.currentPersonality.name, text: msg, taskState: lifeState)
+                    if self.isSessionActive && self.phase == .listening {
+                        self.speakText(msg, turnID: UUID().uuidString)
+                    }
+                case .taskCompleted:
+                    let msg = "Tarefa concluída em \(snap.projectName ?? "projeto") com \(snap.agentName). \(snap.filesModified.count) arquivos modificados."
+                    self.appendTranscript(role: self.currentPersonality.name, text: msg, taskState: lifeState)
+                    if self.isSessionActive && self.phase == .listening {
+                        self.speakText(msg, turnID: UUID().uuidString)
+                    }
+                case .taskFailed, .taskBlocked:
+                    let msg = "A tarefa em \(snap.projectName ?? "projeto") falhou: \(event.detail ?? snap.errorDetail ?? "verifique o registro")."
+                    self.appendTranscript(role: self.currentPersonality.name, text: msg, taskState: lifeState)
+                    if self.isSessionActive && self.phase == .listening {
+                        self.speakText(msg, turnID: UUID().uuidString)
+                    }
+                default:
+                    break
+                }
+            }
+        }
+    }
+
+    private func setupMemoryPressureGuard() {
+        let src = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        src.setEventHandler { [weak self] in
+            guard let self else { return }
+            let event = src.data
+            self.refreshHardwareAndCompatibility()
+            if event.contains(.critical) && self.isSessionActive {
+                self.statusBanner = "Pressão crítica de memória do macOS detectada; motor local pausado automaticamente."
+                self.sendWorkerJSON(["op": "unload"])
+                self.audioEngine.stop()
+                self.isSessionActive = false
+                self.phase = .pausedResourceLimit
+            }
+        }
+        src.resume()
+        self.memoryPressureSource = src
+    }
+
+    private func startTelemetryMonitor() {
+        telemetryTimer?.cancel()
+        telemetryTimer = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard let self, self.isSessionActive else { break }
+                self.refreshHardwareAndCompatibility()
+                if self.hardwareSnapshot.shouldPauseHeavyInference {
+                    self.statusBanner = "Limite térmico ou de memória atingido; descarregando modelo local para proteger os agentes."
+                    self.sendWorkerJSON(["op": "unload"])
+                    self.audioEngine.stop()
+                    self.isSessionActive = false
+                    self.phase = .pausedResourceLimit
+                    break
+                }
+            }
+        }
+    }
+
+    private func appendTranscript(role: String, text: String, taskState: WisdLiveTaskLifecycleState? = nil) {
+        let item = WisdLiveTranscriptItem(role: role, text: text, taskState: taskState)
+        transcript.append(item)
+        if transcript.count > 40 {
+            transcript.removeFirst(transcript.count - 40)
+        }
+        if privacyPolicy.persistTranscripts,
+           let encoded = try? JSONEncoder().encode(Array(transcript.suffix(24))) {
+            UserDefaults.standard.set(encoded, forKey: Self.transcriptDefaultsKey)
+        }
+    }
+
+    // MARK: - Python MLX Worker Process
+
+    private func startWorkerProcess() throws {
+        stopWorkerProcess()
+        guard let scriptPath = resolveRuntimeScriptPath(),
+              let pythonPath = resolvePythonExecutablePath() else {
+            throw NSError(
+                domain: "WisdLiveRuntime",
+                code: 404,
+                userInfo: [NSLocalizedDescriptionKey: "Runtime Python MLX ou script WisdAILiveRuntime/live_server.py não localizado."]
+            )
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: pythonPath)
+        proc.arguments = ["-u", scriptPath]
+        let stdinPipe = Pipe()
+        let stdoutPipe = Pipe()
+        proc.standardInput = stdinPipe
+        proc.standardOutput = stdoutPipe
+        proc.standardError = FileHandle.nullDevice
+        proc.terminationHandler = { [weak self] child in
+            Task { @MainActor [weak self] in
+                guard let self, self.workerProcess === child else { return }
+                self.stopLiveSession()
+                self.statusBanner = "O motor de voz foi encerrado (código \(child.terminationStatus))."
+                self.phase = .error
+            }
+        }
+        try proc.run()
+
+        self.workerProcess = proc
+        self.stdinHandle = stdinPipe.fileHandleForWriting
+        listenWorkerStdout(stdoutPipe.fileHandleForReading)
+    }
+
+    private func stopWorkerProcess() {
+        stdoutTask?.cancel()
+        stdoutTask = nil
+        if let workerProcess, workerProcess.isRunning {
+            sendWorkerJSON(["op": "shutdown"])
+            workerProcess.terminate()
+        }
+        workerProcess = nil
+        stdinHandle = nil
+    }
+
+    private func sendLoadCommand() {
+        let voice = currentVoiceIdentity
+        sendWorkerJSON([
+            "op": "load",
+            "engine": selectedEngine.rawValue,
+            "voice_anchor_wav": resolveRepoOrBundleFile(voice.canonicalAnchorRelativePath) ?? "",
+            "voice_anchor_text": voice.canonicalAnchorTranscript,
+        ])
+    }
+
+    private func sendWorkerJSON(_ obj: [String: Any]) {
+        guard let stdinHandle,
+              let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
+        var line = data
+        line.append(0x0A)
+        try? stdinHandle.write(contentsOf: line)
+    }
+
+    private func listenWorkerStdout(_ handle: FileHandle) {
+        stdoutTask = Task.detached(priority: .userInitiated) { [weak self] in
+            var buffer = Data()
+            while !Task.isCancelled {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }
+                buffer.append(chunk)
+                while let nl = buffer.firstIndex(of: 0x0A) {
+                    let lineData = buffer[..<nl]
+                    buffer.removeSubrange(...nl)
+                    if let json = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] {
+                        if Task.isCancelled { return }
+                        await MainActor.run { [weak self] in
+                            guard !Task.isCancelled else { return }
+                            self?.handleWorkerMessage(json)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func handleWorkerMessage(_ msg: [String: Any]) {
+        guard let op = msg["op"] as? String else { return }
+        if let turnID = msg["turn_id"] as? String, turnID != currentTurnID { return }
+        switch op {
+        case "loaded":
+            guard msg["engine"] as? String == selectedEngine.rawValue else { return }
+            peakMetalMB = msg["active_metal_mb"] as? Double ?? peakMetalMB
+            phase = isSessionActive ? .listening : .idle
+        case "unloaded":
+            peakMetalMB = msg["active_metal_mb"] as? Double ?? 0
+        case "user_transcript":
+            if let text = msg["text"] as? String, !text.isEmpty {
+                appendTranscript(role: "Você", text: text)
+            }
+        case "tool_calls":
+            guard let turnID = msg["turn_id"] as? String else { return }
+            let calls = msg["calls"] as? [[String: Any]] ?? []
+            Task { await executeToolCallsFromWorker(calls, turnID: turnID) }
+        case "assistant_text":
+            guard let turnID = msg["turn_id"] as? String else { return }
+            guard let text = msg["text"] as? String, !text.isEmpty else { return }
+            appendTranscript(role: currentPersonality.name, text: text)
+            speakText(text, turnID: turnID)
+        case "audio_chunk":
+            guard msg["turn_id"] is String else { return }
+            if let ttfa = msg["first_audio_ms"] as? Double, ttfa > 0, (msg["chunk_index"] as? Int) == 0 {
+                audioEngine.latencyTracker.recordInferenceTtfaMs(ttfa)
+            }
+            if let mem = msg["peak_metal_mb"] as? Double {
+                peakMetalMB = mem
+            }
+            if let b64 = msg["pcm_f32_b64"] as? String, let pcmData = Data(base64Encoded: b64) {
+                let count = pcmData.count / MemoryLayout<Float>.size
+                let samples = pcmData.withUnsafeBytes { raw -> [Float] in
+                    Array(raw.bindMemory(to: Float.self).prefix(count))
+                }
+                phase = .speaking
+                audioEngine.enqueuePlayback24k(samples)
+            }
+        case "turn_done":
+            if let mem = msg["peak_metal_mb"] as? Double { peakMetalMB = mem }
+            if audioEngine.playbackRing.availableSamples == 0 && isSessionActive {
+                phase = .listening
+            }
+        case "error":
+            if let err = msg["error"] as? String {
+                statusBanner = err
+                phase = .error
+            }
+        default:
+            break
+        }
+    }
+
+    private func executeToolCallsFromWorker(_ calls: [[String: Any]], turnID: String) async {
+        guard let bridge = coreBridge, currentTurnID == turnID else { return }
+        phase = .executingTask
+        var replies: [String] = []
+        var lastState: WisdLiveTaskLifecycleState = .received
+
+        for call in calls {
+            guard currentTurnID == turnID else { return }
+            let name = (call["name"] as? String) ?? ""
+            let args = call["arguments"] as? [String: Any] ?? [:]
+            let result: WisdLiveCoreToolResult
+            switch name {
+            case "dispatch_agent_task":
+                let instruction = (args["instruction"] as? String) ?? ""
+                let proj = args["project_name"] as? String
+                let agent = args["agent_provider"] as? String
+                result = bridge.dispatchAgentTask(instruction: instruction, projectQuery: proj, agentQuery: agent)
+            case "list_projects":
+                result = bridge.listProjectsSummary()
+            case "select_project":
+                result = bridge.selectProject(query: (args["project_name"] as? String) ?? "")
+            case "query_task_status":
+                result = bridge.queryTasksStatusSummary()
+            case "cancel_task":
+                result = bridge.cancelActiveTask()
+            case "list_agents_and_quotas":
+                result = bridge.listAgentsAndQuotasSummary()
+            case "query_github_issues":
+                result = await bridge.queryGitHubIssuesReadOnly()
+            default:
+                result = WisdLiveCoreToolResult(
+                    state: .failed,
+                    spokenSummary: "Ferramenta desconhecida solicitada pelo modelo.",
+                    conversationID: nil, projectName: nil, agentName: nil, details: name
+                )
+            }
+            lastState = result.state
+            replies.append(result.spokenSummary)
+        }
+
+        guard currentTurnID == turnID else { return }
+        let combined = replies.joined(separator: " ")
+        if !combined.isEmpty {
+            appendTranscript(role: currentPersonality.name, text: combined, taskState: lastState)
+            speakText(combined, turnID: turnID)
+        } else if isSessionActive {
+            phase = .listening
+        }
+    }
+
+    private func resolveRuntimeScriptPath() -> String? {
+        if let res = Bundle.main.resourceURL {
+            let bundled = res.appendingPathComponent("WisdAILiveRuntime/live_server.py")
+            if FileManager.default.fileExists(atPath: bundled.path) { return bundled.path }
+        }
+        let repoRelative = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("codex/desktop/macos/WisdAILiveRuntime/live_server.py")
+        if FileManager.default.fileExists(atPath: repoRelative.path) { return repoRelative.path }
+        let knownDev = "/Users/andregabry/Project/WisdAI/codex/desktop/macos/WisdAILiveRuntime/live_server.py"
+        return FileManager.default.fileExists(atPath: knownDev) ? knownDev : nil
+    }
+
+    private func resolvePythonExecutablePath() -> String? {
+        let candidates = [
+            FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support/WisdAI/Live/.venv/bin/python3").path,
+            FileManager.default.currentDirectoryPath + "/experiments/wisdai-live-lab/.venv/bin/python",
+            "/Users/andregabry/Project/WisdAI/experiments/wisdai-live-lab/.venv/bin/python",
+        ]
+        return candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+    }
+
+    private func resolveRepoOrBundleFile(_ relative: String) -> String? {
+        if let res = Bundle.main.resourceURL?.appendingPathComponent(relative),
+           FileManager.default.fileExists(atPath: res.path) {
+            return res.path
+        }
+        let appSupport = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/WisdAI/Live")
+            .appendingPathComponent((relative as NSString).lastPathComponent)
+        if FileManager.default.fileExists(atPath: appSupport.path) {
+            return appSupport.path
+        }
+        let cwdPath = FileManager.default.currentDirectoryPath + "/" + relative
+        if FileManager.default.fileExists(atPath: cwdPath) { return cwdPath }
+        let projectPath = "/Users/andregabry/Project/WisdAI/" + relative
+        return FileManager.default.fileExists(atPath: projectPath) ? projectPath : nil
+    }
+}

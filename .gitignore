@@ -37,3 +37,13 @@ __pycache__/
 Thumbs.db
 .vscode/
 .idea/
+
+# Private voice cloning reference audio & generated local audio lab datasets (never push to GitHub)
+/voice-profiles/
+experiments/wisdai-live-lab/.venv/
+experiments/wisdai-live-lab/processed_jarvis/
+experiments/wisdai-live-lab/ptbr_eval_wavs/
+experiments/wisdai-live-lab/tokenizer_spm_32k_3.model
+experiments/wisdai-live-lab/*.wav
+experiments/wisdai-live-lab/jarvis_dataset_manifest.json
+experiments/wisdai-live-lab/lfm3_ptbr_probe_results.json

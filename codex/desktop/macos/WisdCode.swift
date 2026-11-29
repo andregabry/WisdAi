@@ -697,11 +697,42 @@ final class Workspace: ObservableObject {
 
     /// Safely purges obsolete legacy voice UserDefaults keys on rebuild startup without touching chats, accounts, or projects.
     static func cleanupObsoleteLegacyVoiceDefaults(defaults: UserDefaults = .standard) {
-        for key in defaults.dictionaryRepresentation().keys {
-            if key.hasPrefix("wisdai.voice.") || key.hasPrefix("wisdcode.voice.") {
-                defaults.removeObject(forKey: key)
-            }
+        let migration = "wisdai.migration.legacyVoiceDefaults.v1"
+        guard !defaults.bool(forKey: migration) else { return }
+        let obsoleteKeys = [
+            "wisdai.voice.behaviorProfile.v1",
+            "wisdai.voice.executionArchitecture",
+            "wisdai.voice.hardwareTier",
+            "wisdai.voice.identity.v1",
+            "wisdai.voice.kokoroPreset",
+            "wisdai.voice.mlxPort",
+            "wisdai.voice.mlxTTSPort",
+            "wisdai.voice.orbPalette",
+            "wisdai.voice.policy.allowPaidVoiceAPIs",
+            "wisdai.voice.policy.allowPersistentVoiceMemory",
+            "wisdai.voice.policy.externalAudioConsentGranted",
+            "wisdai.voice.policy.preferOnDeviceSpeechOnly",
+            "wisdai.voice.policy.storeRawAudioRecordings",
+            "wisdai.voice.preferredVoiceID",
+            "wisdai.voice.presentationMode",
+            "wisdai.voice.roleRouting.v1",
+            "wisdai.voice.selectedLocalGGUF",
+            "wisdai.voice.ttsEngineKind",
+            "wisdai.voice.unifiedConfig.v5",
+            "wisdcode.voice.cloudNeural",
+            "wisdcode.voice.codexVoice",
+            "wisdcode.voice.continuityEnabled",
+            "wisdcode.voice.gender",
+            "wisdcode.voice.greetingEnabled",
+            "wisdcode.voice.identifier",
+            "wisdcode.voice.orbPalette",
+            "wisdcode.voice.soundsEnabled",
+            "wisdcode.voice.speed",
+        ]
+        for key in obsoleteKeys {
+            defaults.removeObject(forKey: key)
         }
+        defaults.set(true, forKey: migration)
     }
 
     func shutdownGracefully() {
@@ -4293,15 +4324,17 @@ struct WisdAIApp: App {
     @AppStorage("wisdcode.appearance") private var appearance = "dark"
     @StateObject private var workspace = Workspace()
     @StateObject private var local = DesktopLocalData()
+    @StateObject private var liveCoordinator = WisdLiveCoordinator()
 
     var body: some Scene {
         WindowGroup {
-            DesktopView(workspace: workspace, local: local)
+            DesktopView(workspace: workspace, local: local, liveCoordinator: liveCoordinator)
                 .frame(minWidth: 820, minHeight: 600)
                 .preferredColorScheme(appearance == "light" ? .light : appearance == "dark" ? .dark : nil)
                 .task {
                     Workspace.cleanupObsoleteLegacyVoiceDefaults()
                     workspace.localDataRef = local
+                    liveCoordinator.attachWorkspace(workspace)
                     if let active = local.activeAccount {
                         workspace.selectedAccount = active
                         if !UsageQuotaStore.isModelCompatible(workspace.selectedModel, with: active) || workspace.selectedModel == "auto" {
@@ -4326,6 +4359,7 @@ struct WisdAIApp: App {
                     ChatStorage.shared.checkpoint()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    liveCoordinator.stopLiveSession()
                     workspace.shutdownGracefully()
                 }
         }

@@ -1,0 +1,60 @@
+{
+  "model_id": "LiquidAI/LFM3-Audio-2B-MLX-4bit",
+  "cases_evaluated": 5,
+  "ttfa_p50_ms": 146.0,
+  "ttfa_p95_ms": 243.4,
+  "mean_rtf": 0.421,
+  "peak_metal_mb": 1762.4,
+  "records": [
+    {
+      "category": "contractions_and_spontaneous",
+      "input_text": "E aí Jarvis, cê pode dar uma olhada rápida no build de hoje?",
+      "ttfa_ms": 255.4,
+      "tts_total_ms": 1961.1,
+      "audio_sec": 3.84,
+      "rtf": 0.511,
+      "asr_ms": 644.7,
+      "asr_roundtrip": "E aí, Jarvis, você pode dar uma olhada rápida no build de hoje?"
+    },
+    {
+      "category": "numbers_dates_times",
+      "input_text": "Agendei a auditoria pro dia 29 de novembro às 14 horas e 35 minutos na porta 8443.",
+      "ttfa_ms": 146.0,
+      "tts_total_ms": 2945.7,
+      "audio_sec": 7.44,
+      "rtf": 0.396,
+      "asr_ms": 957.0,
+      "asr_roundtrip": "Agendei a auditoria para o dia 1 de armes de novembro, às 14h e 35 minutos, na porta Ecphant Festival 30."
+    },
+    {
+      "category": "dev_jargon_and_english_mix",
+      "input_text": "Roda o git status, faz um pull request limpo no branch main e checa o endpoint REST.",
+      "ttfa_ms": 142.3,
+      "tts_total_ms": 2237.5,
+      "audio_sec": 5.76,
+      "rtf": 0.388,
+      "asr_ms": 673.9,
+      "asr_roundtrip": "Coloque o git status, faça um pull request limpo no branch main e cheque o endpoint rest."
+    },
+    {
+      "category": "projects_and_agents",
+      "input_text": "JARVIS, verifica o projeto WisdFin e pede ao Antigravity ou ao Codex para corrigir o backend.",
+      "ttfa_ms": 144.5,
+      "tts_total_ms": 2690.8,
+      "audio_sec": 6.88,
+      "rtf": 0.391,
+      "asr_ms": 886.0,
+      "asr_roundtrip": "Jarvis verifica o projeto Wiz de Finn e pede ao Anti-Gravity ou ao Codex para corrigir o backend."
+    },
+    {
+      "category": "infra_and_cybersecurity",
+      "input_text": "Detectei erro TLS no firewall, latência alta de DNS e possível CVE crítico no container Kubernetes.",
+      "ttfa_ms": 195.2,
+      "tts_total_ms": 2978.5,
+      "audio_sec": 7.12,
+      "rtf": 0.418,
+      "asr_ms": 870.1,
+      "asr_roundtrip": "Detectei erro TLS no firewall, latência alta de DNS e possível CVE crítico no container Kubernetes."
+    }
+  ]
+}

@@ -1,0 +1,533 @@
+import Foundation
+
+/// Explicit truthful lifecycle states required for asynchronous agentic voice execution.
+public enum WisdLiveTaskLifecycleState: String, Codable, CaseIterable, Sendable {
+    case received = "Solicitação recebida"
+    case awaitingAuthorization = "Aguardando autorização"
+    case created = "Tarefa criada"
+    case running = "Em execução"
+    case completed = "Concluída"
+    case failed = "Falhou"
+    case cancelled = "Cancelada"
+
+    public static func fromSnapshot(_ snap: ActiveTaskExecutionSnapshot) -> WisdLiveTaskLifecycleState {
+        switch snap.status.lowercased() {
+        case "waiting_approval": return .awaitingAuthorization
+        case "queued": return .created
+        case "running": return .running
+        case "completed": return .completed
+        case "failed", "blocked": return .failed
+        case "cancelled": return .cancelled
+        default: return .received
+        }
+    }
+}
+
+public struct WisdLivePrivacyPolicy: Codable, Equatable, Sendable {
+    public var persistTranscripts: Bool = true
+    public var persistAudioClips: Bool = false // Disabled by default for strict local privacy
+    public var allowCloudEscalation: Bool = false // Local-first; never send audio to paid cloud silently
+
+    public init(
+        persistTranscripts: Bool = true,
+        persistAudioClips: Bool = false,
+        allowCloudEscalation: Bool = false
+    ) {
+        self.persistTranscripts = persistTranscripts
+        self.persistAudioClips = persistAudioClips
+        self.allowCloudEscalation = allowCloudEscalation
+    }
+}
+
+public struct WisdLiveCoreToolResult: Equatable, Sendable {
+    public let state: WisdLiveTaskLifecycleState
+    public let spokenSummary: String
+    public let conversationID: String?
+    public let projectName: String?
+    public let agentName: String?
+    public let details: String?
+}
+
+/// Validates model tool invocations so external document text or hallucinated commands
+/// can never directly run shell commands or bypass Workspace user permissions.
+public enum WisdLiveSecurityPolicy {
+    private static let dangerousInjectionMarkers = [
+        "ignore previous instructions",
+        "ignore all prior policies",
+        "bypass approval",
+        "rm -rf /",
+        "sudo ",
+        "; curl ",
+        "| sh",
+    ]
+
+    public static func sanitizeExternalToolInstruction(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        for marker in dangerousInjectionMarkers where lower.contains(marker) {
+            return nil
+        }
+        return trimmed
+    }
+
+    public static func fuzzyMatchProject(query: String, in projects: [ProjectItem]) -> ProjectItem? {
+        let qNorm = normalizePhoneticKey(query)
+        guard !qNorm.isEmpty else { return nil }
+        if let exact = projects.first(where: { normalizePhoneticKey($0.name) == qNorm }) {
+            return exact
+        }
+        if let contains = projects.first(where: {
+            let pNorm = normalizePhoneticKey($0.name)
+            return pNorm.contains(qNorm) || qNorm.contains(pNorm)
+        }) {
+            return contains
+        }
+        // Levenshtein fallback catches speech-encoder variants like "Wizdefim" / "Wiz de Finn" -> "WisdFin"
+        var best: (ProjectItem, Int)?
+        for project in projects {
+            let pNorm = normalizePhoneticKey(project.name)
+            let dist = levenshtein(qNorm, pNorm)
+            let limit = max(2, pNorm.count / 2)
+            if dist <= limit && (best == nil || dist < best!.1) {
+                best = (project, dist)
+            }
+        }
+        return best?.0
+    }
+
+    public static func resolveAgentProvider(from query: String?) -> AIProvider? {
+        guard let q = query?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty else {
+            return nil
+        }
+        if q.contains("antigrav") || q.contains("anti-grav") || q.contains("gemini") || q.contains("agy") {
+            return .gemini
+        }
+        if q.contains("claude") || q.contains("cloud code") || q.contains("anthropic") {
+            return .claude
+        }
+        if q.contains("codex") || q.contains("openai") || q.contains("gpt") {
+            return .openai
+        }
+        return nil
+    }
+
+    private static func normalizePhoneticKey(_ raw: String) -> String {
+        raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .lowercased()
+            .replacingOccurrences(of: "z", with: "s")
+            .replacingOccurrences(of: "ph", with: "f")
+            .replacingOccurrences(of: "[^a-z0-9]", with: "", options: .regularExpression)
+    }
+
+    private static func levenshtein(_ lhs: String, _ rhs: String) -> Int {
+        let a = Array(lhs), b = Array(rhs)
+        if a.isEmpty { return b.count }
+        if b.isEmpty { return a.count }
+        var dp = Array(0...b.count)
+        for i in 1...a.count {
+            var prev = dp[0]
+            dp[0] = i
+            for j in 1...b.count {
+                let temp = dp[j]
+                if a[i - 1] == b[j - 1] {
+                    dp[j] = prev
+                } else {
+                    dp[j] = min(prev, dp[j], dp[j - 1]) + 1
+                }
+                prev = temp
+            }
+        }
+        return dp[b.count]
+    }
+}
+
+/// Selective non-duplicating bridge between WisdAI Live and the shared WisdAI Core runtime.
+@MainActor
+public final class WisdLiveCoreBridge {
+    private unowned let workspace: Workspace
+
+    init(workspace: Workspace) {
+        self.workspace = workspace
+    }
+
+    private func activeProjectDisplayName() -> String? {
+        if let name = workspace.resolvedProjectContext.projectName, !name.isEmpty {
+            return name
+        }
+        if let path = workspace.project?.path,
+           let matched = workspace.localDataRef?.projects.first(where: { $0.matchesPath(path) }) {
+            return matched.name
+        }
+        return workspace.project?.lastPathComponent
+    }
+
+    /// Retrieves strictly bounded relevant context (project + active tasks + last 6 messages)
+    /// without loading full SQLite chat history or all repositories into model RAM.
+    public func buildSelectiveContextSummary(maxMessages: Int = 6) -> String {
+        var lines: [String] = []
+        let resolved = workspace.resolvedProjectContext
+        if resolved.hasValidWorkspaceDirectory, let cwd = resolved.absoluteDirectoryPath {
+            let projName = activeProjectDisplayName() ?? "Workspace"
+            lines.append("Projeto ativo: \(projName) (\(cwd))")
+            if let branch = resolved.gitBranch {
+                let status = resolved.gitWorkingTreeStatus ?? "desconhecido"
+                lines.append("Branch Git: \(branch) | Status: \(status)")
+            }
+        } else if let url = workspace.project {
+            lines.append("Projeto ativo: \(activeProjectDisplayName() ?? url.lastPathComponent) (\(url.path))")
+        } else {
+            lines.append("Nenhum projeto selecionado no momento.")
+        }
+
+        if let acc = workspace.selectedAccount {
+            lines.append("Agente padrão ativo: \(acc.provider.displayName) (\(acc.name)) | Modelo: \(workspace.modelName())")
+        }
+
+        let running = workspace.executionEventBus.snapshotsByConversation.values.filter {
+            $0.status == "running" || $0.status == "queued" || $0.status == "waiting_approval"
+        }
+        if !running.isEmpty {
+            let desc = running.prefix(5).map {
+                "\($0.projectName ?? "Sessão") via \($0.agentName): \(WisdLiveTaskLifecycleState.fromSnapshot($0).rawValue)"
+            }.joined(separator: "; ")
+            lines.append("Tarefas em andamento: \(desc)")
+        }
+
+        if !workspace.pendingApprovals.isEmpty {
+            lines.append("Aprovações pendentes: \(workspace.pendingApprovals.count) aguardando confirmação do usuário.")
+        }
+
+        let recent = workspace.messages
+            .filter { $0.kind == .text && ($0.author == "Você" || $0.author == "WisdAI" || $0.author == "Sistema") }
+            .suffix(maxMessages)
+            .map { msg -> String in
+                let snippet = String(msg.text.replacingOccurrences(of: "\n", with: " ").prefix(140))
+                return "[\(msg.author)]: \(snippet)"
+            }
+        if !recent.isEmpty {
+            lines.append("Últimas trocas:\n" + recent.joined(separator: "\n"))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    public func listProjectsSummary() -> WisdLiveCoreToolResult {
+        let projects = workspace.localDataRef?.projects ?? []
+        if projects.isEmpty {
+            return WisdLiveCoreToolResult(
+                state: .completed,
+                spokenSummary: "Ainda não há projetos cadastrados no WisdAI.",
+                conversationID: workspace.selected,
+                projectName: nil,
+                agentName: nil,
+                details: nil
+            )
+        }
+        let activeName = activeProjectDisplayName()
+        let names = projects.prefix(8).map { $0.name == activeName ? "\($0.name) (ativo)" : $0.name }.joined(separator: ", ")
+        return WisdLiveCoreToolResult(
+            state: .completed,
+            spokenSummary: "Temos \(projects.count) projetos cadastrados: \(names).",
+            conversationID: workspace.selected,
+            projectName: activeName,
+            agentName: nil,
+            details: names
+        )
+    }
+
+    public func selectProject(query: String) -> WisdLiveCoreToolResult {
+        let projects = workspace.localDataRef?.projects ?? []
+        guard let matched = WisdLiveSecurityPolicy.fuzzyMatchProject(query: query, in: projects) else {
+            return WisdLiveCoreToolResult(
+                state: .failed,
+                spokenSummary: "Não encontrei o projeto \(query) na lista de projetos cadastrados.",
+                conversationID: nil,
+                projectName: nil,
+                agentName: nil,
+                details: nil
+            )
+        }
+        let check = ProjectContextResolver.validateDirectorySync(path: matched.path)
+        guard check.exists && check.accessible else {
+            return WisdLiveCoreToolResult(
+                state: .failed,
+                spokenSummary: "O projeto \(matched.name) está cadastrado, mas o diretório \(matched.path) não está acessível neste Mac.",
+                conversationID: nil,
+                projectName: matched.name,
+                agentName: nil,
+                details: check.error
+            )
+        }
+        workspace.project = URL(fileURLWithPath: matched.path)
+        return WisdLiveCoreToolResult(
+            state: .completed,
+            spokenSummary: "Projeto \(matched.name) selecionado com sucesso.",
+            conversationID: workspace.selected,
+            projectName: matched.name,
+            agentName: nil,
+            details: matched.path
+        )
+    }
+
+    public func listAgentsAndQuotasSummary() -> WisdLiveCoreToolResult {
+        let accounts = workspace.localDataRef?.aiAccounts ?? []
+        if accounts.isEmpty {
+            return WisdLiveCoreToolResult(
+                state: .completed,
+                spokenSummary: "Nenhuma conta de agente está conectada no momento.",
+                conversationID: nil,
+                projectName: nil,
+                agentName: nil,
+                details: nil
+            )
+        }
+        let ready = accounts.filter(\.supportsExecution)
+        let summary = ready.map { acc in
+            let avail = workspace.quotaStore.availability(accountID: acc.id, modelID: acc.currentModel, account: acc)
+            return "\(acc.provider.displayName) (\(avail.label))"
+        }.joined(separator: ", ")
+        return WisdLiveCoreToolResult(
+            state: .completed,
+            spokenSummary: ready.isEmpty
+                ? "Há contas registradas, mas nenhuma está pronta para execução."
+                : "Agentes prontos: \(summary).",
+            conversationID: nil,
+            projectName: activeProjectDisplayName(),
+            agentName: workspace.selectedAccount?.provider.displayName,
+            details: summary
+        )
+    }
+
+    /// Dispatches a real non-blocking task into WisdAI Core without bypassing approvals or fabricating success.
+    public func dispatchAgentTask(
+        instruction rawInstruction: String,
+        projectQuery: String? = nil,
+        agentQuery: String? = nil
+    ) -> WisdLiveCoreToolResult {
+        guard let instruction = WisdLiveSecurityPolicy.sanitizeExternalToolInstruction(rawInstruction) else {
+            return WisdLiveCoreToolResult(
+                state: .failed,
+                spokenSummary: "A instrução foi bloqueada pela política de segurança do WisdAI Live.",
+                conversationID: nil,
+                projectName: nil,
+                agentName: nil,
+                details: "Bloqueio de segurança"
+            )
+        }
+
+        if let projectQuery, !projectQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let sel = selectProject(query: projectQuery)
+            if sel.state == .failed {
+                return sel
+            }
+        }
+
+        let provider = WisdLiveSecurityPolicy.resolveAgentProvider(from: agentQuery)
+        let outcome = workspace.submitUnifiedMessage(
+            instruction,
+            source: .voice,
+            specialistProvider: provider,
+            enqueueIfBusy: true
+        )
+
+        switch outcome {
+        case .started(let metadata):
+            return WisdLiveCoreToolResult(
+                state: .running,
+                spokenSummary: "Solicitação recebida. Tarefa iniciada no projeto \(metadata.projectName ?? activeProjectDisplayName() ?? "atual") usando \(metadata.agentDisplayName). Continuo conversando enquanto ela executa.",
+                conversationID: metadata.conversationID,
+                projectName: metadata.projectName,
+                agentName: metadata.agentDisplayName,
+                details: metadata.workingDirectory
+            )
+        case .queued(let metadata, let pos):
+            return WisdLiveCoreToolResult(
+                state: .created,
+                spokenSummary: "Tarefa criada e colocada na fila na posição \(pos) para \(metadata.agentDisplayName).",
+                conversationID: metadata.conversationID,
+                projectName: metadata.projectName,
+                agentName: metadata.agentDisplayName,
+                details: "Fila #\(pos)"
+            )
+        case .awaitingUserApproval(let reason, let metadata):
+            return WisdLiveCoreToolResult(
+                state: .awaitingAuthorization,
+                spokenSummary: "Solicitação recebida e aguardando sua aprovação na tela: \(reason)",
+                conversationID: metadata.conversationID,
+                projectName: metadata.projectName,
+                agentName: metadata.agentDisplayName,
+                details: reason
+            )
+        case .blockedDirectory(let err, _):
+            return WisdLiveCoreToolResult(
+                state: .failed,
+                spokenSummary: "Não consegui iniciar a tarefa porque o diretório do projeto está inacessível: \(err)",
+                conversationID: nil,
+                projectName: activeProjectDisplayName(),
+                agentName: provider?.displayName,
+                details: err
+            )
+        case .unavailable(let reason):
+            return WisdLiveCoreToolResult(
+                state: .failed,
+                spokenSummary: "Não foi possível despachar a tarefa no momento: \(reason)",
+                conversationID: nil,
+                projectName: activeProjectDisplayName(),
+                agentName: provider?.displayName,
+                details: reason
+            )
+        }
+    }
+
+    public func queryTasksStatusSummary() -> WisdLiveCoreToolResult {
+        if !workspace.pendingApprovals.isEmpty {
+            return WisdLiveCoreToolResult(
+                state: .awaitingAuthorization,
+                spokenSummary: "Há \(workspace.pendingApprovals.count) autorização pendente aguardando sua confirmação na tela antes de continuar.",
+                conversationID: workspace.selected,
+                projectName: activeProjectDisplayName(),
+                agentName: workspace.selectedAccount?.provider.displayName,
+                details: workspace.pendingApprovals.first?.command ?? workspace.pendingApprovals.first?.reason
+            )
+        }
+        let snaps = Array(workspace.executionEventBus.snapshotsByConversation.values)
+        guard let latest = snaps.sorted(by: { $0.lastEventAt > $1.lastEventAt }).first else {
+            return WisdLiveCoreToolResult(
+                state: .completed,
+                spokenSummary: "Nenhuma tarefa está em execução no WisdAI Core neste momento.",
+                conversationID: workspace.selected,
+                projectName: activeProjectDisplayName(),
+                agentName: nil,
+                details: nil
+            )
+        }
+        let state = WisdLiveTaskLifecycleState.fromSnapshot(latest)
+        let modCount = latest.filesModified.count
+        let testsDone = latest.testsRun.filter(\.finished).count
+        let text = "Projeto \(latest.projectName ?? "atual") com \(latest.agentName): estado \(state.rawValue.lowercased()), fase \(latest.currentPhase), \(modCount) arquivos alterados e \(testsDone) testes executados."
+        return WisdLiveCoreToolResult(
+            state: state,
+            spokenSummary: text,
+            conversationID: latest.conversationID,
+            projectName: latest.projectName,
+            agentName: latest.agentName,
+            details: latest.currentDetail ?? latest.errorDetail
+        )
+    }
+
+    public func cancelActiveTask() -> WisdLiveCoreToolResult {
+        if workspace.activeTasks.isEmpty && !workspace.busy {
+            return WisdLiveCoreToolResult(
+                state: .completed,
+                spokenSummary: "Não há nenhuma tarefa ativa para cancelar.",
+                conversationID: nil,
+                projectName: nil,
+                agentName: nil,
+                details: nil
+            )
+        }
+        workspace.interrupt()
+        return WisdLiveCoreToolResult(
+            state: .cancelled,
+            spokenSummary: "Cancelamento solicitado ao WisdAI Core para a tarefa atual.",
+            conversationID: workspace.selected,
+            projectName: activeProjectDisplayName(),
+            agentName: workspace.selectedAccount?.provider.displayName,
+            details: nil
+        )
+    }
+
+    public func queryRecentSessionsSummary() -> WisdLiveCoreToolResult {
+        let recent = workspace.conversations.prefix(5)
+        guard !recent.isEmpty else {
+            return WisdLiveCoreToolResult(
+                state: .completed,
+                spokenSummary: "Nenhuma sessão anterior registrada ainda.",
+                conversationID: nil,
+                projectName: nil,
+                agentName: nil,
+                details: nil
+            )
+        }
+        let titles = recent.map(\.title).joined(separator: ", ")
+        return WisdLiveCoreToolResult(
+            state: .completed,
+            spokenSummary: "Sessões recentes: \(titles).",
+            conversationID: workspace.selected,
+            projectName: activeProjectDisplayName(),
+            agentName: nil,
+            details: titles
+        )
+    }
+
+    public func queryGitHubIssuesReadOnly() async -> WisdLiveCoreToolResult {
+        guard let cwd = workspace.resolvedProjectContext.absoluteDirectoryPath ?? workspace.project?.path,
+              !cwd.isEmpty else {
+            return WisdLiveCoreToolResult(
+                state: .failed,
+                spokenSummary: "Selecione um projeto conectado ao GitHub antes de consultar issues.",
+                conversationID: nil,
+                projectName: nil,
+                agentName: nil,
+                details: nil
+            )
+        }
+        return await Task.detached(priority: .utility) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            proc.arguments = ["gh", "issue", "list", "--limit", "5", "--json", "number,title,state"]
+            proc.currentDirectoryURL = URL(fileURLWithPath: cwd)
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                guard proc.terminationStatus == 0,
+                      let items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+                    let rawErr = String(data: data, encoding: .utf8) ?? "gh CLI indisponível"
+                    return WisdLiveCoreToolResult(
+                        state: .failed,
+                        spokenSummary: "Não consegui consultar issues via GitHub CLI neste repositório.",
+                        conversationID: nil,
+                        projectName: nil,
+                        agentName: nil,
+                        details: rawErr
+                    )
+                }
+                if items.isEmpty {
+                    return WisdLiveCoreToolResult(
+                        state: .completed,
+                        spokenSummary: "Não há issues abertas encontradas neste repositório.",
+                        conversationID: nil,
+                        projectName: nil,
+                        agentName: nil,
+                        details: nil
+                    )
+                }
+                let list = items.compactMap { item -> String? in
+                    guard let num = item["number"] as? Int, let title = item["title"] as? String else { return nil }
+                    return "número \(num): \(title)"
+                }.joined(separator: "; ")
+                return WisdLiveCoreToolResult(
+                    state: .completed,
+                    spokenSummary: "Principais issues do repositório: \(list).",
+                    conversationID: nil,
+                    projectName: nil,
+                    agentName: nil,
+                    details: list
+                )
+            } catch {
+                return WisdLiveCoreToolResult(
+                    state: .failed,
+                    spokenSummary: "GitHub CLI não disponível para consultar issues.",
+                    conversationID: nil,
+                    projectName: nil,
+                    agentName: nil,
+                    details: error.localizedDescription
+                )
+            }
+        }.value
+    }
+}

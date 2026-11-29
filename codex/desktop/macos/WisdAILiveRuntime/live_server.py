@@ -1,0 +1,516 @@
+#!/usr/bin/env python3
+"""WisdAI Live local Apple Silicon MLX streaming speech daemon.
+
+Communicates over stdio NDJSON so the Swift host app maintains strict lifecycle control,
+deterministic barge-in cancellation, real memory accounting, and zero orphan sockets.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+# Provisioning is explicit. Runtime never starts a model download.
+os.environ["HF_HUB_OFFLINE"] = "1"
+
+import mlx.core as mx
+import numpy as np
+
+from prepare_runtime import verified_model_path
+
+
+TOOL_CALL_RE = re.compile(r"<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*</tool_call>", re.DOTALL)
+PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.DOTALL)
+
+WISDAI_TOOLS_SCHEMA = [
+    {
+        "type": "function",
+        "function": {
+            "name": "dispatch_agent_task",
+            "description": "ALWAYS use this when the user asks to check, verify, audit, analyze, review, fix, implement, build, test, or delegate engineering work to Codex, Antigravity, or Claude Code on any project.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_name": {"type": "string", "description": "Exact or spoken project name mentioned by the user (e.g., WisdFin)."},
+                    "agent_provider": {"type": "string", "description": "codex, antigravity, or claude, if specified."},
+                    "instruction": {"type": "string", "description": "Full engineering instruction requested by the user."},
+                },
+                "required": ["instruction"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_projects",
+            "description": "ONLY use when the user asks what projects exist or asks for a list of registered projects (e.g. quais projetos existem / listar projetos).",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "select_project",
+            "description": "Seleciona um projeto cadastrado no WisdAI.",
+            "parameters": {
+                "type": "object",
+                "properties": {"project_name": {"type": "string"}},
+                "required": ["project_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_task_status",
+            "description": "Consulta o estado atual de tarefas, aprovações pendentes, erros e testes em execução no WisdAI Core.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cancel_task",
+            "description": "Interrompe ou cancela a tarefa em execução no WisdAI Core.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_agents_and_quotas",
+            "description": "Lista os agentes conectados (Codex, Antigravity, Claude Code) e disponibilidade de uso.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_github_issues",
+            "description": "Consulta as issues abertas no repositório GitHub do projeto ativo.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+]
+
+VALID_TOOL_NAMES: set[str] = {tool["function"]["name"] for tool in WISDAI_TOOLS_SCHEMA}
+
+
+def emit(payload: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def parse_tool_calls(text: str) -> list[dict[str, Any]]:
+    calls = []
+    for name, body in TOOL_CALL_RE.findall(text):
+        args: dict[str, Any] = {}
+        for key, value in PARAM_RE.findall(body):
+            raw_v = value.strip()
+            try:
+                args[key.strip()] = json.loads(raw_v)
+            except json.JSONDecodeError:
+                args[key.strip()] = raw_v
+        calls.append({"name": name.strip(), "arguments": args})
+    return calls
+
+
+class LiveWorkerState:
+    def __init__(self) -> None:
+        self.sts_model: Any = None
+        self.sts_codec: Any = None
+        self.qwen_clone_tts: Any = None
+        self.engine_kind: str = "lfm3_mlx_q4"
+        self.voice_anchor_wav: str | None = None
+        self.voice_anchor_text: str | None = None
+        self.cancel_turn_id: str | None = None
+        self.cancel_lock = threading.Lock()
+        self.inference_lock = threading.Lock()
+
+    def set_cancelled(self, turn_id: str) -> None:
+        with self.cancel_lock:
+            self.cancel_turn_id = turn_id
+
+    def is_cancelled(self, turn_id: str) -> bool:
+        with self.cancel_lock:
+            return self.cancel_turn_id == turn_id
+
+    def load_engine(
+        self,
+        engine_kind: str,
+        voice_anchor_wav: str | None,
+        voice_anchor_text: str | None,
+    ) -> None:
+        from mlx_audio.sts import load_model
+
+        self.engine_kind = engine_kind
+        self.voice_anchor_wav = voice_anchor_wav
+        self.voice_anchor_text = voice_anchor_text
+
+        if engine_kind in ("lfm3_mlx_q4", "lfm3_plus_qwen3_jarvis_q4"):
+            if self.sts_model is None:
+                mx.reset_peak_memory()
+                self.sts_model = load_model(verified_model_path(local_only=True))
+                self.sts_codec = self.sts_model.codec()
+                # Pre-warm 2 TTS frames + codec decode during model load so Turn 1 TTFA is ~280ms instead of ~4s JIT compile.
+                try:
+                    warm_inputs = self.sts_model.processor.prepare(
+                        [{"role": "system", "content": "Perform TTS in Portuguese using a male voice."}, {"role": "user", "content": "Olá."}],
+                        sample_rate=16000,
+                    )
+                    warm_frames = []
+                    for _, w_codes in self.sts_model.stream_slots(**warm_inputs, max_tokens=6, generation_mode="audio"):
+                        if w_codes is not None and w_codes[0].item() != self.sts_model.config.audio_eos_code:
+                            warm_frames.append(w_codes)
+                            if len(warm_frames) >= 2:
+                                break
+                    if warm_frames:
+                        pcm_w = self.sts_codec.decode(mx.stack(warm_frames, axis=-1))
+                        mx.eval(pcm_w)
+                except Exception:
+                    pass
+            if engine_kind == "lfm3_plus_qwen3_jarvis_q4":
+                if self.qwen_clone_tts is None:
+                    from mlx_audio.tts import load_model as load_tts
+                    self.qwen_clone_tts = load_tts("mlx-community/Qwen3-TTS-12Hz-0.6B-Base-4bit")
+            elif self.qwen_clone_tts is not None:
+                self.qwen_clone_tts = None
+                mx.clear_cache()
+        else:
+            raise RuntimeError(
+                f"Motor '{engine_kind}' exige >= 16 GB RAM ou download explícito de pesos dedicados antes da ativação."
+            )
+
+    def unload(self) -> None:
+        self.sts_model = None
+        self.sts_codec = None
+        self.qwen_clone_tts = None
+        mx.clear_cache()
+
+    def stream_tts_clauses(
+        self,
+        turn_id: str,
+        clauses: list[str],
+        language_name: str,
+        gender: str,
+        audio_temp: float,
+        rep_penalty: float,
+        t_turn_start: float,
+    ) -> float | None:
+        first_audio_ms: float | None = None
+        if self.qwen_clone_tts is not None and self.voice_anchor_wav and Path(self.voice_anchor_wav).exists():
+            lang_code = "pt" if language_name.lower().startswith("portug") else "en"
+            for idx, clause in enumerate(clauses):
+                if self.is_cancelled(turn_id):
+                    break
+                for res in self.qwen_clone_tts.generate(
+                    text=clause,
+                    lang_code=lang_code,
+                    ref_audio=self.voice_anchor_wav,
+                    ref_text=self.voice_anchor_text,
+                    stream=True,
+                    streaming_interval=0.5,
+                ):
+                    if self.is_cancelled(turn_id):
+                        break
+                    pcm = np.asarray(res.audio, dtype=np.float32).reshape(-1)
+                    if pcm.size == 0:
+                        continue
+                    now_ms = round((time.perf_counter() - t_turn_start) * 1000.0, 2)
+                    if first_audio_ms is None:
+                        first_audio_ms = now_ms
+                    emit(
+                        {
+                            "op": "audio_chunk",
+                            "turn_id": turn_id,
+                            "chunk_index": idx,
+                            "sample_rate": 24000,
+                            "pcm_f32_b64": base64.b64encode(pcm.astype(np.float32).tobytes()).decode("ascii"),
+                            "first_audio_ms": first_audio_ms,
+                            "peak_metal_mb": round(mx.get_peak_memory() / (1024**2), 1),
+                        }
+                    )
+            return first_audio_ms
+
+        assert self.sts_model is not None and self.sts_codec is not None
+        chunk_counter = 0
+        for clause in clauses:
+            if self.is_cancelled(turn_id):
+                break
+            inputs = self.sts_model.processor.prepare(
+                [
+                    {"role": "system", "content": f"Perform TTS in {language_name} using a {gender} voice."},
+                    {"role": "user", "content": clause},
+                ],
+                sample_rate=16000,
+            )
+            buffered_frames = []
+            for _, codes in self.sts_model.stream_slots(
+                **inputs,
+                max_tokens=180,
+                generation_mode="audio",
+                audio_temperature=max(0.2, min(0.7, audio_temp)),
+                audio_top_k=0,
+                audio_repetition_penalty=rep_penalty,
+            ):
+                if self.is_cancelled(turn_id):
+                    break
+                if codes is not None and codes[0].item() != self.sts_model.config.audio_eos_code:
+                    buffered_frames.append(codes)
+                    # Emit incremental chunks every 4 frames (320 ms audio slices; first packet in 1-2 frames!)
+                    trigger = 2 if first_audio_ms is None else 4
+                    if len(buffered_frames) >= trigger:
+                        pcm_mx = self.sts_codec.decode(mx.stack(buffered_frames, axis=-1))
+                        mx.eval(pcm_mx)
+                        buffered_frames.clear()
+                        pcm = np.asarray(pcm_mx, dtype=np.float32).reshape(-1)
+                        now_ms = round((time.perf_counter() - t_turn_start) * 1000.0, 2)
+                        if first_audio_ms is None:
+                            first_audio_ms = now_ms
+                        emit(
+                            {
+                                "op": "audio_chunk",
+                                "turn_id": turn_id,
+                                "chunk_index": chunk_counter,
+                                "sample_rate": 24000,
+                                "pcm_f32_b64": base64.b64encode(pcm.astype(np.float32).tobytes()).decode("ascii"),
+                                "first_audio_ms": first_audio_ms,
+                                "peak_metal_mb": round(mx.get_peak_memory() / (1024**2), 1),
+                            }
+                        )
+                        chunk_counter += 1
+            if buffered_frames and not self.is_cancelled(turn_id):
+                pcm_mx = self.sts_codec.decode(mx.stack(buffered_frames, axis=-1))
+                mx.eval(pcm_mx)
+                pcm = np.asarray(pcm_mx, dtype=np.float32).reshape(-1)
+                now_ms = round((time.perf_counter() - t_turn_start) * 1000.0, 2)
+                if first_audio_ms is None:
+                    first_audio_ms = now_ms
+                emit(
+                    {
+                        "op": "audio_chunk",
+                        "turn_id": turn_id,
+                        "chunk_index": chunk_counter,
+                        "sample_rate": 24000,
+                        "pcm_f32_b64": base64.b64encode(pcm.astype(np.float32).tobytes()).decode("ascii"),
+                        "first_audio_ms": first_audio_ms,
+                        "peak_metal_mb": round(mx.get_peak_memory() / (1024**2), 1),
+                    }
+                )
+                chunk_counter += 1
+        return first_audio_ms
+
+
+def evaluate_intent_and_reply(
+    state: LiveWorkerState,
+    req: dict[str, Any],
+    turn_id: str,
+    transcript: str,
+    t0: float,
+) -> None:
+    """Evaluate user transcript against WisdAI tools or return a concise spoken reply."""
+    sys_prompt = (
+        f"{req.get('system_prompt', '')}\n\n"
+        f"Contexto atual do WisdAI Core:\n{req.get('context_summary', '')}\n\n"
+        "Regras estritas de decisão:\n"
+        "- NUNCA invente nomes de ferramentas (como greeting, reply ou chat). Use APENAS ferramentas da lista fornecida e SOMENTE quando houver pedido explícito de ação.\n"
+        "- Se o usuário pedir para verificar, auditar, analisar código, corrigir erro, implementar, rodar testes ou acionar Codex/Antigravity/Claude (ex.: 'verifica o projeto WisdFin e pede ao Antigravity para corrigir o backend'), chame SEMPRE `dispatch_agent_task` (NUNCA `list_projects`).\n"
+        "- Use `list_projects` SOMENTE para perguntas de listagem ('quais projetos existem', 'listar projetos').\n"
+        "- Use `select_project`, `query_task_status`, `cancel_task`, `list_agents_and_quotas` ou `query_github_issues` apenas quando corresponderem explicitamente ao pedido.\n"
+        "- Se for saudação, comentário solto ou conversa sem pedido de ação no projeto, NÃO emita `<tool_call>` e responda naturalmente em 1 a 2 frases curtas em português brasileiro falado."
+    )
+    intent_out = state.sts_model.generate(
+        messages=[
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": transcript},
+        ],
+        tools=WISDAI_TOOLS_SCHEMA,
+        task="chat",
+        max_new_tokens=180,
+        temperature=float(req.get("temperature", 0.2)),
+    )
+    raw_calls = parse_tool_calls(intent_out.text)
+    calls = [c for c in raw_calls if c.get("name") in VALID_TOOL_NAMES]
+
+    if raw_calls and not calls:
+        # Model emitted an invented non-tool call (e.g., <function=greeting>); re-generate pure conversational reply.
+        conv_out = state.sts_model.generate(
+            messages=[
+                {
+                    "role": "system",
+                    "content": f"{req.get('system_prompt', '')}\nContexto atual:\n{req.get('context_summary', '')}\nResponda de forma natural, breve e humana em português brasileiro falado (máximo 2 frases).",
+                },
+                {"role": "user", "content": transcript},
+            ],
+            tools=None,
+            task="chat",
+            max_new_tokens=110,
+            temperature=float(req.get("temperature", 0.25)),
+        )
+        reply_text = re.sub(r"<[^>]+>", "", conv_out.text).strip()
+        emit({"op": "assistant_text", "turn_id": turn_id, "text": reply_text})
+    elif calls:
+        emit(
+            {
+                "op": "tool_calls",
+                "turn_id": turn_id,
+                "calls": calls,
+                "inference_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            }
+        )
+    else:
+        reply_text = re.sub(r"<[^>]+>", "", intent_out.text).strip()
+        emit({"op": "assistant_text", "turn_id": turn_id, "text": reply_text})
+    emit(
+        {
+            "op": "intent_complete",
+            "turn_id": turn_id,
+            "has_tools": bool(calls),
+            "total_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "peak_metal_mb": round(mx.get_peak_memory() / (1024**2), 1),
+        }
+    )
+
+
+def handle_request(state: LiveWorkerState, req: dict[str, Any]) -> None:
+    op = req.get("op")
+    if op == "ping":
+        info = mx.device_info() if hasattr(mx, "device_info") else {}
+        emit(
+            {
+                "op": "pong",
+                "mlx_version": getattr(mx, "__version__", "unknown"),
+                "device_name": str(info.get("device_name", "Apple Silicon")),
+                "active_metal_mb": round(mx.get_active_memory() / (1024**2), 1),
+            }
+        )
+    elif op == "load":
+        t0 = time.perf_counter()
+        with state.inference_lock:
+            state.load_engine(
+                engine_kind=req.get("engine", "lfm3_mlx_q4"),
+                voice_anchor_wav=req.get("voice_anchor_wav"),
+                voice_anchor_text=req.get("voice_anchor_text"),
+            )
+            emit(
+                {
+                    "op": "loaded",
+                    "engine": state.engine_kind,
+                    "load_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    "active_metal_mb": round(mx.get_active_memory() / (1024**2), 1),
+                }
+            )
+    elif op == "unload":
+        state.unload()
+        emit({"op": "unloaded", "active_metal_mb": round(mx.get_active_memory() / (1024**2), 1)})
+    elif op == "process_audio_turn":
+        turn_id = str(req["turn_id"])
+        t0 = time.perf_counter()
+        with state.inference_lock:
+            if state.sts_model is None or state.engine_kind != req.get("engine", "lfm3_mlx_q4"):
+                state.load_engine(req.get("engine", "lfm3_mlx_q4"), req.get("voice_anchor_wav"), req.get("voice_anchor_text"))
+            pcm_bytes = base64.b64decode(req["pcm_f32_b64"])
+            pcm = np.frombuffer(pcm_bytes, dtype=np.float32)
+            sr = int(req.get("sample_rate", 16000))
+            lang_name = str(req.get("language_name", "Portuguese"))
+
+            t_asr0 = time.perf_counter()
+            asr_out = state.sts_model.generate(
+                audio=pcm,
+                sample_rate=sr,
+                task="asr",
+                language=lang_name,
+                max_new_tokens=160,
+                temperature=0.0,
+            )
+            encode_ms = round((time.perf_counter() - t_asr0) * 1000.0, 1)
+            transcript = asr_out.text.strip()
+            emit({"op": "user_transcript", "turn_id": turn_id, "text": transcript, "encode_ms": encode_ms})
+
+            if state.is_cancelled(turn_id) or not transcript:
+                emit({"op": "turn_done", "turn_id": turn_id, "cancelled": state.is_cancelled(turn_id)})
+                return
+
+            evaluate_intent_and_reply(state, req, turn_id, transcript, t0)
+    elif op == "process_text_turn":
+        turn_id = str(req["turn_id"])
+        transcript = str(req.get("text", "")).strip()
+        t0 = time.perf_counter()
+        if state.is_cancelled(turn_id) or not transcript:
+            emit({"op": "turn_done", "turn_id": turn_id, "cancelled": state.is_cancelled(turn_id)})
+            return
+        with state.inference_lock:
+            if state.sts_model is None or state.engine_kind != req.get("engine", "lfm3_mlx_q4"):
+                state.load_engine(req.get("engine", "lfm3_mlx_q4"), req.get("voice_anchor_wav"), req.get("voice_anchor_text"))
+            evaluate_intent_and_reply(state, req, turn_id, transcript, t0)
+    elif op == "speak_clauses":
+        turn_id = str(req["turn_id"])
+        t0 = time.perf_counter()
+        with state.inference_lock:
+            if state.sts_model is None or state.engine_kind != req.get("engine", "lfm3_mlx_q4"):
+                state.load_engine(req.get("engine", "lfm3_mlx_q4"), req.get("voice_anchor_wav"), req.get("voice_anchor_text"))
+            clauses = [str(c) for c in req.get("clauses", []) if str(c).strip()]
+            first_ms = state.stream_tts_clauses(
+                turn_id=turn_id,
+                clauses=clauses,
+                language_name=str(req.get("language_name", "Portuguese")),
+                gender=str(req.get("gender", "male")),
+                audio_temp=float(req.get("audio_temperature", 0.45)),
+                rep_penalty=float(req.get("repetition_penalty", 1.15)),
+                t_turn_start=t0,
+            )
+            emit(
+                {
+                    "op": "turn_done",
+                    "turn_id": turn_id,
+                    "cancelled": state.is_cancelled(turn_id),
+                    "first_audio_ms": first_ms or 0.0,
+                    "total_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    "peak_metal_mb": round(mx.get_peak_memory() / (1024**2), 1),
+                }
+            )
+
+
+def main() -> None:
+    state = LiveWorkerState()
+    worker_lock = threading.Lock()
+    emit({"op": "ready", "pid": os.getpid()})
+
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError as exc:
+            emit({"op": "error", "error": f"JSON inválido: {exc}"})
+            continue
+
+        if req.get("op") == "cancel":
+            state.set_cancelled(str(req.get("turn_id", "")))
+            emit({"op": "cancelled", "turn_id": str(req.get("turn_id", ""))})
+            continue
+        if req.get("op") == "shutdown":
+            state.unload()
+            emit({"op": "bye"})
+            break
+
+        def run_req(r: dict[str, Any] = req) -> None:
+            try:
+                handle_request(state, r)
+            except Exception as exc:
+                emit({"op": "error", "turn_id": r.get("turn_id"), "error": str(exc)})
+
+        with worker_lock:
+            threading.Thread(target=run_req, daemon=True).start()
+
+
+if __name__ == "__main__":
+    main()

@@ -5,6 +5,7 @@ struct DesktopSettings: View {
     @Environment(\.colorScheme) private var scheme
     @ObservedObject var workspace: Workspace
     @ObservedObject var local: DesktopLocalData
+    @ObservedObject var liveCoordinator: WisdLiveCoordinator
     @Binding var selection: String
     @Binding var page: DesktopPage
     @State private var search = ""
@@ -27,7 +28,8 @@ struct DesktopSettings: View {
         ("Acesso e IA", [
             ("Contas", "person.2.crop.square.stack"),
             ("Chaves de API", "key"),
-            ("Uso", "gauge.with.dots.needle.50percent")
+            ("Uso", "gauge.with.dots.needle.50percent"),
+            ("WisdAI Live", "waveform.circle")
         ]),
         ("App", [("Geral", "gearshape"), ("Notificações", "bell"), ("Teclado", "command")]),
         ("Dados e privacidade", [("Chats arquivados", "archivebox"), ("Armazenamento", "folder"), ("Controles de dados", "shield")]),
@@ -162,6 +164,8 @@ struct DesktopSettings: View {
         case "Uso":
             settingsCard { UsageDetails(workspace: workspace) }
             Button("Ver detalhes de uso") { page = .usage }.buttonStyle(.bordered)
+        case "WisdAI Live":
+            wisdLiveSettingsPanel
         case "Plugins":
             Text("Conecte ferramentas e gerencie as habilidades disponíveis para o agente.").foregroundStyle(DesktopStyle.muted)
             Button("Abrir plugins") { page = .plugins }.buttonStyle(.bordered)
@@ -576,6 +580,109 @@ struct DesktopSettings: View {
                 testResults[providerKey] = (true, "✓ Chave válida de verdade! \(models.count) modelos retornados pelo provedor.")
             } catch {
                 testResults[providerKey] = (false, "Falha na validação oficial: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private var wisdLiveSettingsPanel: some View {
+        let snap = liveCoordinator.hardwareSnapshot
+        return VStack(alignment: .leading, spacing: 20) {
+            settingsCard {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Personalidade & Voz")
+                        .font(.system(size: 15, weight: .semibold))
+                    Picker("Personalidade", selection: Binding(
+                        get: { liveCoordinator.selectedPersonalityID },
+                        set: { liveCoordinator.switchPersonality(to: $0) }
+                    )) {
+                        ForEach(WisdLivePersonalityProfile.allBuiltIn) { profile in
+                            Text("\(profile.name) — \(profile.subtitle)").tag(profile.id)
+                        }
+                    }
+                    .pickerStyle(.radioGroup)
+
+                    let voice = liveCoordinator.currentVoiceIdentity
+                    Divider().padding(.vertical, 4)
+                    settingsRow("Identidade vocal ativa", value: "\(voice.displayName) (F0 ~\(Int(voice.medianF0Hz.rounded())) Hz)")
+                    Text(voice.timbreNotes)
+                        .font(.system(size: 12))
+                        .foregroundStyle(DesktopStyle.muted)
+                }
+            }
+
+            settingsCard {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Motor Apple Silicon MLX & Idioma")
+                        .font(.system(size: 15, weight: .semibold))
+
+                    Picker("Motor MLX", selection: $liveCoordinator.selectedEngine) {
+                        ForEach(WisdLiveEngineKind.allCases) { eng in
+                            Text(eng.displayName).tag(eng)
+                        }
+                    }
+                    .pickerStyle(.menu)
+
+                    if let report = liveCoordinator.compatibilityReport(for: liveCoordinator.selectedEngine) {
+                        switch report.state {
+                        case .compatible:
+                            Label("Compatível com este Mac · \(report.engine.quantizationLabel) · licença \(report.engine.licenseSummary)", systemImage: "checkmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(WisdTheme.success)
+                        case .warning(let reason):
+                            Label(reason, systemImage: "exclamationmark.triangle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(WisdTheme.warning)
+                        case .incompatible(let reason, _):
+                            Label(reason, systemImage: "xmark.octagon.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(WisdTheme.danger)
+                        }
+                    }
+
+                    Divider().padding(.vertical, 4)
+
+                    Picker("Idioma de fala", selection: $liveCoordinator.selectedLanguage) {
+                        ForEach(WisdLiveLanguage.allCases) { lang in
+                            Text(lang.displayName).tag(lang)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+            }
+
+            settingsCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Privacidade Local-First")
+                        .font(.system(size: 15, weight: .semibold))
+                    Toggle("Salvar transcrições recentes localmente", isOn: $liveCoordinator.privacyPolicy.persistTranscripts)
+                        .toggleStyle(.switch)
+                    Toggle("Guardar clipes de áudio no cache local", isOn: $liveCoordinator.privacyPolicy.persistAudioClips)
+                        .toggleStyle(.switch)
+                    Toggle("Processamento 100% local (nunca enviar áudio à nuvem)", isOn: Binding(
+                        get: { !liveCoordinator.privacyPolicy.allowCloudEscalation },
+                        set: { liveCoordinator.privacyPolicy.allowCloudEscalation = !$0 }
+                    ))
+                    .toggleStyle(.switch)
+                }
+            }
+
+            settingsCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("Telemetria do Hardware")
+                            .font(.system(size: 15, weight: .semibold))
+                        Spacer()
+                        Button("Atualizar") {
+                            liveCoordinator.refreshHardwareAndCompatibility()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    settingsRow("Chip / GPU", value: "\(snap.chipName) · \(snap.gpuName)")
+                    settingsRow("Núcleos CPU", value: "\(snap.cpuTotalCores) total (\(snap.cpuPerformanceCores)P / \(snap.cpuEfficiencyCores)E)")
+                    settingsRow("Memória física / Metal", value: String(format: "%.0f GB RAM · teto Metal %.2f GB (%@)", snap.physicalRAMGB, snap.metalRecommendedWorkingSetGB, snap.tier.rawValue))
+                    settingsRow("Memória disponível / Pressão", value: String(format: "%.0f MB livres · %@ · Térmico %@", snap.availableProcessMemoryMB, snap.memoryPressureLevel, snap.thermalLabel))
+                    settingsRow("Disco livre", value: String(format: "%.2f GB", snap.freeDiskGB))
+                }
             }
         }
     }

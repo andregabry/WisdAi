@@ -1,0 +1,33 @@
+{
+  "model_id": "LiquidAI/LFM3-Audio-2B-MLX-4bit",
+  "load_seconds": 38.95,
+  "load_active_metal_mb": 1511.4,
+  "tests": {
+    "ptbr_asr_10s": {
+      "latency_ms": 4095.4,
+      "peak_metal_mb": 1682.8,
+      "text": "Hola, estou à sua disposição. O que vamos fazer hoje? Bom dia. Todos os sistemas estão operacionais. Espero que tenha descansado bem."
+    },
+    "ptbr_tts_stream": {
+      "first_slot_ms": 750.8,
+      "first_audio_token_ms": 750.8,
+      "first_decoded_audio_ms": 1056.8,
+      "total_ms": 3481.7,
+      "audio_seconds": 6.72,
+      "rtf": 0.518,
+      "peak_metal_mb": 1722.7
+    },
+    "ptbr_spoken_tool_call": {
+      "latency_ms": 1274.3,
+      "text": "<tool_call>\n<function=dispatch_agent_task>\n<parameter=project_name>\nWizdefim\n</parameter>\n<parameter=agent_provider>\nantigravity\n</parameter>\n<parameter=instruction>\ncorrect the backend errors\n</parameter>\n</function>\n</tool_call>",
+      "has_audio": false,
+      "peak_metal_mb": 1838.7
+    },
+    "ptbr_sts_interleaved": {
+      "latency_ms": 3304.2,
+      "audio_seconds": 5.76,
+      "text": "Olá, estou à sua disposição. O que vamos fazer hoje? Bom dia. Todos os sistemas estão operacionais. Espero que tenha descansado bem.",
+      "peak_metal_mb": 1838.7
+    }
+  }
+}

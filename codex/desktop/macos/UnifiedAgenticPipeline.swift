@@ -4,12 +4,14 @@ import Foundation
 
 public enum MessageInputSource: String, Codable, Sendable {
     case text
+    case voice
     case recovery
     case scheduled
 
     public var displayName: String {
         switch self {
         case .text: return "texto"
+        case .voice: return "voz"
         case .recovery: return "recuperação"
         case .scheduled: return "agendada"
         }
