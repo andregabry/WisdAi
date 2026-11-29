@@ -1,59 +1,15 @@
 import Foundation
 
-// MARK: - Canonical Action Tiers, Specialist Hints & Delegation Contracts
-
-public enum VoiceActionRiskTier: String, Codable, Sendable {
-    case trivial
-    case low
-    case medium
-    case high
-}
-
-public enum VoiceSpecialistAgentHint: String, Equatable, Codable, Sendable {
-    case autoActive
-    case codex
-    case antigravity
-    case claude
-}
-
-public struct VoiceTaskSummarySnapshot: Identifiable, Equatable, Codable, Sendable {
-    public let id: String
-    public let title: String
-    public let agentName: String
-    public let modelName: String
-    public let status: String
-    public let progressNote: String
-
-    public init(id: String, title: String, agentName: String, modelName: String, status: String, progressNote: String) {
-        self.id = id
-        self.title = title
-        self.agentName = agentName
-        self.modelName = modelName
-        self.status = status
-        self.progressNote = progressNote
-    }
-}
-
-public enum VoiceDelegationDispatchResult: Equatable, Sendable {
-    case dispatched(agentDisplayName: String)
-    case awaitingUserApproval(reason: String)
-    case unavailable(reason: String)
-}
-
-// MARK: - Unified Message Input Metadata & Outcomes (P0 Architecture Fix)
+// MARK: - Unified Message Input Metadata & Outcomes
 
 public enum MessageInputSource: String, Codable, Sendable {
     case text
-    case voice
-    case voiceIntervention
     case recovery
     case scheduled
 
     public var displayName: String {
         switch self {
         case .text: return "texto"
-        case .voice: return "voz"
-        case .voiceIntervention: return "voz (intervenção)"
         case .recovery: return "recuperação"
         case .scheduled: return "agendada"
         }
@@ -158,7 +114,6 @@ public struct ResolvedProjectContext: Equatable, Codable, Sendable {
     public var gitBranch: String?
     public var gitWorkingTreeStatus: String?
     public var projectConfigHighlights: [String]
-    public var contextualVocabulary: [String]
 
     public static let empty = ResolvedProjectContext(
         projectID: nil,
@@ -172,8 +127,7 @@ public struct ResolvedProjectContext: Equatable, Codable, Sendable {
         gitRepositoryName: nil,
         gitBranch: nil,
         gitWorkingTreeStatus: nil,
-        projectConfigHighlights: [],
-        contextualVocabulary: ContextualTranscriptNormalizer.defaultEcosystemVocabulary
+        projectConfigHighlights: []
     )
 
     public var hasValidWorkspaceDirectory: Bool {
@@ -207,7 +161,7 @@ public enum ProjectContextResolver {
         return (true, true, nil)
     }
 
-    /// Resolves directory validity, Git repository state, project metadata files, and STT vocabulary.
+    /// Resolves directory validity, Git repository state, and project metadata files.
     public static func resolve(
         projectID: UUID?,
         projectName: String?,
@@ -246,13 +200,6 @@ public enum ProjectContextResolver {
         let mergedExtra = additionalPaths.isEmpty ? (matchedItem?.additionalPaths ?? []) : additionalPaths
 
         let validation = validateDirectorySync(path: resolvedDir)
-        var vocab = Set(ContextualTranscriptNormalizer.defaultEcosystemVocabulary)
-        for proj in configuredProjects where !proj.name.isEmpty {
-            vocab.insert(proj.name)
-        }
-        if let resolvedName, !resolvedName.isEmpty {
-            vocab.insert(resolvedName)
-        }
 
         guard let validPath = resolvedDir, validation.exists && validation.accessible else {
             return ResolvedProjectContext(
@@ -267,8 +214,7 @@ public enum ProjectContextResolver {
                 gitRepositoryName: nil,
                 gitBranch: nil,
                 gitWorkingTreeStatus: nil,
-                projectConfigHighlights: [],
-                contextualVocabulary: vocab.sorted()
+                projectConfigHighlights: []
             )
         }
 
@@ -278,16 +224,6 @@ public enum ProjectContextResolver {
             "Cargo.toml", "pyproject.toml", "Info.plist", "tsconfig.json", "docker-compose.yml"
         ]
         let foundConfigs = candidateConfigs.filter { topItems.contains($0) }
-
-        if topItems.contains("package.json") {
-            vocab.formUnion(["TypeScript", "JavaScript", "Node.js", "Electron", "React"])
-        }
-        if topItems.contains("Info.plist") || topItems.contains("Package.swift") || topItems.contains(where: { $0.hasSuffix(".xcodeproj") }) {
-            vocab.formUnion(["Swift", "SwiftUI", "macOS", "CoreAudio", "AVAudioEngine"])
-        }
-        if topItems.contains("pyproject.toml") || topItems.contains("requirements.txt") {
-            vocab.formUnion(["Python", "pytest"])
-        }
 
         var isGit = false
         var branch: String?
@@ -333,8 +269,7 @@ public enum ProjectContextResolver {
             gitRepositoryName: repoName,
             gitBranch: branch,
             gitWorkingTreeStatus: treeStatus,
-            projectConfigHighlights: foundConfigs,
-            contextualVocabulary: vocab.sorted()
+            projectConfigHighlights: foundConfigs
         )
     }
 
@@ -681,10 +616,10 @@ public final class ExecutionEventBus: ObservableObject {
         for question: String,
         conversationID: String?,
         projectName: String?,
-        language: VoiceLanguageVariant
+        isEnglish: Bool = false
     ) -> String {
         let lower = question.lowercased()
-        let isEn = language.bcp47LanguagePrefix == "en"
+        let isEn = isEnglish
         guard let snap = snapshot(for: conversationID) else {
             let proj = projectName.map { isEn ? " in \($0)" : " no projeto \($0)" } ?? ""
             return isEn
@@ -772,234 +707,5 @@ public final class ExecutionEventBus: ObservableObject {
             }
         }
         return parts.joined(separator: " ")
-    }
-}
-
-// MARK: - Contextual Vocabulary & Conservative Post-ASR Normalizer (Section 12)
-
-public struct NormalizedTranscriptResult: Equatable, Sendable {
-    public let originalTranscript: String
-    public let normalizedTranscript: String
-    public let appliedReplacements: [String]
-
-    public var wasModified: Bool { originalTranscript != normalizedTranscript }
-}
-
-public enum ContextualTranscriptNormalizer {
-    public static let defaultEcosystemVocabulary: [String] = [
-        "WisdAI", "WisdMeet", "WisdFin", "WisdKids", "WisdPlay",
-        "Codex", "Claude Code", "Antigravity", "Gemini", "OpenAI", "Anthropic",
-        "JARVIS", "Ultron BR", "auditoria", "branch", "commit", "git", "stack trace"
-    ]
-
-    /// Conservative unambiguous phonetic replacements preserving original ASR text separately for audit logs.
-    private static let conservativePhraseRules: [(pattern: String, replacement: String)] = [
-        ("\\b(?:whit\\s+meet|white\\s+meet|whisd\\s+meet|with\\s+meet|wist\\s+meet|wis\\s+meet|wisd\\s+meet|wisdmit|u[ií]sd\\s*m[ií]t)\\b", "WisdMeet"),
-        ("\\b(?:u[ií]sd[eê]?i?[-\\s]?[aá]i|wiz\\s+day|wis\\s+day|wisd\\s+a\\.?\\s*i\\.?|is\\s+da[ií])\\b", "WisdAI"),
-        ("\\b(?:wiz\\s+fin|wis\\s+fin|wisd\\s+fin)\\b", "WisdFin"),
-        ("\\b(?:wiz\\s+kids|wis\\s+kids|wisd\\s+kids)\\b", "WisdKids"),
-        ("\\b(?:wiz\\s+play|wis\\s+play|wisd\\s+play)\\b", "WisdPlay"),
-        ("\\b(?:anti[-\\s]+gravity|antigravidade)\\b", "Antigravity"),
-        ("\\b(?:code[-\\s]+ex|codex\\s+c\\s+l\\s+i)\\b", "Codex"),
-        ("\\b(?:cloud\\s+code|claud\\s+code|claude\\s+c[oó]digo)\\b", "Claude Code")
-    ]
-
-    public static func normalize(
-        _ rawTranscript: String,
-        activeProjectName: String? = nil
-    ) -> NormalizedTranscriptResult {
-        let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return NormalizedTranscriptResult(originalTranscript: rawTranscript, normalizedTranscript: "", appliedReplacements: [])
-        }
-        var current = trimmed
-        var changes: [String] = []
-
-        for rule in conservativePhraseRules {
-            guard let rx = try? NSRegularExpression(pattern: rule.pattern, options: [.caseInsensitive]) else { continue }
-            let nsRange = NSRange(current.startIndex..<current.endIndex, in: current)
-            let matches = rx.matches(in: current, range: nsRange)
-            if !matches.isEmpty {
-                for m in matches {
-                    if let r = Range(m.range, in: current) {
-                        changes.append("\(current[r]) -> \(rule.replacement)")
-                    }
-                }
-                current = rx.stringByReplacingMatches(in: current, options: [], range: nsRange, withTemplate: rule.replacement)
-            }
-        }
-
-        // Only if the user is actively inside a single unambiguous project (e.g. WisdMeet) and ASR emitted
-        // "projeto em" / "projeto e m" immediately after an audit/analysis phrase, restore the active project name.
-        if let proj = activeProjectName, proj.caseInsensitiveCompare("WisdMeet") == .orderedSame {
-            let scopedPattern = "\\bprojeto\\s+(?:e\\s+m|em|it)\\b"
-            if let rx = try? NSRegularExpression(pattern: scopedPattern, options: [.caseInsensitive]) {
-                let nsRange = NSRange(current.startIndex..<current.endIndex, in: current)
-                if rx.firstMatch(in: current, range: nsRange) != nil {
-                    changes.append("projeto <phonetic> -> projeto WisdMeet")
-                    current = rx.stringByReplacingMatches(in: current, options: [], range: nsRange, withTemplate: "projeto WisdMeet")
-                }
-            }
-        }
-
-        return NormalizedTranscriptResult(
-            originalTranscript: trimmed,
-            normalizedTranscript: current,
-            appliedReplacements: changes
-        )
-    }
-}
-
-// MARK: - Voice Presentation Engine & Grounded Oral Summarizer (Sections 11 & 14)
-
-public enum VoicePresentationEngine {
-    /// Summarizes a full grounded technical markdown report for natural human speech while preserving the full report untouched in chat.
-    public static func composeSpokenSummary(
-        fullMarkdownText: String,
-        snapshot: ActiveTaskExecutionSnapshot?,
-        profile: VoiceBehaviorProfile,
-        hadWaitNotice: Bool,
-        customDictionary: TechnicalPronunciationDictionary? = nil
-    ) -> String {
-        let isEn = profile.languageVariant.bcp47LanguagePrefix == "en"
-        let cleanRaw = fullMarkdownText.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        // Strip large non-oral technical structures before summary extraction: fenced code, JSON blocks, stack traces, tables, raw paths.
-        var stripped = cleanRaw
-        if let codeRx = try? NSRegularExpression(pattern: "```[\\s\\S]*?```", options: []) {
-            stripped = codeRx.stringByReplacingMatches(in: stripped, range: NSRange(stripped.startIndex..<stripped.endIndex, in: stripped), withTemplate: " ")
-        }
-        if let jsonBlockRx = try? NSRegularExpression(pattern: "\\{[\\s\\S]{40,}?\\}", options: []) {
-            stripped = jsonBlockRx.stringByReplacingMatches(in: stripped, range: NSRange(stripped.startIndex..<stripped.endIndex, in: stripped), withTemplate: " ")
-        }
-
-        var narrativeLines: [String] = []
-        var fallbackLines: [String] = []
-        for rawLine in stripped.components(separatedBy: .newlines) {
-            var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty else { continue }
-            // Skip Markdown table rows, stack-trace frames, raw log timestamps, standalone JSON/array fragments.
-            if line.hasPrefix("|") && line.filter({ $0 == "|" }).count >= 2 { continue }
-            if line.hasPrefix("at ") || line.contains("Error:") && line.contains(".swift:") && line.contains("(") { continue }
-            if line.range(of: "^\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}", options: .regularExpression) != nil { continue }
-            if (line.hasPrefix("{") || line.hasPrefix("[")) && line.count > 24 { continue }
-            // Skip pure Markdown headings without sentence punctuation
-            if line.hasPrefix("#") { continue }
-
-            // Condense markdown file links [name.ext](file:///long/path#L10-L20) -> name.ext
-            if let linkRx = try? NSRegularExpression(pattern: "\\[([^\\]]+)\\]\\(([^\\)]+)\\)", options: []) {
-                line = linkRx.stringByReplacingMatches(in: line, range: NSRange(line.startIndex..<line.endIndex, in: line), withTemplate: "$1")
-            }
-            // Replace long POSIX paths (/Users/.../foo/bar.ts:12-30) with concise basename (bar.ts) so TTS stays natural.
-            if let pathRx = try? NSRegularExpression(pattern: "(?:/[A-Za-z0-9._-]+){3,}(?:#L\\d+(?:-L?\\d+)?)?", options: []) {
-                let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
-                let matches = pathRx.matches(in: line, range: nsRange).reversed()
-                for match in matches {
-                    if let r = Range(match.range, in: line) {
-                        let fullPath = String(line[r])
-                        let base = URL(fileURLWithPath: fullPath.components(separatedBy: "#").first ?? fullPath).lastPathComponent
-                        line.replaceSubrange(r, with: base.isEmpty ? "o arquivo" : base)
-                    }
-                }
-            }
-            // Remove noisy line-number parentheticals and range annotations from speech: "(linhas 1–32)", "(lines 10-20)"
-            if let lineRangeRx = try? NSRegularExpression(pattern: "\\((?:linhas?|lines?)\\s+\\d+[\\s\\-–—a-zA-Z0-9]*\\)", options: [.caseInsensitive]) {
-                line = lineRangeRx.stringByReplacingMatches(in: line, range: NSRange(line.startIndex..<line.endIndex, in: line), withTemplate: "")
-            }
-            line = Self.formatFilenamesForSpeech(line, isEnglish: isEn)
-
-            let isEnumeratedItem = line.range(of: "^(?:\\d+[\\.)]|[-•*])\\s+", options: .regularExpression) != nil
-                || line.lowercased().hasPrefix("arquivos lidos:")
-                || line.lowercased().hasPrefix("files read:")
-            if isEnumeratedItem {
-                fallbackLines.append(line)
-            } else {
-                narrativeLines.append(line)
-            }
-        }
-
-        let selectedLines = !narrativeLines.isEmpty ? Array(narrativeLines.prefix(3)) : Array(fallbackLines.prefix(2))
-        let joined = selectedLines.joined(separator: " ")
-        let adapted = VoiceResponseAdapter.adaptForSpeech(
-            joined,
-            profile: profile,
-            customDictionary: customDictionary
-        ).spokenText
-
-        let maxOralChars = profile.detailLevel == .brief ? 220 : (profile.detailLevel == .balanced ? 300 : 480)
-        var concise = stripRepetitiveOpeners(adapted)
-        if concise.count > maxOralChars {
-            let prefix = String(concise.prefix(maxOralChars))
-            let cutoff = prefix.lastIndex(where: { $0 == "." || $0 == "!" || $0 == "?" }) ?? prefix.lastIndex(of: " ") ?? prefix.endIndex
-            concise = String(prefix[..<cutoff]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !concise.isEmpty && !".!?".contains(concise.last!) {
-                concise += "."
-            }
-        }
-
-        if concise.isEmpty, let snap = snapshot {
-            let filesNote = snap.filesRead.isEmpty ? "" : (isEn ? " analyzing \(snap.filesRead.count) files" : " analisando \(snap.filesRead.count) arquivos")
-            concise = isEn
-                ? "\(snap.agentName) finished the task\(filesNote). The full technical report is ready in the chat."
-                : "\(snap.agentName) concluiu a execução\(filesNote). O relatório técnico completo está disponível no chat."
-        } else if cleanRaw.count > concise.count + 160 && !concise.lowercased().contains("no chat") && !concise.lowercased().contains("in the chat") {
-            let detailCue = isEn ? " The complete technical details are in the chat." : " Todos os detalhes técnicos e caminhos estão no chat."
-            concise += detailCue
-        }
-
-        if hadWaitNotice {
-            let lower = concise.lowercased()
-            let alreadyDonePrefix = lower.hasPrefix("pronto") || lower.hasPrefix("conclu") || lower.hasPrefix("terminei") || lower.hasPrefix("feito") || lower.hasPrefix("done") || lower.hasPrefix("finished")
-            if !alreadyDonePrefix {
-                concise = (isEn ? "Done, the task finished. " : "Pronto, concluí a análise. ") + concise
-            }
-        }
-        return concise
-    }
-
-    private static func formatFilenamesForSpeech(_ text: String, isEnglish: Bool) -> String {
-        var out = text
-        let dotWord = isEnglish ? " dot " : " ponto "
-        let exactFiles: [(String, String)] = [
-            ("\\bREADME\\.md\\b", isEnglish ? "readme file" : "arquivo rídmi"),
-            ("\\bPackage\\.swift\\b", isEnglish ? "Package dot swift" : "Package ponto swift"),
-            ("\\B\\.git\\b", isEnglish ? "dot git" : "ponto git")
-        ]
-        for (pat, rep) in exactFiles {
-            if let rx = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) {
-                out = rx.stringByReplacingMatches(in: out, range: NSRange(out.startIndex..<out.endIndex, in: out), withTemplate: rep)
-            }
-        }
-        if let extRx = try? NSRegularExpression(pattern: "\\b([A-Za-z0-9_\\-]+)\\.(swift|ts|tsx|js|jsx|py|json|ya?ml|sh|md|txt)\\b", options: [.caseInsensitive]) {
-            out = extRx.stringByReplacingMatches(in: out, range: NSRange(out.startIndex..<out.endIndex, in: out), withTemplate: "$1\(dotWord)$2")
-        }
-        return out.replacingOccurrences(of: "  ", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    public static func stripRepetitiveOpeners(_ text: String) -> String {
-        var working = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let bannedOpeners = [
-            "hmm...", "hmm…", "hmm,", "hmm ", "hum...", "hum…", "hum,",
-            "ah...", "ah,", "ah!", "ah ",
-            "entendi...", "entendi,", "entendi.", "entendi!",
-            "claro!", "claro,", "certamente!", "certamente,", "com certeza!"
-        ]
-        var removedAny = true
-        while removedAny {
-            removedAny = false
-            let lower = working.lowercased()
-            for opener in bannedOpeners where lower.hasPrefix(opener) {
-                working = String(working.dropFirst(opener.count))
-                while let ch = working.first, ch.isWhitespace || ".,!…-–—:;".contains(ch) {
-                    working.removeFirst()
-                }
-                removedAny = true
-                break
-            }
-        }
-        if let first = working.first {
-            return first.uppercased() + working.dropFirst()
-        }
-        return working
     }
 }

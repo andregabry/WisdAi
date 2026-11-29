@@ -1,5 +1,4 @@
 import AppKit
-import AVFoundation
 import Combine
 import SQLite3
 import SwiftUI
@@ -467,75 +466,12 @@ final class ChatStorage {
         guard let db else { return }
         sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_PASSIVE, nil, nil)
     }
-
-    func listAllTextItemsForHygieneScan() -> [(threadID: String, items: [CodexContinuityItem])] {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let db else { return [] }
-        let sql = "SELECT thread_id, author, text FROM messages WHERE kind = 'text' ORDER BY thread_id ASC, seq ASC;"
-        var stmt: OpaquePointer?
-        var grouped: [String: [CodexContinuityItem]] = [:]
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                guard let tid = readOptionalText(stmt, col: 0),
-                      let author = readOptionalText(stmt, col: 1),
-                      let text = readOptionalText(stmt, col: 2) else { continue }
-                let role = (author == "Você") ? "user" : "assistant"
-                grouped[tid, default: []].append(CodexContinuityItem(role: role, text: text))
-            }
-            sqlite3_finalize(stmt)
-        }
-        return grouped.sorted(by: { $0.key < $1.key }).map { (threadID: $0.key, items: $0.value) }
-    }
-
-    @discardableResult
-    func removeTextMessages(threadID: String, matchingNormalizedTexts: Set<String>) -> Int {
-        guard !matchingNormalizedTexts.isEmpty else { return 0 }
-        lock.lock()
-        defer { lock.unlock() }
-        guard let db else { return 0 }
-
-        var toDeleteIDs: [String] = []
-        let selectSQL = "SELECT id, text FROM messages WHERE thread_id = ? AND kind = 'text';"
-        var selStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, selectSQL, -1, &selStmt, nil) == SQLITE_OK {
-            bindOptionalText(selStmt, index: 1, value: threadID)
-            while sqlite3_step(selStmt) == SQLITE_ROW {
-                guard let msgID = readOptionalText(selStmt, col: 0),
-                      let text = readOptionalText(selStmt, col: 1) else { continue }
-                let norm = VoiceMemoryHygieneAnalyzer.normalizeForComparison(text)
-                if matchingNormalizedTexts.contains(norm) {
-                    toDeleteIDs.append(msgID)
-                }
-            }
-            sqlite3_finalize(selStmt)
-        }
-        guard !toDeleteIDs.isEmpty else { return 0 }
-
-        executeSQL("BEGIN IMMEDIATE;")
-        var deleted = 0
-        var delStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "DELETE FROM messages WHERE id = ?;", -1, &delStmt, nil) == SQLITE_OK {
-            for msgID in toDeleteIDs {
-                sqlite3_reset(delStmt)
-                sqlite3_clear_bindings(delStmt)
-                bindOptionalText(delStmt, index: 1, value: msgID)
-                if sqlite3_step(delStmt) == SQLITE_DONE {
-                    deleted += Int(sqlite3_changes(db))
-                }
-            }
-            sqlite3_finalize(delStmt)
-        }
-        executeSQL("COMMIT;")
-        return deleted
-    }
 }
 
 struct Attachment: Identifiable {
     let id = UUID()
     let name: String
     let input: [String: Any]
-    var recording: URL?
 }
 
 struct AccountChoice: Identifiable {
@@ -575,7 +511,7 @@ final class Workspace: ObservableObject {
     @Published var resolvedProjectContext: ResolvedProjectContext = .empty
     let executionEventBus = ExecutionEventBus()
     private var activeTurnMetadataByThread: [String: UnifiedMessageMetadata] = [:]
-    private var queuedFollowUpInstructionsByThread: [String: [(task: String, source: MessageInputSource, agentHint: VoiceSpecialistAgentHint)]] = [:]
+    private var queuedFollowUpInstructionsByThread: [String: [(task: String, source: MessageInputSource, specialistProvider: AIProvider?)]] = [:]
     @Published var selected: String?
     @Published var prompt = ""
     @Published var temporaryChat = false
@@ -597,20 +533,17 @@ final class Workspace: ObservableObject {
     @Published var mode: Int = UserDefaults.standard.integer(forKey: "wisdcode.mode") {
         didSet {
             UserDefaults.standard.set(mode, forKey: "wisdcode.mode")
-            syncVoiceWorkspaceSnapshotToOrchestrator()
         }
     }
     @Published var models: [ModelChoice] = []
     @Published var selectedModel: String = UserDefaults.standard.string(forKey: "wisdcode.model") ?? "auto" {
         didSet {
             UserDefaults.standard.set(selectedModel, forKey: "wisdcode.model")
-            syncVoiceWorkspaceSnapshotToOrchestrator()
         }
     }
     @Published var selectedEffort: String = UserDefaults.standard.string(forKey: "wisdcode.effort") ?? "default" {
         didSet {
             UserDefaults.standard.set(selectedEffort, forKey: "wisdcode.effort")
-            syncVoiceWorkspaceSnapshotToOrchestrator()
         }
     }
     @Published var activeTasks: [String: ActiveThreadTask] = [:]
@@ -652,14 +585,6 @@ final class Workspace: ObservableObject {
                 currentActivitySteps[last].isCompleted = true
             }
             currentActivitySteps.append(TaskActivityStep(title: note, detail: detail, isCompleted: false, kind: kind))
-
-            if voice.isVoiceModeActive && !voice.realtimeSessionActive {
-                if kind == .response {
-                    cancelPendingVoiceWaitNoticeOnly()
-                } else if kind == .command || kind == .fileChange || kind == .tool || kind == .search || kind == .generic {
-                    scheduleVoiceWaitNotice(delay: 2.0, kind: kind)
-                }
-            }
 
             if appendToTranscript && kind != .response {
                 if let prevId = currentActionMessageId, let idx = messages.firstIndex(where: { $0.id == prevId }) {
@@ -737,7 +662,6 @@ final class Workspace: ObservableObject {
     private let transport: ((String, JSON, @escaping (JSON) -> Void) -> Void)?
     lazy var recovery = TurnRecoveryCoordinator(workspace: self, url: recoveryURL)
     private var quotaCancellable: AnyCancellable?
-    private var voiceCancellable: AnyCancellable?
     private var quotaMonitorTask: Task<Void, Never>?
     private var lastAPIHeaderProbe: [UUID: Date] = [:]
     private var lastCLICatalogProbe: Date = .distantPast
@@ -762,35 +686,25 @@ final class Workspace: ObservableObject {
             self.messages = ChatStorage.shared.loadMessages(for: conv.id)
             UserDefaults.standard.set(conv.id, forKey: "wisdcode.desktop.lastSelectedThread")
         }
-        self.voice.orchestrator.executionEventBus = self.executionEventBus
         self.refreshResolvedProjectContext(inspectGit: false)
         self.quotaCancellable = quotaStore.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
-        }
-        self.voiceCancellable = voice.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
-        }
-        self.voice.orchestrator.onScanAdditionalChatThreads = {
-            ChatStorage.shared.listAllTextItemsForHygieneScan()
-        }
-        self.voice.orchestrator.onRemoveAdditionalChatItems = { [weak self] threadID, normalizedSet in
-            let removed = ChatStorage.shared.removeTextMessages(threadID: threadID, matchingNormalizedTexts: normalizedSet)
-            if let self, self.selected == threadID {
-                self.messages = ChatStorage.shared.loadMessages(for: threadID)
-            }
-            return removed
         }
         if transport == nil {
             startRealtimeQuotaMonitor()
         }
     }
 
+    /// Safely purges obsolete legacy voice UserDefaults keys on rebuild startup without touching chats, accounts, or projects.
+    static func cleanupObsoleteLegacyVoiceDefaults(defaults: UserDefaults = .standard) {
+        for key in defaults.dictionaryRepresentation().keys {
+            if key.hasPrefix("wisdai.voice.") || key.hasPrefix("wisdcode.voice.") {
+                defaults.removeObject(forKey: key)
+            }
+        }
+    }
+
     func shutdownGracefully() {
-        voice.stopVoiceConversation()
-        voice.orchestrator.openJarvis.shutdown()
-        voice.orchestrator.llamaBrainRuntime.unloadModel()
-        voice.orchestrator.kokoroTTS.unload()
-        voice.orchestrator.supertonicTTS.unload()
         if let cliProc = activeCLIProcess, cliProc.isRunning {
             cliProc.terminate()
         }
@@ -806,12 +720,7 @@ final class Workspace: ObservableObject {
     private var modelRequestID = UUID()
     weak var localDataRef: DesktopLocalData?
     @Published var pendingApprovals: [Approval] = []
-    @Published var recording = false
-    @Published var speakReplies = false
-    @Published var voice = VoiceController()
     private var loginID: String?
-    private var recorder: AVAudioRecorder?
-    private let speaker = AVSpeechSynthesizer()
     private var sentAttachments: [Attachment] = []
     private var process: Process?
     private var activeCLIProcess: Process?
@@ -1405,11 +1314,6 @@ final class Workspace: ObservableObject {
             title: approval.isFileChange ? "Aprovação de edição necessária" : "Aprovação de comando necessária",
             detail: approval.command ?? approval.reason ?? "Confirme na tela para prosseguir"
         )
-        if voice.orchestrator.isVoiceSessionActive || voice.isVoiceModeActive {
-            voice.orchestrator.speakSystemNoticeNaturally(
-                "Preciso da sua aprovação na tela antes de executar esta operação."
-            )
-        }
         return true
     }
 
@@ -1636,15 +1540,6 @@ final class Workspace: ObservableObject {
             streamedItems[itemID] = reply.id
             messages.append(reply)
         }
-        if kind == .text,
-           (author == "WisdAI" || author == "WisdCode"),
-           voice.orchestrator.isVoiceSessionActive,
-           !voice.realtimeSessionActive,
-           voice.orchestrator.state == .processing {
-            // Stream directly only when voice is actively awaiting this turn synchronously;
-            // background parallel tasks announce cleanly on completion via notifySpecialistTaskFinished.
-            voice.orchestrator.handleStreamingAssistantDelta(delta)
-        }
         schedulePersistMessages()
     }
 
@@ -1737,7 +1632,7 @@ final class Workspace: ObservableObject {
         }
     }
 
-    private func attach(_ url: URL, recording: URL? = nil) throws {
+    private func attach(_ url: URL) throws {
         let info = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .contentTypeKey])
         guard attachments.count < 5, info.isRegularFile == true,
               let size = info.fileSize, size > 0, size <= 10 * 1024 * 1024 else {
@@ -1754,549 +1649,11 @@ final class Workspace: ObservableObject {
         } else {
             throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "Formato indisponível. Use imagem, áudio ou texto UTF-8 de até 64 KB."])
         }
-        attachments.append(Attachment(name: url.lastPathComponent, input: input, recording: recording))
+        attachments.append(Attachment(name: url.lastPathComponent, input: input))
     }
 
     func removeAttachment(_ attachment: Attachment) {
         attachments.removeAll { $0.id == attachment.id }
-        removeRecording(attachment)
-    }
-
-    private func removeRecording(_ attachment: Attachment) {
-        if let url = attachment.recording { try? FileManager.default.removeItem(at: url) }
-    }
-
-    func toggleRecording() {
-        if let recorder {
-            recorder.stop()
-            self.recorder = nil
-            recording = false
-            do { try attach(recorder.url, recording: recorder.url) }
-            catch {
-                try? FileManager.default.removeItem(at: recorder.url)
-                self.error = error.localizedDescription
-            }
-            return
-        }
-        guard !busy, attachments.count < 5 else { return }
-        speaker.stopSpeaking(at: .immediate)
-        AVCaptureDevice.requestAccess(for: .audio) { [weak self] allowed in
-            DispatchQueue.main.async {
-                guard let self, !self.busy, self.recorder == nil else { return }
-                guard allowed else {
-                    self.error = "Permita o acesso ao microfone nos Ajustes do Sistema."
-                    return
-                }
-                let url = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("WisdCode-\(UUID().uuidString).m4a")
-                do {
-                    let recorder = try AVAudioRecorder(url: url, settings: [
-                        AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-                        AVSampleRateKey: 24000,
-                        AVNumberOfChannelsKey: 1,
-                        AVEncoderBitRateKey: 64000,
-                    ])
-                    guard recorder.record() else { throw CocoaError(.fileWriteUnknown) }
-                    self.recorder = recorder
-                    self.recording = true
-                } catch {
-                    try? FileManager.default.removeItem(at: url)
-                    self.error = "Não foi possível iniciar a gravação."
-                }
-            }
-        }
-    }
-
-    func speak(_ text: String, preserveProcessingState: Bool = false, queueIfSpeakingIntermediate: Bool = false) {
-        let cleaned = VoiceController.cleanForSpeech(text)
-        voice.liveAssistantTranscript = cleaned
-        if voice.isVoiceModeActive && voice.voiceContinuityEnabled, let tid = selected, !cleaned.isEmpty {
-            CodexRealtimeContinuityStore.shared.recordItem(threadId: tid, role: "assistant", text: cleaned)
-        }
-        voice.speak(
-            text,
-            preserveProcessingState: preserveProcessingState,
-            queueIfSpeakingIntermediate: queueIfSpeakingIntermediate
-        )
-    }
-
-    func stopSpeaking() {
-        voice.stopSpeaking()
-    }
-
-    private var activeRealtimeStreamKeys: [String: String] = [:]
-    private var realtimeItemRoles: [String: String] = [:]
-    private var completedRealtimeItemIDs: Set<String> = []
-    private var realtimeTranscriptEpoch: Int = 0
-    private var realtimeStartupToken = UUID()
-    private var realtimeSessionStartedAt: Date?
-    private var realtimeGreetingSent: Bool = false
-    private var codexRealtimeFallbackAccountID: UUID?
-
-    private var voiceWaitWatchdogWorkItem: DispatchWorkItem?
-    private var voiceToolWaitWorkItem: DispatchWorkItem?
-    private var didSpeakVoiceWaitNoticeForTurn: Bool = false
-    private var voiceTurnBaselineMessageID: UUID?
-    private var lastSpokenVoiceReplyMessageID: UUID?
-    private var activeVoiceDelegatedTaskTitle: String?
-
-    func toggleVoiceConversation() {
-        if voice.isVoiceModeActive {
-            cancelVoiceWaitWatchdog()
-            voice.stopVoiceConversation()
-            speakReplies = false
-            return
-        }
-
-        speakReplies = true
-        // Motor Autônomo WisdAI ($0 · Local-First): invariante e imediato
-        // independentemente de qual conta/agente (Codex, Antigravity, Claude) está selecionada.
-        startChatConversationalVoice()
-    }
-
-    private func beginVoiceTurnTracking() {
-        cancelVoiceWaitWatchdog()
-        guard voice.isVoiceModeActive && !voice.realtimeSessionActive else { return }
-        didSpeakVoiceWaitNoticeForTurn = false
-        voiceTurnBaselineMessageID = messages.last(where: { ($0.author == "WisdAI" || $0.author == "WisdCode") && $0.kind == .text })?.id
-        voice.isProcessing = true
-        voice.voiceActivity = .thinking
-        scheduleVoiceWaitNotice(delay: 10.0, kind: .thinking)
-    }
-
-    private func scheduleVoiceWaitNotice(delay: TimeInterval, kind: TaskActivityStep.StepKind) {
-        guard voice.isVoiceModeActive && !voice.realtimeSessionActive && !didSpeakVoiceWaitNoticeForTurn else { return }
-        let isToolExecution = (kind == .command || kind == .fileChange || kind == .tool || kind == .search || kind == .generic)
-        if isToolExecution {
-            guard voiceToolWaitWorkItem == nil else { return }
-            let work = DispatchWorkItem { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.fireVoiceWaitNoticeIfStillRunning(isToolExecution: true)
-                }
-            }
-            voiceToolWaitWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-        } else {
-            guard voiceWaitWatchdogWorkItem == nil else { return }
-            let work = DispatchWorkItem { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.fireVoiceWaitNoticeIfStillRunning(isToolExecution: false)
-                }
-            }
-            voiceWaitWatchdogWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-        }
-    }
-
-    private func cancelPendingVoiceWaitNoticeOnly() {
-        voiceWaitWatchdogWorkItem?.cancel()
-        voiceWaitWatchdogWorkItem = nil
-        voiceToolWaitWorkItem?.cancel()
-        voiceToolWaitWorkItem = nil
-    }
-
-    private func cancelVoiceWaitWatchdog() {
-        cancelPendingVoiceWaitNoticeOnly()
-    }
-
-    private func fireVoiceWaitNoticeIfStillRunning(isToolExecution: Bool) {
-        cancelPendingVoiceWaitNoticeOnly()
-        guard voice.isVoiceModeActive,
-              !voice.realtimeSessionActive,
-              busy,
-              !didSpeakVoiceWaitNoticeForTurn,
-              currentActivityKind != .response else { return }
-
-        didSpeakVoiceWaitNoticeForTurn = true
-        let message = Self.longTaskWaitNoticeText(isToolExecution: isToolExecution)
-        if voice.orchestrator.isVoiceSessionActive {
-            voice.orchestrator.speakSystemNoticeNaturally(message, priorityInterrupt: false)
-        } else {
-            voice.speak(message, preserveProcessingState: true)
-        }
-    }
-
-    nonisolated static func longTaskWaitNoticeText(isToolExecution: Bool) -> String {
-        if isToolExecution {
-            return "Certo, estou executando essa tarefa agora e ela vai levar um tempo. Eu te aviso assim que ela for concluída."
-        }
-        return "Essa solicitação vai levar um tempo para ser concluída. Assim que terminar, eu informo você aqui."
-    }
-
-    nonisolated static func formatCompletedReplyForSpeech(_ replyText: String, hadWaitNotice: Bool) -> String {
-        let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        guard hadWaitNotice else { return trimmed }
-        let lower = trimmed.lowercased()
-        if lower.hasPrefix("pronto") || lower.hasPrefix("conclu") || lower.hasPrefix("terminei") || lower.hasPrefix("feito") {
-            return trimmed
-        }
-        return "Pronto, a tarefa foi concluída. \(trimmed)"
-    }
-
-    private func deliverCompletedChatVoiceReply(failureText: String?) {
-        cancelVoiceWaitWatchdog()
-        let hadWaitNotice = didSpeakVoiceWaitNoticeForTurn
-        didSpeakVoiceWaitNoticeForTurn = false
-
-        if let reply = messages.last(where: { ($0.author == "WisdAI" || $0.author == "WisdCode") && $0.kind == .text }),
-           reply.id != voiceTurnBaselineMessageID,
-           reply.id != lastSpokenVoiceReplyMessageID {
-            let previewSummary = VoicePresentationEngine.composeSpokenSummary(
-                fullMarkdownText: reply.text,
-                snapshot: executionEventBus.snapshot(for: selected),
-                profile: voice.orchestrator.behavior,
-                hadWaitNotice: hadWaitNotice,
-                customDictionary: voice.orchestrator.customPronunciation
-            )
-            voice.orchestrator.recordPresentedSpokenTextForTelemetry(previewSummary)
-        }
-
-        guard !voice.realtimeSessionActive && (voice.isVoiceModeActive || speakReplies) else {
-            voice.isProcessing = false
-            return
-        }
-
-        if let failureText, !failureText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           !messages.contains(where: { $0.id != voiceTurnBaselineMessageID && $0.id != lastSpokenVoiceReplyMessageID && ($0.author == "WisdAI" || $0.author == "WisdCode") && $0.kind == .text }) {
-            voice.isProcessing = false
-            let msg = "Ocorreu um problema na execução: \(failureText)"
-            if voice.orchestrator.isVoiceSessionActive {
-                voice.orchestrator.speakSystemNoticeNaturally(msg, priorityInterrupt: false)
-            } else {
-                speak(msg, preserveProcessingState: false, queueIfSpeakingIntermediate: hadWaitNotice)
-            }
-            return
-        }
-
-        if let reply = messages.last(where: { ($0.author == "WisdAI" || $0.author == "WisdCode") && $0.kind == .text }),
-           reply.id != voiceTurnBaselineMessageID,
-           reply.id != lastSpokenVoiceReplyMessageID {
-            let cleaned = VoiceController.cleanForSpeech(reply.text)
-            if !cleaned.isEmpty {
-                lastSpokenVoiceReplyMessageID = reply.id
-                voice.isProcessing = false
-                if voice.orchestrator.isVoiceSessionActive {
-                    let activeSnap = executionEventBus.snapshot(for: selected)
-                    let spokenSummary = VoicePresentationEngine.composeSpokenSummary(
-                        fullMarkdownText: reply.text,
-                        snapshot: activeSnap,
-                        profile: voice.orchestrator.behavior,
-                        hadWaitNotice: hadWaitNotice,
-                        customDictionary: voice.orchestrator.customPronunciation
-                    )
-                    if voice.orchestrator.state == .processing {
-                        voice.orchestrator.finishAssistantResponse(fullMarkdownText: spokenSummary)
-                    } else {
-                        let taskTitle = activeVoiceDelegatedTaskTitle ?? currentActivityNote ?? "a consulta solicitada"
-                        activeVoiceDelegatedTaskTitle = nil
-                        let spokenNoticeSummary = VoicePresentationEngine.composeSpokenSummary(
-                            fullMarkdownText: reply.text,
-                            snapshot: activeSnap,
-                            profile: voice.orchestrator.behavior,
-                            hadWaitNotice: false,
-                            customDictionary: voice.orchestrator.customPronunciation
-                        )
-                        voice.orchestrator.notifySpecialistTaskFinished(
-                            agentName: selectedAccount?.name ?? "Agente",
-                            title: taskTitle,
-                            succeeded: failureText == nil,
-                            summary: spokenNoticeSummary
-                        )
-                    }
-                } else {
-                    let spokenSummary = VoicePresentationEngine.composeSpokenSummary(
-                        fullMarkdownText: reply.text,
-                        snapshot: executionEventBus.snapshot(for: selected),
-                        profile: voice.orchestrator.behavior,
-                        hadWaitNotice: hadWaitNotice,
-                        customDictionary: voice.orchestrator.customPronunciation
-                    )
-                    speak(spokenSummary, preserveProcessingState: false, queueIfSpeakingIntermediate: hadWaitNotice)
-                }
-                return
-            }
-        }
-
-        voice.isProcessing = false
-        if !voice.orchestrator.isVoiceSessionActive {
-            voice.resumeListeningIfVoiceActive()
-        }
-    }
-
-    private func startCodexRealtimeOrFallback() {
-        let token = UUID()
-        realtimeStartupToken = token
-        realtimeSessionStartedAt = nil
-        realtimeGreetingSent = false
-        activeRealtimeStreamKeys = [:]
-        realtimeItemRoles = [:]
-        completedRealtimeItemIDs = []
-
-        voice.stopSpeaking()
-        let activeAcc = selectedAccount ?? localDataRef?.activeAccount
-        let voiceSessionId = UUID().uuidString.lowercased()
-
-        var preparedOfferSdp: String?
-        var resolvedThreadId: String?
-        var didLaunchStartRequest = false
-
-        let tryProceedToStart: () -> Void = { [weak self] in
-            guard let self,
-                  self.voice.isVoiceModeActive,
-                  self.realtimeStartupToken == token,
-                  !didLaunchStartRequest,
-                  let offerSdp = preparedOfferSdp,
-                  let threadId = resolvedThreadId else { return }
-            didLaunchStartRequest = true
-            self.launchWebRTCRealtimeStart(
-                threadId: threadId,
-                offerSdp: offerSdp,
-                voiceSessionId: voiceSessionId,
-                activeAccount: activeAcc,
-                token: token
-            )
-        }
-
-        voice.prepareWebRTCRealtimeSession(
-            onOffer: { [weak self] offerResult in
-                guard let self, self.voice.isVoiceModeActive, self.realtimeStartupToken == token else { return }
-                switch offerResult {
-                case .success(let sdp):
-                    preparedOfferSdp = sdp
-                    tryProceedToStart()
-                case .failure(let err):
-                    let lower = err.localizedDescription.lowercased()
-                    if lower.contains("permission") || lower.contains("notallowed") || lower.contains("denied") {
-                        self.voice.isConnecting = false
-                        self.voice.voiceErrorMessage = "Permita o acesso ao Microfone para conversar por voz com o WisdAI."
-                        self.voice.voiceFeedbackStatus = "Microfone não autorizado"
-                    } else {
-                        self.startChatConversationalVoice()
-                    }
-                }
-            },
-            onDataChannelEvent: { [weak self] event in
-                self?.handleWebRTCDataChannelEvent(event)
-            },
-            onError: { [weak self] errMsg in
-                guard let self, self.voice.isVoiceModeActive, self.realtimeStartupToken == token else { return }
-                let recentStartup = self.voice.isConnecting || (self.realtimeSessionStartedAt.map { Date().timeIntervalSince($0) < 8.0 } ?? true)
-                if recentStartup {
-                    self.startChatConversationalVoice()
-                } else if !errMsg.isEmpty {
-                    self.voice.voiceErrorMessage = errMsg
-                }
-            }
-        )
-
-        if let existingId = selected, !existingId.isEmpty {
-            if resumed == existingId {
-                resolvedThreadId = existingId
-                tryProceedToStart()
-            } else {
-                let activeCwd = project?.path ?? FileManager.default.homeDirectoryForCurrentUser.path
-                let sandbox = ["read-only", "workspace-write", "danger-full-access"][min(max(mode, 0), 2)]
-                request("thread/resume", ["threadId": existingId, "cwd": activeCwd, "sandbox": sandbox, "approvalPolicy": mode == 2 ? "never" : "on-request"]) { [weak self] response in
-                    guard let self, self.voice.isVoiceModeActive, self.realtimeStartupToken == token else { return }
-                    if let thread = (response["result"] as? JSON)?["thread"] as? JSON, let tid = thread["id"] as? String {
-                        resolvedThreadId = tid
-                        self.selected = tid
-                        self.resumed = tid
-                        tryProceedToStart()
-                    } else {
-                        self.startChatConversationalVoice()
-                    }
-                }
-            }
-            return
-        }
-
-        let activeCwd = project?.path ?? FileManager.default.homeDirectoryForCurrentUser.path
-        let sandbox = ["read-only", "workspace-write", "danger-full-access"][min(max(mode, 0), 2)]
-        var params: JSON = ["cwd": activeCwd, "sandbox": sandbox, "approvalPolicy": mode == 2 ? "never" : "on-request"]
-        if temporaryChat { params["ephemeral"] = true }
-        request("thread/start", params) { [weak self] response in
-            guard let self, self.voice.isVoiceModeActive, self.realtimeStartupToken == token else { return }
-            guard let thread = (response["result"] as? JSON)?["thread"] as? JSON,
-                  let tid = thread["id"] as? String else {
-                self.startChatConversationalVoice()
-                return
-            }
-            self.ensureConversationRegistered(id: tid, title: "Conversa por voz", cwd: activeCwd)
-            self.selected = tid
-            self.resumed = tid
-            resolvedThreadId = tid
-            tryProceedToStart()
-        }
-    }
-
-    private func launchWebRTCRealtimeStart(
-        threadId: String,
-        offerSdp: String,
-        voiceSessionId: String,
-        activeAccount: AIAccount?,
-        token: UUID
-    ) {
-        guard voice.isVoiceModeActive, realtimeStartupToken == token else { return }
-        selected = threadId
-        resumed = threadId
-
-        let recentChat = messages
-            .filter { $0.kind == .text && ($0.author == "Você" || $0.author == "WisdAI" || $0.author == "WisdCode") }
-            .map { (role: $0.author == "Você" ? "user" : "assistant", text: $0.text) }
-        var initialItems = CodexRealtimePromptCatalog.formatRecentConversationContext(items: recentChat)
-        if voice.voiceContinuityEnabled {
-            let continuityItems = CodexRealtimeContinuityStore.shared.loadItems(for: threadId)
-            if initialItems.isEmpty && !continuityItems.isEmpty {
-                initialItems = continuityItems
-            }
-        }
-
-        var promptText = CodexRealtimePromptCatalog.backendPrompt(
-            userFirstName: activeAccount?.name,
-            projectName: project?.lastPathComponent
-        )
-        if !initialItems.isEmpty {
-            let formattedHistory = initialItems.map { item in
-                let prefix = (item.role == "user") ? "[USER]" : "[BACKEND]"
-                return "\(prefix) \(item.text)"
-            }.joined(separator: "\n")
-            promptText += "\n\n<recent_background_task_conversation>\n\(formattedHistory)\n</recent_background_task_conversation>"
-        }
-
-        let baseStartParams: JSON = [
-            "threadId": threadId,
-            "outputModality": "audio",
-            "transport": ["type": "webrtc", "sdp": offerSdp],
-            "version": "v3",
-            "voice": voice.activeCodexVoice.id,
-            "includeStartupContext": true,
-            "flushTranscriptTailOnSessionEnd": true,
-            "realtimeStartInstructions": CodexRealtimePromptCatalog.startInstructions,
-            "realtimeEndInstructions": CodexRealtimePromptCatalog.endInstructions,
-            "prompt": promptText
-        ]
-
-        request("thread/realtime/start", baseStartParams) { [weak self] response in
-            guard let self, self.voice.isVoiceModeActive, self.realtimeStartupToken == token else { return }
-            guard let failure = response["error"] as? JSON else { return }
-            let msg = (failure["message"] as? String ?? "").lowercased()
-            let isQuotaOrAuthIssue = msg.contains("usage limit") || msg.contains("rate limit") || msg.contains("upgrade to pro") || msg.contains("api key") || msg.contains("unauthorized")
-            if isQuotaOrAuthIssue {
-                self.codexRealtimeFallbackAccountID = activeAccount?.id
-                self.startChatConversationalVoice()
-                return
-            }
-
-            // Conformidade de segurança: sem extração de tokens de ~/.codex/auth.json ou endpoints privados;
-            // usa o pipeline conversacional nativo/autorizado no WisdVoiceOrchestrator.
-            self.codexRealtimeFallbackAccountID = activeAccount?.id
-            self.startChatConversationalVoice()
-        }
-
-        // Timeout de segurança: garante conversa imediata pelo chat se o WebRTC demorar
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
-            guard let self,
-                  self.voice.isVoiceModeActive,
-                  self.realtimeStartupToken == token,
-                  self.voice.isConnecting,
-                  !self.voice.realtimeSessionActive else { return }
-            self.startChatConversationalVoice()
-        }
-    }
-
-    private func handleWebRTCDataChannelEvent(_ event: [String: Any]) {
-        guard voice.isVoiceModeActive else { return }
-        guard let eventType = event["type"] as? String else { return }
-        switch eventType {
-        case "input_audio_buffer.speech_started":
-            voice.voiceActivity = .listening
-            if !voice.isMuted {
-                voice.voiceFeedbackStatus = "Ouvindo você…"
-            }
-        case "response.created":
-            if !voice.isOutputMuted {
-                voice.voiceActivity = .thinking
-                voice.voiceFeedbackStatus = "Pensando…"
-            }
-        case "conversation.handoff.requested", "delegation.created":
-            voice.voiceActivity = .thinking
-            voice.voiceFeedbackStatus = "Consultando o agente no chat…"
-        default:
-            break
-        }
-    }
-
-    private func sendRealtimeGreetingIfNeeded(threadId: String) {
-        guard voice.autoGreetingEnabled, !realtimeGreetingSent, messages.isEmpty else { return }
-        realtimeGreetingSent = true
-        let activeAcc = selectedAccount ?? localDataRef?.activeAccount
-        let greeting = CodexRealtimePromptCatalog.greetingDeveloperMessage(userFirstName: activeAcc?.name)
-        request("thread/realtime/appendText", [
-            "threadId": threadId,
-            "role": "developer",
-            "text": greeting
-        ]) { _ in }
-    }
-
-    nonisolated static func buildVoiceActivationGreeting(
-        userFullName: String?,
-        hasExistingMessages: Bool,
-        projectName: String?
-    ) -> String {
-        let firstName = userFullName?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .split(whereSeparator: { $0.isWhitespace })
-            .first
-            .map(String.init)
-        let namePrefix = (firstName?.isEmpty == false) ? " \(firstName!)" : ""
-
-        if hasExistingMessages {
-            let options = [
-                "Oi\(namePrefix)! Estou por aqui na nossa conversa. O que você gostaria de fazer agora?",
-                "Olá\(namePrefix)! Pode falar, já estou te ouvindo.",
-                "Oi\(namePrefix)! Como posso continuar te ajudando aqui?"
-            ]
-            let idx = Int(Date().timeIntervalSinceReferenceDate) % options.count
-            return options[abs(idx)]
-        }
-
-        if let projectName, !projectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "Oi\(namePrefix)! Tudo bem? Estou te ouvindo no projeto \(projectName). Como posso te ajudar hoje?"
-        }
-
-        let options = [
-            "Oi\(namePrefix)! Tudo bem? Pode falar, como posso te ajudar hoje?",
-            "Olá\(namePrefix)! Tudo certo? Sobre o que vamos conversar agora?",
-            "Oi\(namePrefix)! Estou por aqui, pode falar o que você precisa."
-        ]
-        let idx = Int(Date().timeIntervalSinceReferenceDate) % options.count
-        return options[abs(idx)]
-    }
-
-    nonisolated static func resolveFastVoiceModelIfConversational(
-        chosenModel: String,
-        task: String,
-        account: AIAccount?
-    ) -> String {
-        guard let account, !account.models.isEmpty else { return chosenModel }
-        let lowerTask = task.lowercased()
-        let heavyKeywords = [
-            "analis", "alter", "edit", "modif", "cri", "arquiv", "projeto", "código", "codigo",
-            "bug", "erro", "test", "roda", "execut", "git", "compil", "corrig", "refator",
-            "implement", "leia", "ler ", "pesquis", "busca", "pasta", "diret", "deploy", "build"
-        ]
-        if heavyKeywords.contains(where: { lowerTask.contains($0) }) || task.count > 130 {
-            return chosenModel
-        }
-        let fastCandidates = ["flash-low", "-flash", "haiku", "mini", "nano"]
-        for pattern in fastCandidates {
-            if let fast = account.models.first(where: { $0.lowercased().contains(pattern) }) {
-                return fast
-            }
-        }
-        return chosenModel
     }
 
     func refreshResolvedProjectContext(inspectGit: Bool = true) {
@@ -2314,332 +1671,6 @@ final class Workspace: ObservableObject {
             inspectGit: inspectGit
         )
         self.resolvedProjectContext = resolved
-        syncVoiceWorkspaceSnapshotToOrchestrator()
-    }
-
-    func buildVoiceWorkspaceSnapshot() -> VoiceWorkspaceContextSnapshot {
-        let activeAcc = selectedAccount ?? localDataRef?.activeAccount
-        let modelDisplay = (selectedModel != "auto" ? selectedModel : models.first(where: \.isDefault)?.id ?? models.first?.id) ?? activeAcc?.currentModel ?? "auto"
-        let activeSession = conversations.first(where: { $0.id == selected })?.agyConversationId ?? activeAcc?.sessionID
-        let rp = resolvedProjectContext
-        return VoiceWorkspaceContextSnapshot(
-            projectName: rp.projectName ?? project?.lastPathComponent,
-            workspaceDirectoryDisplay: rp.absoluteDirectoryPath ?? project?.path,
-            securityModeName: modeName(),
-            activeExecutionAgent: activeAcc?.name ?? "WisdAI",
-            activeTasksCount: activeTasks.count,
-            projectID: rp.projectID,
-            workspaceID: activeAcc?.workspaceID,
-            absoluteDirectoryPath: rp.absoluteDirectoryPath ?? project?.path,
-            resolvedProject: rp,
-            selectedProviderID: activeAcc?.provider.rawValue,
-            selectedModelID: modelDisplay,
-            selectedEffortTitle: reasoningLevel.title,
-            activeSessionID: activeSession
-        )
-    }
-
-    private func syncVoiceWorkspaceSnapshotToOrchestrator() {
-        voice.orchestrator.workspaceSnapshotProvider = { [weak self] in
-            self?.buildOpenJarvisWorkspaceContextDictionary() ?? [:]
-        }
-        let snap = buildVoiceWorkspaceSnapshot()
-        voice.orchestrator.updateWorkspaceContext(snap)
-        let ctxDict = buildOpenJarvisWorkspaceContextDictionary()
-        Task {
-            await voice.orchestrator.openJarvis.pushWorkspaceSnapshot(ctxDict)
-        }
-    }
-
-    @discardableResult
-    func cancelActiveTaskFromVoice() -> Bool {
-        let hasActive = busy || !activeTasks.isEmpty || activeCLIProcess != nil
-        guard hasActive else { return false }
-        if let tid = selected {
-            queuedFollowUpInstructionsByThread.removeValue(forKey: tid)
-        }
-        interrupt(preserveVoiceSession: true)
-        return true
-    }
-
-    private func collectActiveVoiceTaskSnapshots() -> [VoiceTaskSummarySnapshot] {
-        var list = activeTasks.values.map { task in
-            VoiceTaskSummarySnapshot(
-                id: task.threadId,
-                title: String(task.prompt.prefix(64)),
-                agentName: task.accountName,
-                modelName: task.modelName,
-                status: task.status,
-                progressNote: task.progressNote
-            )
-        }
-        if list.isEmpty && busy {
-            list.append(VoiceTaskSummarySnapshot(
-                id: selected ?? "active-turn",
-                title: currentActivityNote ?? "Tarefa em execução",
-                agentName: selectedAccount?.name ?? "WisdAI",
-                modelName: selectedModel,
-                status: "executando",
-                progressNote: currentActivityDetail ?? currentActivityNote ?? "Em andamento"
-            ))
-        }
-        return list
-    }
-
-    private func bridgeVoiceDelegateTask(
-        agentHint: VoiceSpecialistAgentHint,
-        instruction: String,
-        riskTier: VoiceActionRiskTier
-    ) -> VoiceDelegationDispatchResult {
-        let outcome = submitUnifiedMessage(
-            instruction,
-            source: .voice,
-            agentHint: agentHint,
-            riskTier: riskTier,
-            forceReadOnly: false,
-            enqueueIfBusy: false
-        )
-        switch outcome {
-        case .started(let meta):
-            return .dispatched(agentDisplayName: meta.agentDisplayName)
-        case .queued(let meta, _):
-            return .dispatched(agentDisplayName: meta.agentDisplayName)
-        case .awaitingUserApproval(let reason, _):
-            return .awaitingUserApproval(reason: reason)
-        case .blockedDirectory(let err, _):
-            return .unavailable(reason: err)
-        case .unavailable(let reason):
-            return .unavailable(reason: reason)
-        }
-    }
-
-    private func recordLocalVoiceExchangeToChat(userText: String, assistantText: String) {
-        let u = userText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let a = assistantText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !u.isEmpty || !a.isEmpty else { return }
-        if let tid = selected ?? voice.realtimeThreadId {
-            ensureConversationRegistered(id: tid, title: u.isEmpty ? "Conversa por voz" : String(u.prefix(48)), cwd: project?.path ?? "")
-            if voice.voiceContinuityEnabled {
-                if !u.isEmpty && !VoiceMemoryHygieneAnalyzer.isZeroSemanticFragment(u) {
-                    CodexRealtimeContinuityStore.shared.recordItem(threadId: tid, role: "user", text: u)
-                }
-                if !a.isEmpty && !VoiceMemoryHygieneAnalyzer.isZeroSemanticFragment(a) {
-                    CodexRealtimeContinuityStore.shared.recordItem(threadId: tid, role: "assistant", text: a)
-                }
-            }
-        }
-        if !u.isEmpty {
-            messages.append(Message(author: "Você", text: u, kind: .text))
-        }
-        if !a.isEmpty {
-            let msg = Message(author: "WisdAI", text: a, kind: .text)
-            lastSpokenVoiceReplyMessageID = msg.id
-            messages.append(msg)
-        }
-        persistCurrentMessages()
-    }
-
-    /// Binds Workspace and WisdVoiceOrchestrator to the unified pipeline without starting microphone hardware capture.
-    func configureHeadlessAgenticVoiceBridge() {
-        refreshResolvedProjectContext(inspectGit: true)
-        voice.orchestrator.openJarvis.setHostToolHandler { [weak self] name, params in
-            guard let self else { return ["ok": false, "error": "Workspace encerrado."] }
-            return await self.handleOpenJarvisToolCall(name: name, params: params)
-        }
-        voice.orchestrator.workspaceSnapshotProvider = { [weak self] in
-            self?.buildOpenJarvisWorkspaceContextDictionary() ?? [:]
-        }
-        Task {
-            await voice.orchestrator.openJarvis.pushWorkspaceSnapshot(buildOpenJarvisWorkspaceContextDictionary())
-        }
-        voice.orchestrator.configureAgenticBridgeForSession(
-            workspaceContext: buildVoiceWorkspaceSnapshot(),
-            executionEventBus: executionEventBus,
-            conversationIDProvider: { [weak self] in self?.selected },
-            activeTasksProvider: { [weak self] in self?.collectActiveVoiceTaskSnapshots() ?? [] },
-            onSubmitUnifiedMessage: { [weak self] instruction, source, agentHint, riskTier, enqueueIfBusy in
-                guard let self else { return .unavailable(reason: "Workspace encerrado.") }
-                return self.submitUnifiedMessage(
-                    instruction,
-                    source: source,
-                    agentHint: agentHint,
-                    riskTier: riskTier,
-                    forceReadOnly: false,
-                    enqueueIfBusy: enqueueIfBusy
-                )
-            },
-            onCancelActiveTask: { [weak self] in
-                self?.cancelActiveTaskFromVoice() ?? false
-            },
-            onRecordLocalExchangeToChat: { [weak self] u, a in
-                self?.recordLocalVoiceExchangeToChat(userText: u, assistantText: a)
-            }
-        )
-    }
-
-    private func startChatConversationalVoice() {
-        realtimeStartupToken = UUID()
-        realtimeSessionStartedAt = nil
-        refreshResolvedProjectContext(inspectGit: true)
-        let userName = selectedAccount?.emailOrIdentity.contains("@") == true ? NSFullUserName() : (selectedAccount?.name ?? NSFullUserName())
-        let greeting: String? = voice.autoGreetingEnabled
-            ? Self.buildVoiceActivationGreeting(
-                userFullName: userName,
-                hasExistingMessages: !messages.isEmpty,
-                projectName: resolvedProjectContext.projectName ?? project?.lastPathComponent
-            )
-            : nil
-
-        let ctxSnapshot = buildVoiceWorkspaceSnapshot()
-        voice.orchestrator.openJarvis.setHostToolHandler { [weak self] name, params in
-            guard let self else { return ["ok": false, "error": "Workspace encerrado."] }
-            return await self.handleOpenJarvisToolCall(name: name, params: params)
-        }
-        voice.orchestrator.workspaceSnapshotProvider = { [weak self] in
-            self?.buildOpenJarvisWorkspaceContextDictionary() ?? [:]
-        }
-        Task {
-            await voice.orchestrator.openJarvis.pushWorkspaceSnapshot(buildOpenJarvisWorkspaceContextDictionary())
-        }
-
-        voice.startConversationalChatMode(
-            workspaceContext: ctxSnapshot,
-            continuityMessages: messages.compactMap { msg in
-                guard msg.kind == .text, !msg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-                return CodexContinuityItem(role: msg.author == "Você" ? "user" : "assistant", text: msg.text)
-            },
-            hasCodexAppServer: ready,
-            activeTasksProvider: { [weak self] in
-                self?.collectActiveVoiceTaskSnapshots() ?? []
-            },
-            onDelegateTaskToAgent: { [weak self] agentHint, instruction, riskTier in
-                guard let self else { return .unavailable(reason: "Workspace encerrado.") }
-                return self.bridgeVoiceDelegateTask(agentHint: agentHint, instruction: instruction, riskTier: riskTier)
-            },
-            onRecordLocalExchangeToChat: { [weak self] userText, assistantText in
-                self?.recordLocalVoiceExchangeToChat(userText: userText, assistantText: assistantText)
-            },
-            executionEventBus: executionEventBus,
-            conversationIDProvider: { [weak self] in self?.selected },
-            onSubmitUnifiedMessage: { [weak self] instruction, source, agentHint, riskTier, enqueueIfBusy in
-                guard let self else { return .unavailable(reason: "Workspace encerrado.") }
-                return self.submitUnifiedMessage(
-                    instruction,
-                    source: source,
-                    agentHint: agentHint,
-                    riskTier: riskTier,
-                    forceReadOnly: false,
-                    enqueueIfBusy: enqueueIfBusy
-                )
-            },
-            onCancelActiveTask: { [weak self] in
-                self?.cancelActiveTaskFromVoice() ?? false
-            },
-            greeting: greeting
-        ) { [weak self] spokenText in
-            guard let self else { return }
-            let trimmed = spokenText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return }
-            _ = self.submitUnifiedMessage(
-                trimmed,
-                source: .voice,
-                agentHint: .autoActive,
-                riskTier: .medium,
-                forceReadOnly: false,
-                enqueueIfBusy: false
-            )
-        }
-    }
-
-    static func codexVoiceSystemPrompt(projectName: String?) -> String {
-        CodexRealtimePromptCatalog.backendPrompt(userFirstName: nil, projectName: projectName)
-    }
-
-    static func wrapConversationalVoiceInstruction(_ task: String, projectName: String?) -> String {
-        let projectHint = (projectName?.isEmpty == false) ? " (projeto ativo: \(projectName!))" : ""
-        return """
-        [Assistente de Voz no Chat\(projectHint)]
-        Você está conversando por voz ao vivo com o usuário em português do Brasil, exatamente como o assistente de voz do ChatGPT.
-        Regras de resposta para conversa falada natural:
-        - Responda com tom humano, caloroso, espontâneo e amigável, em poucas frases diretas (2 a 4 frases naturais para diálogo).
-        - Escreva exatamente como alguém falando normalmente: sem formatação Markdown pesada, sem títulos com #, sem listas com marcadores, sem asteriscos nem blocos de código (a menos que o usuário peça código no chat).
-        - Se o usuário pedir alterações, leituras ou tarefas no projeto, execute normalmente com suas ferramentas e resuma o resultado de forma clara e conversacional.
-
-        O que o usuário acabou de dizer: \(task)
-        """
-    }
-
-    private func appendRealtimeTranscriptDelta(role: String, delta: String, explicitStreamKey: String? = nil) {
-        guard !delta.isEmpty else { return }
-        let normalizedRole = (role == "user") ? "user" : "assistant"
-        let author = (normalizedRole == "user") ? "Você" : "WisdAI"
-
-        if let threadId = voice.realtimeThreadId ?? selected {
-            ensureConversationRegistered(id: threadId, title: normalizedRole == "user" ? delta : "Conversa por voz", cwd: project?.path ?? "")
-        }
-
-        if normalizedRole == "user" {
-            voice.liveTranscribedText += delta
-            if !voice.isMuted && !voice.isSpeaking {
-                voice.voiceActivity = .listening
-                voice.voiceFeedbackStatus = "Ouvindo você…"
-            }
-        } else {
-            voice.liveAssistantTranscript += delta
-            if !voice.isOutputMuted {
-                voice.voiceActivity = .speaking
-                voice.voiceFeedbackStatus = "WisdAI respondendo…"
-            } else {
-                voice.voiceFeedbackStatus = "Áudio silenciado · lendo no chat"
-            }
-        }
-
-        let keyMapId = explicitStreamKey ?? normalizedRole
-        let streamKey: String
-        if let existingKey = activeRealtimeStreamKeys[keyMapId] {
-            streamKey = existingKey
-        } else {
-            realtimeTranscriptEpoch += 1
-            streamKey = explicitStreamKey ?? "realtime-\(normalizedRole)-\(realtimeTranscriptEpoch)"
-            activeRealtimeStreamKeys[keyMapId] = streamKey
-        }
-        appendDelta(streamKey, delta, author: author, kind: .text)
-    }
-
-    private func finishRealtimeTranscript(role: String, text: String, explicitStreamKey: String? = nil) {
-        let normalizedRole = (role == "user") ? "user" : "assistant"
-        let author = (normalizedRole == "user") ? "Você" : "WisdAI"
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        let keyMapId = explicitStreamKey ?? normalizedRole
-        if let streamKey = activeRealtimeStreamKeys.removeValue(forKey: keyMapId),
-           let msgId = streamedItems[streamKey],
-           let idx = messages.firstIndex(where: { $0.id == msgId }) {
-            if !trimmed.isEmpty {
-                messages[idx].text = trimmed
-            }
-        } else if !trimmed.isEmpty {
-            messages.append(Message(author: author, text: trimmed, kind: .text))
-        }
-
-        if normalizedRole == "user" {
-            voice.liveTranscribedText = ""
-            if let convId = selected, let idx = conversations.firstIndex(where: { $0.id == convId }),
-               (conversations[idx].title == "Conversa por voz" || conversations[idx].title == "Nova conversa"),
-               !trimmed.isEmpty {
-                conversations[idx].title = String(trimmed.prefix(48))
-                ChatStorage.shared.upsertConversation(conversations[idx])
-            }
-        } else {
-            voice.liveAssistantTranscript = ""
-        }
-
-        if voice.voiceContinuityEnabled,
-           let threadId = voice.realtimeThreadId ?? selected,
-           !trimmed.isEmpty {
-            CodexRealtimeContinuityStore.shared.recordItem(threadId: threadId, role: normalizedRole, text: trimmed)
-        }
-        persistCurrentMessages()
     }
 
     @discardableResult
@@ -2694,7 +1725,6 @@ final class Workspace: ObservableObject {
         if prevPath == project?.path {
             refreshResolvedProjectContext(inspectGit: true)
         }
-        syncVoiceWorkspaceSnapshotToOrchestrator()
         let cached = ChatStorage.shared.loadMessages(for: id)
         if !cached.isEmpty {
             messages = cached
@@ -2900,7 +1930,7 @@ final class Workspace: ObservableObject {
 
     func editMessageAndResend(messageID: UUID, newText: String) {
         let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !busy, !accountBusy, !recording, !recovery.isRecovering else { return }
+        guard !busy, !accountBusy, !recovery.isRecovering else { return }
         guard activeTasks.count < 5 else {
             error = "Limite de 5 tarefas simultâneas atingido. Aguarde a conclusão de uma tarefa."
             return
@@ -3082,7 +2112,6 @@ final class Workspace: ObservableObject {
             || lower.contains("pytest")
             || lower.contains("vitest")
             || lower.contains("jest")
-            || lower.contains("run-voice-smoke")
             || lower.contains("run-state-smoke")
             || lower.contains("run-recovery-smoke")
     }
@@ -3100,8 +2129,7 @@ final class Workspace: ObservableObject {
             _ = self.submitUnifiedMessage(
                 next.task,
                 source: next.source,
-                agentHint: next.agentHint,
-                riskTier: .medium,
+                specialistProvider: next.specialistProvider,
                 forceReadOnly: false,
                 enqueueIfBusy: false,
                 skipAddingUserMessage: true
@@ -3111,24 +2139,12 @@ final class Workspace: ObservableObject {
 
     func send(forceReadOnly: Bool = false) {
         let task = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !accountBusy, !recording, (!task.isEmpty || !attachments.isEmpty) else { return }
-
-        // Quando há uma sessão Codex Realtime ativa e o usuário digita no chat, encaminha direto para a mesma conversa
-        if voice.isVoiceModeActive && voice.realtimeSessionActive,
-           let rtThreadId = voice.realtimeThreadId,
-           attachments.isEmpty, !busy, !task.isEmpty {
-            prompt = ""
-            messages.append(Message(author: "Você", text: task, kind: .text))
-            persistCurrentMessages()
-            request("thread/realtime/appendText", ["threadId": rtThreadId, "text": task, "role": "user"]) { _ in }
-            return
-        }
+        guard !accountBusy, (!task.isEmpty || !attachments.isEmpty) else { return }
 
         _ = submitUnifiedMessage(
             task,
             source: .text,
-            agentHint: .autoActive,
-            riskTier: .medium,
+            specialistProvider: nil,
             forceReadOnly: forceReadOnly,
             enqueueIfBusy: false
         )
@@ -3138,14 +2154,13 @@ final class Workspace: ObservableObject {
     func submitUnifiedMessage(
         _ rawTask: String,
         source: MessageInputSource,
-        agentHint: VoiceSpecialistAgentHint = .autoActive,
-        riskTier: VoiceActionRiskTier = .medium,
+        specialistProvider: AIProvider? = nil,
         forceReadOnly: Bool = false,
         enqueueIfBusy: Bool = false,
         skipAddingUserMessage: Bool = false
     ) -> UnifiedSubmissionOutcome {
         let task = rawTask.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !accountBusy, !recording, (!task.isEmpty || !attachments.isEmpty) else {
+        guard !accountBusy, (!task.isEmpty || !attachments.isEmpty) else {
             return .unavailable(reason: "Workspace ocupado no momento ou instrução vazia.")
         }
 
@@ -3171,41 +2186,31 @@ final class Workspace: ObservableObject {
         }
         refreshResolvedProjectContext(inspectGit: false)
 
-        // Roteamento explícito para especialista nomeado pelo utilizador (Codex / Antigravity / Claude)
-        if agentHint != .autoActive, let local = localDataRef {
-            let targetProvider: AIProvider? = {
-                switch agentHint {
-                case .codex: return .openai
-                case .antigravity: return .gemini
-                case .claude: return .claude
-                case .autoActive: return nil
-                }
-            }()
-            if let targetProvider {
-                if let matched = local.aiAccounts.first(where: { $0.provider == targetProvider && $0.supportsExecution }) {
-                    if selectedAccount?.id != matched.id {
-                        local.setActiveAccount(id: matched.id)
-                        selectedAccount = matched
-                        if targetProvider == .openai {
-                            let validOpenAIModels = matched.models.filter { UsageQuotaStore.isModelCompatible($0, with: matched) }
-                            self.models = validOpenAIModels.enumerated().map { idx, mid in
-                                ModelChoice(id: mid, name: AIProvider.modelDisplayName(for: mid), efforts: ["low", "medium", "high", "xhigh", "ultra"], defaultEffort: "medium", isDefault: idx == 0)
-                            }
-                            if self.models.isEmpty { self.loadModels() }
-                        } else {
-                            self.models = matched.models.enumerated().map { idx, mid in
-                                ModelChoice(id: mid, name: AIProvider.modelDisplayName(for: mid), efforts: ["default"], defaultEffort: "default", isDefault: idx == 0)
-                            }
+        // Roteamento explícito para provedor/agente escolhido quando informado
+        if let targetProvider = specialistProvider, let local = localDataRef {
+            if let matched = local.aiAccounts.first(where: { $0.provider == targetProvider && $0.supportsExecution }) {
+                if selectedAccount?.id != matched.id {
+                    local.setActiveAccount(id: matched.id)
+                    selectedAccount = matched
+                    if targetProvider == .openai {
+                        let validOpenAIModels = matched.models.filter { UsageQuotaStore.isModelCompatible($0, with: matched) }
+                        self.models = validOpenAIModels.enumerated().map { idx, mid in
+                            ModelChoice(id: mid, name: AIProvider.modelDisplayName(for: mid), efforts: ["low", "medium", "high", "xhigh", "ultra"], defaultEffort: "medium", isDefault: idx == 0)
                         }
-                        let chosenValid = UsageQuotaStore.isModelCompatible(matched.currentModel, with: matched)
-                            ? matched.currentModel
-                            : (matched.models.first ?? targetProvider.defaultModels.first ?? "auto")
-                        selectedModel = chosenValid
+                        if self.models.isEmpty { self.loadModels() }
+                    } else {
+                        self.models = matched.models.enumerated().map { idx, mid in
+                            ModelChoice(id: mid, name: AIProvider.modelDisplayName(for: mid), efforts: ["default"], defaultEffort: "default", isDefault: idx == 0)
+                        }
                     }
-                } else {
-                    let msg = "Nenhuma conta \(agentHint.rawValue.capitalized) autenticada e ativa está disponível no momento."
-                    return .unavailable(reason: msg)
+                    let chosenValid = UsageQuotaStore.isModelCompatible(matched.currentModel, with: matched)
+                        ? matched.currentModel
+                        : (matched.models.first ?? targetProvider.defaultModels.first ?? "auto")
+                    selectedModel = chosenValid
                 }
+            } else {
+                let msg = "Nenhuma conta \(targetProvider.displayName) autenticada e ativa está disponível no momento."
+                return .unavailable(reason: msg)
             }
         }
 
@@ -3287,28 +2292,11 @@ final class Workspace: ObservableObject {
             conversationHistoryCount: messages.count
         )
 
-        // Ação destrutiva de alto risco por voz nunca executa sem aprovação manual na tela
-        if (source == .voice || source == .voiceIntervention) && riskTier == .high {
-            prompt = task
-            messages.append(Message(
-                author: "Sistema",
-                text: "🛡️ Segurança por Voz: comando de risco alto colocado no campo de envio para sua confirmação manual antes de executar."
-            ))
-            persistCurrentMessages()
-            publishExecutionEvent(
-                threadId: targetThreadId,
-                kind: .approvalRequired,
-                title: "Aprovação manual necessária",
-                detail: task
-            )
-            return .awaitingUserApproval(reason: "A instrução foi colocada no campo de envio para revisão manual.", metadata: metadata)
-        }
-
         // Durante tarefa ativa: ou enfileira instrução complementar sem derrubar a atual, ou aplica intervenção
         if busy || (selected != nil && activeTasks[selected!] != nil) {
             if enqueueIfBusy {
                 var q = queuedFollowUpInstructionsByThread[targetThreadId] ?? []
-                q.append((task: task, source: source, agentHint: agentHint))
+                q.append((task: task, source: source, specialistProvider: specialistProvider))
                 queuedFollowUpInstructionsByThread[targetThreadId] = q
                 messages.append(Message(author: "Você", text: task))
                 persistCurrentMessages()
@@ -3329,14 +2317,6 @@ final class Workspace: ObservableObject {
             let limitErr = "Limite de 5 tarefas simultâneas atingido. Aguarde a conclusão de uma tarefa."
             error = limitErr
             return .unavailable(reason: limitErr)
-        }
-
-        if source == .voice || source == .voiceIntervention {
-            if voice.voiceContinuityEnabled, let tid = selected {
-                CodexRealtimeContinuityStore.shared.recordItem(threadId: tid, role: "user", text: task)
-            }
-            voiceTurnBaselineMessageID = messages.last(where: { ($0.author == "WisdAI" || $0.author == "WisdCode") && $0.kind == .text })?.id
-            activeVoiceDelegatedTaskTitle = String(task.prefix(64))
         }
 
         // Nunca degradar o modelo escolhido nem mutilar a saída técnica no chat; apenas anexar contexto real do projeto
@@ -3398,9 +2378,6 @@ final class Workspace: ObservableObject {
         }
 
         if let dispatchErr = error, !dispatchErr.isEmpty, !(busy || !activeTasks.isEmpty) {
-            if source == .voice || source == .voiceIntervention {
-                activeVoiceDelegatedTaskTitle = nil
-            }
             return .unavailable(reason: dispatchErr)
         }
         return .started(metadata: metadata)
@@ -3723,9 +2700,6 @@ final class Workspace: ObservableObject {
         recordActivity(threadId: threadId, note: "Intervenção recebida: avaliando pertinência e contexto...", detail: task, kind: .thinking, appendToTranscript: true)
 
         // 4. Interrompe o processo ativo anterior de forma limpa
-        voice.stopSpeaking()
-        voice.stopListening()
-        voice.isProcessing = true
         if let proc = activeCLIProcess {
             proc.terminate()
             activeCLIProcess = nil
@@ -3784,12 +2758,7 @@ final class Workspace: ObservableObject {
         }
     }
 
-    func interrupt(preserveVoiceSession: Bool = false) {
-        if !preserveVoiceSession {
-            voice.stopSpeaking()
-            voice.stopListening()
-        }
-        voice.isProcessing = false
+    func interrupt() {
         let tid = selected ?? activeTasks.keys.first
         if let tid {
             queuedFollowUpInstructionsByThread.removeValue(forKey: tid)
@@ -4527,8 +3496,6 @@ final class Workspace: ObservableObject {
         busy = true
         error = nil
         taskStartedAt = Date()
-        beginVoiceTurnTracking()
-        voice.voiceFeedbackStatus = voice.isVoiceModeActive ? "Pensando…" : "Analisando solicitação…"
         let turnId = UUID().uuidString
         self.turnID = turnId
         let isAgy = cliPath.hasSuffix("agy") || cliPath.contains("/agy")
@@ -4554,7 +3521,6 @@ final class Workspace: ObservableObject {
                 let errText = check.error ?? "Diretório associado '\(dirPath)' inacessível."
                 self.error = errText
                 self.busy = false
-                self.voice.isProcessing = false
                 self.messages.append(Message(author: "Sistema", text: "⚠️ \(errText)"))
                 self.persistCurrentMessages()
                 self.publishExecutionEvent(
@@ -4754,9 +3720,6 @@ final class Workspace: ObservableObject {
                     }
                     if self.selected == id {
                         self.busy = false
-                        self.deliverCompletedChatVoiceReply(failureText: self.error)
-                    } else {
-                        self.voice.isProcessing = false
                     }
                     if !self.conversations.contains(where: { $0.id == id }) {
                         let title = String(task.prefix(32))
@@ -4774,7 +3737,6 @@ final class Workspace: ObservableObject {
                     if self.activeCLIProcess === proc { self.activeCLIProcess = nil }
                     self.activeTasks.removeValue(forKey: id)
                     self.resetActivityState()
-                    self.voice.isProcessing = false
                     self.error = "Falha ao executar o agente CLI: \(error.localizedDescription)"
                     self.publishExecutionEvent(
                         threadId: id,
@@ -4843,7 +3805,6 @@ final class Workspace: ObservableObject {
             currentActivityDetail = nil
             currentActivityKind = .thinking
             currentActivitySteps = [initialStep]
-            beginVoiceTurnTracking()
             persistCurrentMessages()
         }
 
@@ -4914,7 +3875,6 @@ final class Workspace: ObservableObject {
         } else {
             loadModels()
         }
-        syncVoiceWorkspaceSnapshotToOrchestrator()
     }
 
     func continueWithAccount(_ account: AIAccount, for threadId: String?) {
@@ -5030,150 +3990,6 @@ final class Workspace: ObservableObject {
                let acc = selectedAccount ?? localDataRef?.activeAccount {
                 let activeMod = selectedModel != "auto" ? selectedModel : acc.currentModel
                 quotaStore.recordTokenUsage(accountID: acc.id, modelID: activeMod, tokens: lastTokens)
-            }
-            return
-        case "thread/realtime/sdp":
-            guard voice.isVoiceModeActive,
-                  let sdp = parameters["sdp"] as? String,
-                  !sdp.isEmpty else { return }
-            voice.webrtcBridge.acceptAnswerSdp(sdp) { [weak self] result in
-                guard let self, self.voice.isVoiceModeActive else { return }
-                if case .failure = result {
-                    self.startChatConversationalVoice()
-                }
-            }
-            return
-        case "thread/realtime/started":
-            let rtThreadId = (parameters["threadId"] as? String) ?? selected ?? ""
-            guard voice.isVoiceModeActive, !rtThreadId.isEmpty else { return }
-            realtimeStartupToken = UUID()
-            realtimeSessionStartedAt = Date()
-            activeRealtimeStreamKeys = [:]
-            if voice.isUsingWebRTCTransport {
-                voice.activateWebRTCRealtimeSession(threadId: rtThreadId) { [weak self] in
-                    guard let self, self.ready else { return }
-                    self.request("thread/realtime/stop", ["threadId": rtThreadId]) { _ in }
-                }
-                sendRealtimeGreetingIfNeeded(threadId: rtThreadId)
-            } else {
-                voice.beginCodexRealtimeSession(
-                    threadId: rtThreadId,
-                    sendAudioChunk: { [weak self] base64PCM16, sampleRate, channels, samplesPerChannel in
-                        guard let self, self.voice.realtimeSessionActive, self.ready else { return }
-                        let audioPayload: JSON = [
-                            "data": base64PCM16,
-                            "sampleRate": sampleRate,
-                            "numChannels": channels,
-                            "samplesPerChannel": samplesPerChannel
-                        ]
-                        self.request("thread/realtime/appendAudio", ["threadId": rtThreadId, "audio": audioPayload]) { _ in }
-                    },
-                    onStop: { [weak self] in
-                        guard let self, self.ready else { return }
-                        self.request("thread/realtime/stop", ["threadId": rtThreadId]) { _ in }
-                    }
-                )
-            }
-            return
-        case "thread/realtime/item/started":
-            guard voice.isVoiceModeActive,
-                  let item = parameters["item"] as? JSON,
-                  let itemId = item["id"] as? String,
-                  let itemType = item["type"] as? String else { return }
-            if itemType == "transcriptSegment" {
-                let role = (item["role"] as? String)?.lowercased() == "user" ? "user" : "assistant"
-                realtimeItemRoles[itemId] = role
-                let seedText = item["text"] as? String ?? ""
-                if !seedText.isEmpty {
-                    appendRealtimeTranscriptDelta(role: role, delta: seedText, explicitStreamKey: "item-\(itemId)")
-                }
-            }
-            return
-        case "thread/realtime/item/transcript/delta":
-            guard voice.isVoiceModeActive,
-                  let itemId = parameters["itemId"] as? String,
-                  let delta = parameters["delta"] as? String else { return }
-            let role = realtimeItemRoles[itemId] ?? "assistant"
-            appendRealtimeTranscriptDelta(role: role, delta: delta, explicitStreamKey: "item-\(itemId)")
-            return
-        case "thread/realtime/item/completed":
-            guard voice.isVoiceModeActive,
-                  let item = parameters["item"] as? JSON,
-                  let itemId = item["id"] as? String,
-                  let itemType = item["type"] as? String else { return }
-            if itemType == "transcriptSegment" {
-                guard completedRealtimeItemIDs.insert(itemId).inserted else { return }
-                let role = (item["role"] as? String)?.lowercased() == "user"
-                    ? "user"
-                    : (realtimeItemRoles[itemId] ?? "assistant")
-                realtimeItemRoles.removeValue(forKey: itemId)
-                let text = item["text"] as? String ?? ""
-                finishRealtimeTranscript(role: role, text: text, explicitStreamKey: "item-\(itemId)")
-            }
-            return
-        case "thread/realtime/outputAudio/delta":
-            guard voice.isVoiceModeActive, voice.realtimeSessionActive,
-                  !voice.isUsingWebRTCTransport,
-                  !voice.isOutputMuted,
-                  let audio = parameters["audio"] as? JSON,
-                  let b64 = audio["data"] as? String else { return }
-            let rate = audio["sampleRate"] as? Int ?? 24_000
-            let ch = audio["numChannels"] as? Int ?? 1
-            voice.enqueueRealtimePCMOutput(base64Data: b64, sampleRate: rate, numChannels: ch)
-            return
-        case "thread/realtime/transcript/delta":
-            guard voice.isVoiceModeActive else { return }
-            let role = parameters["role"] as? String ?? "assistant"
-            let delta = parameters["delta"] as? String ?? ""
-            if realtimeItemRoles.values.contains(role) { return }
-            appendRealtimeTranscriptDelta(role: role, delta: delta)
-            return
-        case "thread/realtime/transcript/done":
-            guard voice.isVoiceModeActive else { return }
-            let role = parameters["role"] as? String ?? "assistant"
-            let text = parameters["text"] as? String ?? ""
-            finishRealtimeTranscript(role: role, text: text)
-            return
-        case "thread/realtime/itemAdded":
-            guard voice.isVoiceModeActive,
-                  let item = parameters["item"] as? JSON,
-                  let itemType = item["type"] as? String else { return }
-            if itemType == "input_audio_buffer.speech_started" {
-                if !voice.isUsingWebRTCTransport {
-                    voice.interruptRealtimeOutputAudio()
-                }
-                activeRealtimeStreamKeys.removeValue(forKey: "user")
-                voice.voiceActivity = .listening
-                voice.voiceFeedbackStatus = voice.isMuted ? "Microfone silenciado" : "Ouvindo você…"
-            } else if itemType == "handoff_request" {
-                voice.voiceActivity = .thinking
-                voice.voiceFeedbackStatus = "Consultando o agente no chat…"
-            }
-            return
-        case "thread/realtime/error":
-            guard voice.isVoiceModeActive else { return }
-            let msg = parameters["message"] as? String ?? ""
-            let recentStartup = voice.isConnecting || (realtimeSessionStartedAt.map { Date().timeIntervalSince($0) < 8.0 } ?? true)
-            let isLimitError = msg.localizedCaseInsensitiveContains("usage limit") || msg.localizedCaseInsensitiveContains("rate limit") || msg.localizedCaseInsensitiveContains("api key")
-            if isLimitError {
-                codexRealtimeFallbackAccountID = (selectedAccount ?? localDataRef?.activeAccount)?.id
-            }
-            if recentStartup || isLimitError {
-                startChatConversationalVoice()
-            } else if !msg.isEmpty {
-                voice.voiceErrorMessage = msg
-            }
-            return
-        case "thread/realtime/closed":
-            guard voice.isVoiceModeActive else { return }
-            let recentStartup = voice.isConnecting || (realtimeSessionStartedAt.map { Date().timeIntervalSince($0) < 8.0 } ?? true)
-            if recentStartup {
-                codexRealtimeFallbackAccountID = (selectedAccount ?? localDataRef?.activeAccount)?.id
-                startChatConversationalVoice()
-            } else if voice.realtimeSessionActive {
-                voice.realtimeSessionActive = false
-                voice.stopVoiceConversation()
-                speakReplies = false
             }
             return
         default:
@@ -5370,7 +4186,6 @@ final class Workspace: ObservableObject {
             }
             if selected == eventThreadId || eventThreadId == nil {
                 resetActivityState()
-                sentAttachments.forEach(removeRecording)
                 sentAttachments = []
                 busy = false
                 let completedTurnID = turnID
@@ -5388,7 +4203,6 @@ final class Workspace: ObservableObject {
                         publishExecutionEvent(threadId: busThreadId, turnId: completedTurnID ?? "", kind: .taskCompleted, title: "Execução concluída", detail: finalReply, succeeded: true)
                     }
                 }
-                deliverCompletedChatVoiceReply(failureText: failureMessage ?? error)
                 if ready { refreshQuota() }
                 refresh()
                 if !busThreadId.isEmpty {
@@ -5486,6 +4300,7 @@ struct WisdAIApp: App {
                 .frame(minWidth: 820, minHeight: 600)
                 .preferredColorScheme(appearance == "light" ? .light : appearance == "dark" ? .dark : nil)
                 .task {
+                    Workspace.cleanupObsoleteLegacyVoiceDefaults()
                     workspace.localDataRef = local
                     if let active = local.activeAccount {
                         workspace.selectedAccount = active
