@@ -48,3 +48,9 @@ Em Ajustes do WisdAI Live, o teste de microfone pode ficar aberto até ser encer
 Os eventos registram apenas estatísticas numéricas da saída do tap, dos dois lados do conversor, da entrada do VAD e do lote enviado ao runtime. A saída do input node e a saída do Voice Processing I/O, quando ativo, chegam pelo mesmo tap. Não há observação independente da forma de onda anterior ao VPIO no mesmo grafo. Os logs de comparação devem determinar se o sinal se perde no caminho processado ou se já está ausente no caminho direto. O relatório pode ser copiado nas configurações, e os eventos técnicos permanecem no log unificado do macOS.
 
 O P0 segue aberto. Causa raiz, comparação física, latência de ponta a ponta, consumo da revisão e os dez turnos audíveis continuam pendentes. A integração Silero depende da confirmação de sinal físico válido.
+
+### Revisão instalada para a comparação
+
+O bundle `e64fefa` foi verificado após a instalação em `/Applications/WisdAI.app`. A imagem `dist/WisdAI-Live-P0-Microfone.dmg` passou na verificação do hdiutil. StateSmoke, RecoverySmoke e uma verificação numérica do medidor passaram. Esta última distinguiu zeros digitais de valores de ordem 10⁻¹², contou NaN e infinito e verificou um buffer estéreo intercalado.
+
+O inventário Core Audio do Mac apontou o microfone interno como entrada padrão, mono a 48 kHz. O dispositivo efetivo do AVAudioEngine será confirmado pelo evento `capture.device` da tentativa física.
