@@ -22,3 +22,19 @@ Nas configurações WisdAI Live, use Testar sessão de voz, Testar saída de áu
 Na sessão instrumentada do build `5cba6bc`, o worker chegou a pronto, o macOS confirmou autorização do microfone, o grafo VPIO iniciou, o app recebeu 55.680 amostras PCM convertidas de 48 kHz para 16 kHz e o LFM3 carregou com 1581 MiB ativos em Metal. A saudação foi enfileirada e chegou ao render do Core Audio 153 ms após o envio do pedido de síntese. A sessão encerrou. O log não registrou detecção de fala nem envio de um turno de usuário nessa sessão.
 
 A revisão `b1871d7` reduz o limiar mínimo do VAD de 0,006 para 0,0015 RMS, reinicia a referência de ruído entre sessões e registra pico e limiar a cada quatro segundos. StateSmoke passou com um sinal de fala sintético mais baixo. Esses resultados localizam o ponto observado e testam a sensibilidade. A confirmação de reconhecimento de voz humana e resposta audível pela revisão nova permanece pendente.
+
+## Auditoria de captura e VAD
+
+A tentativa mais recente da revisão `b1871d7` ocorreu entre 20:46:39 e 20:46:58 UTC. O macOS concedeu acesso ao microfone e o VPIO iniciou a 48 kHz. O app contou 54.080 amostras convertidas, carregou LFM3 com 1582 MiB Metal e renderizou a saudação 146 ms após pedir a síntese. As três janelas de diagnóstico registraram RMS de pico `0.00000` com microfone desmutado. Não houve `vad.speech`, final de turno ou pedido de reconhecimento. A primeira falha observada está antes da classificação. O formato anterior arredondava valores pequenos, então o registro por si só não prova se o áudio era exatamente zero na entrada física ou onde o sinal foi perdido.
+
+A revisão `dffe7b8` mede pico absoluto antes do conversor e pico RMS depois da conversão, preserva o limiar anterior, exige sinal no PCM para declarar escuta e tenta reabrir a entrada uma vez sem VPIO quando só recebe zero digital. Se continuar zero, distingue entrada nula de conversão nula. O VPIO mantém o processamento acústico do macOS quando a entrada funciona. No fallback permanece a proteção contra eco por nível durante a reprodução. A recuperação de mudança de rota descarta notificações do grafo anterior. O pre-roll guarda 160 ms sem persistência, e pausas internas passam junto do restante do turno. Turnos mais longos toleram uma pausa adicional de 160 ms. A saudação continua com captura simultânea. A interrupção preserva os quadros já acumulados.
+
+Os diagnósticos incluem pico nativo, RMS convertido, piso de ruído, limiar, estado, amostras recebidas e descartadas, duração e motivo do endpoint, latência de envio até ASR e primeiro render. A probabilidade neural existe no laboratório. O app ainda não registra uma probabilidade Silero porque o modelo não participa do pipeline instalado.
+
+### Silero no M2
+
+O export streaming v6 de 1,25 MB, já presente no cache local, foi executado em ONNX Runtime ARM64 1.32.0 com uma thread de CPU. Dez casos de arquivo passaram. Voz atenuada, voz normal, atenuação com ruído, duas durações, pausa, fala misturada com ruído e turnos repetidos atingiram probabilidade de fala. Silêncio e ruído sintético ficaram abaixo de 0,05. A inferência em cada janela de 32 ms ficou em cerca de 0,08 ms P50 e 0,11 ms P95. Os casos de distância e interrupção são aproximações em arquivo, sem medir um microfone distante nem cancelamento acústico real.
+
+O [teste reproduzível](../../codex/desktop/macos/tests/evaluate-silero.py) mantém o estado recorrente por caso. Como a falha observada surge antes de o VAD receber sinal utilizável, Silero é um candidato para a etapa seguinte de classificação e não foi colocado no caminho de produção desta correção. O LFM3, o Core, as contas e o histórico permanecem os mesmos.
+
+- [Silero VAD](https://github.com/snakers4/silero-vad)

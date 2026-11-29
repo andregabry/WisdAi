@@ -15,8 +15,8 @@ def main():
     args = parser.parse_args()
     options = ort.SessionOptions()
     options.intra_op_num_threads = options.inter_op_num_threads = 1
-    session = ort.InferenceSession(args.model, sess_options=options, providers=["CPUExecutionProvider"])
     ort.disable_telemetry_events()
+    session = ort.InferenceSession(args.model, sess_options=options, providers=["CPUExecutionProvider"])
     with wave.open(args.speech, "rb") as source:
         assert source.getnchannels() == 1 and source.getsampwidth() == 2
         samples = np.frombuffer(source.readframes(source.getnframes()), dtype="<i2").astype(np.float32) / 32768
@@ -53,6 +53,12 @@ def main():
         speech = max(scores) >= 0.5
         print(f"{name}: peak={max(scores):.3f}, speech_frames={sum(score >= 0.5 for score in scores)}")
         assert speech == expected_speech, name
+        if name in {"natural pause", "multiple turns"}:
+            first_end = len(samples) // 512
+            second_start = (len(samples) + len(silence)) // 512
+            gap = scores[first_end + 4:second_start - 2]
+            assert max(scores[:first_end]) >= 0.5 and max(scores[second_start:]) >= 0.5, name
+            assert len(gap) >= 4 and max(gap) < 0.5, name
     print(f"CPU inference per 32 ms frame: P50={np.median(cpu_times):.3f} ms, P95={np.percentile(cpu_times, 95):.3f} ms")
 
 
