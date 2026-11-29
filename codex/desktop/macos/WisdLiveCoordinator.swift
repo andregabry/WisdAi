@@ -75,6 +75,65 @@ public final class WisdLiveCoordinator: ObservableObject {
         if pipelineEvents.count > 200 { pipelineEvents.removeFirst() }
     }
 
+    @Published var microphoneTestMode = "VPIO"
+    @Published private(set) var microphoneTestState: String?
+    @Published private(set) var microphoneTestMeter: Float = 0
+    @Published private(set) var microphoneTestReading = "Aguardando amostras"
+    @Published private(set) var microphoneTestConverter = "—"
+    private var microphoneTestTask: Task<Void, Never>?
+
+    func toggleMicrophoneTest() {
+        if microphoneTestState != nil {
+            stopMicrophoneTest()
+            return
+        }
+        guard !isSessionPresented else { return }
+        pipelineSessionID = UUID()
+        pipelineEvents.removeAll()
+        let mode = microphoneTestMode
+        microphoneTestState = "Iniciando"
+        microphoneTestMeter = 0
+        microphoneTestReading = "Aguardando amostras"
+        microphoneTestConverter = mode == "Direto" ? "Ignorado no teste direto" : "Aguardando amostras"
+        recordPipeline("diagnostic.microphone.start", result: mode)
+        audioEngine.onCaptureDiagnostic = { [weak self] step, detail in
+            guard let self else { return }
+            self.recordPipeline(step, result: detail)
+            if step == "capture.tap" || step == "capture.direct_tap" {
+                let fields = detail.split(separator: ",")
+                func metric(_ key: String) -> String {
+                    fields.first { $0.hasPrefix(key + "=") }.map { String($0.dropFirst(key.count + 1)) } ?? "—"
+                }
+                let db = metric("dbfs")
+                self.microphoneTestMeter = Float(max(0, min(1, ((Double(db) ?? -80) + 80) / 80)))
+                self.microphoneTestReading = "\(db) dBFS · pico \(metric("peak"))"
+            } else if step == "capture.converter_output" {
+                self.microphoneTestConverter = detail.split(separator: ",").filter { $0.hasPrefix("status=") || $0.hasPrefix("samples=") }.joined(separator: " · ")
+            }
+        }
+        audioEngine.onRouteFailure = { [weak self] detail in
+            self?.microphoneTestState = detail
+            self?.recordPipeline("diagnostic.microphone.route_failed")
+        }
+        microphoneTestTask = Task {
+            let started = await audioEngine.start(voiceProcessing: mode == "VPIO", tapOnly: mode == "Direto")
+            guard !Task.isCancelled else { return }
+            microphoneTestState = started ? "Capturando" : audioEngine.lastAudioError ?? "Falha ao iniciar"
+            recordPipeline("diagnostic.microphone.engine", result: started ? "running" : "failed")
+        }
+    }
+
+    func stopMicrophoneTest() {
+        guard microphoneTestState != nil else { return }
+        microphoneTestTask?.cancel()
+        microphoneTestTask = nil
+        audioEngine.stop()
+        audioEngine.onCaptureDiagnostic = nil
+        audioEngine.onRouteFailure = nil
+        recordPipeline("diagnostic.microphone.stop")
+        microphoneTestState = nil
+    }
+
     func copyPipelineReport() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(pipelineEvents.joined(separator: "\n"), forType: .string)
@@ -234,8 +293,10 @@ public final class WisdLiveCoordinator: ObservableObject {
 
     public func presentSession() {
         guard !isSessionPresented else { return }
+        stopMicrophoneTest()
         pipelineSessionID = UUID()
         pipelineEvents.removeAll()
+        audioEngine.onCaptureDiagnostic = { [weak self] step, detail in self?.recordPipeline(step, result: detail) }
         detectedSpeech = false
         preRollPCM.removeAll()
         probedPlainInput = false
@@ -488,6 +549,8 @@ public final class WisdLiveCoordinator: ObservableObject {
         sentVoiceTurns += 1
         detectedSpeech = false
         recordPipeline("vad.end_of_turn", result: "samples=\(audioToSend.count)")
+        let stats = WisdPCMStatistics.mono(audioToSend)
+        recordPipeline("capture.runtime_input", result: stats.summary(rate: 16000, channels: 1, pcm: "f32"))
         phase = .processing
         watchResponse(turnID)
 

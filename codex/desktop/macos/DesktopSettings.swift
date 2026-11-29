@@ -703,6 +703,23 @@ struct DesktopSettings: View {
                             .disabled(liveCoordinator.pipelineEvents.isEmpty)
                     }
                     .buttonStyle(.bordered)
+                    Divider()
+                    Picker("Caminho do microfone", selection: $liveCoordinator.microphoneTestMode) {
+                        Text("Com processamento de voz").tag("VPIO")
+                        Text("Sem processamento de voz").tag("Sem VPIO")
+                        Text("Tap direto, sem conversão").tag("Direto")
+                    }
+                    .disabled(liveCoordinator.microphoneTestState != nil)
+                    Button(liveCoordinator.microphoneTestState == nil ? "Iniciar teste de microfone" : "Encerrar teste de microfone") {
+                        liveCoordinator.toggleMicrophoneTest()
+                    }
+                    .disabled(liveCoordinator.isSessionPresented)
+                    if let state = liveCoordinator.microphoneTestState {
+                        settingsRow("Estado da captura", value: state)
+                        ProgressView("Nível de entrada", value: liveCoordinator.microphoneTestMeter)
+                        settingsRow("Nível do microfone", value: liveCoordinator.microphoneTestReading)
+                        settingsRow("Conversor", value: liveCoordinator.microphoneTestConverter)
+                    }
                     ForEach(Array(liveCoordinator.pipelineEvents.suffix(10).enumerated()), id: \.offset) { _, event in
                         Text(event)
                             .font(.caption.monospaced())

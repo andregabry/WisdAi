@@ -38,3 +38,13 @@ O export streaming v6 de 1,25 MB, já presente no cache local, foi executado em 
 O [teste reproduzível](../../codex/desktop/macos/tests/evaluate-silero.py) mantém o estado recorrente por caso. Como a falha observada surge antes de o VAD receber sinal utilizável, Silero é um candidato para a etapa seguinte de classificação e não foi colocado no caminho de produção desta correção. O LFM3, o Core, as contas e o histórico permanecem os mesmos.
 
 - [Silero VAD](https://github.com/snakers4/silero-vad)
+
+## Comparação física por caminho
+
+O histórico do sistema ainda aponta a sessão de 20:46:39–20:46:58 UTC como a última tentativa observada. Não há evidência de sessão física nova no build dffe7b8. A origem do sinal zero não foi determinada.
+
+Em Ajustes do WisdAI Live, o teste de microfone pode ficar aberto até ser encerrado. Compare a mesma frase, posição e dispositivo nos modos com processamento de voz, sem processamento de voz, tap direto e sessão completa. Os três primeiros modos não carregam LFM3. O tap direto usa um grafo de entrada sem conversão, reprodução ou envio ao runtime, mas ainda passa pelo AVAudioEngine. O log associa o ID padrão e o ID reportado pela unidade, os formatos e o estado da rota. Propriedades que o dispositivo não fornece aparecem como indisponíveis.
+
+Os eventos registram apenas estatísticas numéricas da saída do tap, dos dois lados do conversor, da entrada do VAD e do lote enviado ao runtime. A saída do input node e a saída do Voice Processing I/O, quando ativo, chegam pelo mesmo tap. Não há observação independente da forma de onda anterior ao VPIO no mesmo grafo. Os logs de comparação devem determinar se o sinal se perde no caminho processado ou se já está ausente no caminho direto. O relatório pode ser copiado nas configurações, e os eventos técnicos permanecem no log unificado do macOS.
+
+O P0 segue aberto. Causa raiz, comparação física, latência de ponta a ponta, consumo da revisão e os dez turnos audíveis continuam pendentes. A integração Silero depende da confirmação de sinal físico válido.

@@ -1,5 +1,7 @@
 @preconcurrency import AVFoundation
 import Foundation
+import CoreAudio
+import AudioToolbox
 import os
 
 /// Thread-safe circular PCM buffer decoupling CoreAudio real-time callbacks from inference workers.
@@ -318,6 +320,72 @@ private final class WisdLiveAtomicFloat: @unchecked Sendable {
 
 /// Native full-duplex CoreAudio I/O engine with VPIO hardware AEC/AGC/NS, decoupled ring buffers,
 /// automatic route-change recovery, and sub-150ms barge-in playback flush.
+struct WisdPCMStatistics: Sendable {
+    var count = 0
+    var zeros = 0
+    var invalid = 0
+    var squares = 0.0
+    var minimum = Double.infinity
+    var maximum = -Double.infinity
+
+    mutating func add(_ sample: Double) {
+        count += 1
+        guard sample.isFinite else { invalid += 1; return }
+        if sample == 0 { zeros += 1 }
+        squares += sample * sample
+        minimum = min(minimum, sample)
+        maximum = max(maximum, sample)
+    }
+
+    var rms: Double { sqrt(squares / Double(max(1, count - invalid))) }
+    var dbFS: Double { 20 * log10(rms) }
+    var peak: Double { count > invalid ? max(abs(minimum), abs(maximum)) : 0 }
+
+    func summary(rate: Double, channels: Int, pcm: String) -> String {
+        String(format: "samples=%d,rate=%.0f,channels=%d,pcm=%@,rms=%.9e,dbfs=%.2f,peak=%.9e,min=%.9e,max=%.9e,zero_pct=%.4f,invalid=%d",
+               count, rate, channels, pcm, rms, dbFS, peak,
+               count > invalid ? minimum : 0, count > invalid ? maximum : 0,
+               100 * Double(zeros) / Double(max(1, count)), invalid)
+    }
+
+    static func mono(_ samples: [Float]) -> WisdPCMStatistics {
+        var stats = WisdPCMStatistics()
+        for sample in samples { stats.add(Double(sample)) }
+        return stats
+    }
+
+    static func measure(_ buffer: AVAudioPCMBuffer) -> WisdPCMStatistics? {
+        var stats = WisdPCMStatistics()
+        let format = buffer.format
+        func scan<T>(_ data: UnsafePointer<UnsafeMutablePointer<T>>, normalize: (T) -> Double) {
+            for channel in 0..<Int(format.channelCount) {
+                let pointer = data[format.isInterleaved ? 0 : channel]
+                let offset = format.isInterleaved ? channel : 0
+                for frame in 0..<Int(buffer.frameLength) {
+                    stats.add(normalize(pointer[frame * buffer.stride + offset]))
+                }
+            }
+        }
+        if let data = buffer.floatChannelData { scan(data) { Double($0) } }
+        else if let data = buffer.int16ChannelData { scan(data) { Double($0) / 32768 } }
+        else if let data = buffer.int32ChannelData { scan(data) { Double($0) / 2147483648 } }
+        else { return nil }
+        return stats
+    }
+}
+
+private func audioProperty<T>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
+                              initial: T, scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+                              element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> T? {
+    var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
+    var value = initial
+    var size = UInt32(MemoryLayout<T>.size)
+    let status = withUnsafeMutablePointer(to: &value) {
+        AudioObjectGetPropertyData(object, &address, 0, nil, &size, $0)
+    }
+    return status == noErr ? value : nil
+}
+
 @MainActor
 public final class WisdLiveAudioEngine: ObservableObject {
     public static let captureSampleRate: Double = 16000.0
@@ -338,6 +406,8 @@ public final class WisdLiveAudioEngine: ObservableObject {
     public let turnDetector = WisdLiveTurnDetector()
     public let latencyTracker = WisdLiveLatencyTracker()
 
+    var onCaptureDiagnostic: ((String, String) -> Void)?
+    private var lastVADProbe = 0.0
     public var onCaptureFrame16k: (([Float], WisdLiveTurnSignal) -> Void)?
     public var onPlaybackDrained: (() -> Void)?
     public var onPlaybackStarted: (() -> Void)?
@@ -356,6 +426,8 @@ public final class WisdLiveAudioEngine: ObservableObject {
     private var configObserver: NSObjectProtocol?
     private var restartAttempts = 0
     private var usePlainInputForSession = false
+    private var isTapOnly = false
+    private var requestedVoiceProcessing: Bool?
     private var isAssistantPlaying: Bool { currentPlaybackRMSBox.load() > 0 || playbackRing.availableSamples > 0 }
     private var wasAssistantPlaying = false
     private let currentPlaybackRMSBox = WisdLiveAtomicFloat()
@@ -400,7 +472,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
         return elapsedMs
     }
 
-    public func start() async -> Bool {
+    public func start(voiceProcessing: Bool? = nil, tapOnly: Bool = false) async -> Bool {
         guard !Task.isCancelled else { return false }
         guard !isRunning else { return true }
         lastAudioError = nil
@@ -413,8 +485,15 @@ public final class WisdLiveAudioEngine: ObservableObject {
         }
 
         do {
-            usePlainInputForSession = false
-            try startWithVoiceProcessingFallback()
+            usePlainInputForSession = voiceProcessing == false
+            requestedVoiceProcessing = voiceProcessing
+            isTapOnly = tapOnly
+            lastVADProbe = 0
+            if let voiceProcessing {
+                try configureAndStartEngine(voiceProcessing: voiceProcessing)
+            } else {
+                try startWithVoiceProcessingFallback()
+            }
             captureFrames = 0
             mutedCaptureFrames = 0
             hasCaptureSignal = false
@@ -498,6 +577,10 @@ public final class WisdLiveAudioEngine: ObservableObject {
     }
 
     private func startWithVoiceProcessingFallback() throws {
+        if let requestedVoiceProcessing {
+            try configureAndStartEngine(voiceProcessing: requestedVoiceProcessing)
+            return
+        }
         if usePlainInputForSession {
             try configureAndStartEngine(voiceProcessing: false)
             return
@@ -575,30 +658,29 @@ public final class WisdLiveAudioEngine: ObservableObject {
             return noErr
         }
 
-        audioEngine.attach(srcNode)
-        audioEngine.connect(srcNode, to: mainMixer, format: sourcePlayFormat)
+        let tapOnly = isTapOnly
+        if !tapOnly {
+            audioEngine.attach(srcNode)
+            audioEngine.connect(srcNode, to: mainMixer, format: sourcePlayFormat)
+        }
 
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwInputFormat) { pcmBuffer, _ in
+        var lastProbe = 0.0
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwInputFormat) { [weak self, weak audioEngine] pcmBuffer, time in
             let t0 = CFAbsoluteTimeGetCurrent()
-            if let channels = pcmBuffer.floatChannelData {
-                let stride = pcmBuffer.stride
-                var peak: Float = 0
-                for channel in 0..<Int(pcmBuffer.format.channelCount) {
-                    let pointer = channels[pcmBuffer.format.isInterleaved ? 0 : channel]
-                    let offset = pcmBuffer.format.isInterleaved ? channel : 0
-                    for frame in 0..<Int(pcmBuffer.frameLength) {
-                        peak = max(peak, abs(pointer[frame * stride + offset]))
-                    }
-                }
-                nativePeak.raisePeak(peak)
-            }
-            if let converted = AVAudioPCMBuffer(
+            let shouldProbe = t0 - lastProbe >= 1
+            if shouldProbe { lastProbe = t0 }
+            let inputStats = WisdPCMStatistics.measure(pcmBuffer)
+            if let inputStats { nativePeak.raisePeak(Float(inputStats.peak)) }
+            var outputSummary = "status=allocation_failed"
+            var converterStatus = "allocation_failed"
+            var suppliedInput = false
+            if !tapOnly, let converted = AVAudioPCMBuffer(
                    pcmFormat: targetCapFormat,
                    frameCapacity: AVAudioFrameCount(Double(pcmBuffer.frameLength) * (Self.captureSampleRate / hwInputFormat.sampleRate) + 32)
                ) {
                 var consumed = false
                 var convError: NSError?
-                captureConverter.convert(to: converted, error: &convError) { _, outStatus in
+                let status = captureConverter.convert(to: converted, error: &convError) { _, outStatus in
                     if consumed {
                         outStatus.pointee = .noDataNow
                         return nil
@@ -607,8 +689,31 @@ public final class WisdLiveAudioEngine: ObservableObject {
                     outStatus.pointee = .haveData
                     return pcmBuffer
                 }
+                suppliedInput = consumed
+                converterStatus = convError == nil ? "status=\(status.rawValue)" : "status=error,code=\(convError?.code ?? 0)"
+                if shouldProbe, let stats = WisdPCMStatistics.measure(converted) {
+                    outputSummary = stats.summary(rate: targetCapFormat.sampleRate, channels: 1, pcm: "f32")
+                }
                 if convError == nil, let ch0 = converted.floatChannelData?[0] {
                     _ = captureRingRef.write(UnsafeBufferPointer(start: ch0, count: Int(converted.frameLength)))
+                }
+            }
+            if shouldProbe {
+                let format = pcmBuffer.format
+                let inputSummary = inputStats?.summary(rate: format.sampleRate, channels: Int(format.channelCount),
+                                                       pcm: String(format.commonFormat.rawValue)) ?? "status=unsupported_pcm"
+                let tap = "\(inputSummary),host_time=\(time.hostTime),vpio=\(voiceProcessing)"
+                let converterIn = suppliedInput ? inputSummary : "status=input_not_requested"
+                let converterOut = "\(outputSummary),\(converterStatus)"
+                Task { @MainActor [weak self, weak audioEngine] in
+                    guard let self, let audioEngine, self.engine === audioEngine else { return }
+                    if tapOnly {
+                        self.onCaptureDiagnostic?("capture.direct_tap", tap)
+                    } else {
+                        self.onCaptureDiagnostic?("capture.tap", tap)
+                        self.onCaptureDiagnostic?("capture.converter_input", converterIn)
+                        self.onCaptureDiagnostic?("capture.converter_output", converterOut)
+                    }
                 }
             }
             captureTracker.recordCaptureMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
@@ -622,7 +727,37 @@ public final class WisdLiveAudioEngine: ObservableObject {
         inputDeviceSampleRate = hwInputFormat.sampleRate
         outputDeviceSampleRate = audioEngine.outputNode.inputFormat(forBus: 0).sampleRate
         self.isVPIOActive = vpioEnabled
-        self.activeInputDeviceName = AVCaptureDevice.default(for: .audio)?.localizedName ?? "Microfone padrão"
+        let defaultID = audioProperty(AudioObjectID(kAudioObjectSystemObject),
+                                      kAudioHardwarePropertyDefaultInputDevice, initial: AudioDeviceID(0)) ?? 0
+        var device = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        if let unit = inputNode.audioUnit,
+           AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                &device, &size) != noErr { device = 0 }
+        let name = audioProperty(device, kAudioObjectPropertyName, initial: "" as CFString)
+        activeInputDeviceName = name.map { $0 as String } ?? "Dispositivo ativo não identificado"
+        let rate = audioProperty(device, kAudioDevicePropertyNominalSampleRate, initial: Double(0))
+        let alive = audioProperty(device, kAudioDevicePropertyDeviceIsAlive, initial: UInt32(0))
+        let running = audioProperty(device, kAudioDevicePropertyDeviceIsRunning, initial: UInt32(0))
+        let mute = audioProperty(device, kAudioDevicePropertyMute, initial: UInt32(0), scope: kAudioDevicePropertyScopeInput)
+        let gain = audioProperty(device, kAudioDevicePropertyVolumeScalar, initial: Float(0), scope: kAudioDevicePropertyScopeInput)
+        func value<T>(_ data: T?) -> String { data.map { String(describing: $0) } ?? "unavailable" }
+        var streamAddress = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration,
+                                                       mScope: kAudioDevicePropertyScopeInput,
+                                                       mElement: kAudioObjectPropertyElementMain)
+        var streamSize: UInt32 = 0
+        var physicalChannels: Int?
+        if AudioObjectGetPropertyDataSize(device, &streamAddress, 0, nil, &streamSize) == noErr,
+           streamSize >= MemoryLayout<AudioBufferList>.size {
+            let storage = UnsafeMutableRawPointer.allocate(byteCount: Int(streamSize), alignment: MemoryLayout<AudioBufferList>.alignment)
+            defer { storage.deallocate() }
+            if AudioObjectGetPropertyData(device, &streamAddress, 0, nil, &streamSize, storage) == noErr {
+                let list = storage.assumingMemoryBound(to: AudioBufferList.self)
+                physicalChannels = UnsafeMutableAudioBufferListPointer(list).reduce(0) { $0 + Int($1.mNumberChannels) }
+            }
+        }
+        let deviceStatus = "default_id=\(defaultID),active_id=\(device),physical_rate=\(value(rate)),physical_channels=\(value(physicalChannels)),node_rate=\(hwInputFormat.sampleRate),node_channels=\(hwInputFormat.channelCount),alive=\(value(alive)),running=\(value(running)),mute=\(value(mute)),gain=\(value(gain)),vpio=\(voiceProcessing)"
+        onCaptureDiagnostic?("capture.device", deviceStatus)
     }
 
     private func teardownEngine() {
@@ -660,6 +795,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
             return
         }
         restartAttempts += 1
+        onCaptureDiagnostic?("capture.route_changed", "attempt=\(restartAttempts)")
         try? await Task.sleep(nanoseconds: UInt64(150_000_000 * restartAttempts))
         do {
             guard isRunning, engine === changedEngine else { return }
@@ -711,6 +847,12 @@ public final class WisdLiveAudioEngine: ObservableObject {
                     self.micLevelRMS = sqrt(sq / Float(max(1, frame.count)))
                     if self.micLevelRMS > 0 { self.hasCaptureSignal = true }
                     self.capturePeakSinceProbe = max(self.capturePeakSinceProbe, self.micLevelRMS)
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - self.lastVADProbe >= 1 {
+                        self.lastVADProbe = now
+                        let stats = WisdPCMStatistics.mono(frame)
+                        self.onCaptureDiagnostic?("capture.vad_input", stats.summary(rate: 16000, channels: 1, pcm: "f32") + ",playback=\(playingNow)")
+                    }
                     let signal = self.turnDetector.processFrame(
                         frame,
                         frameDurationMs: 20,
