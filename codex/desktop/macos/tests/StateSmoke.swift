@@ -301,6 +301,9 @@ struct StateSmoke {
             endOfShortWord = vad.processFrame(silentFrame, frameDurationMs: 20, assistantIsSpeaking: false, assistantPlaybackRMS: 0, vpioEchoCancellationActive: true)
         }
         precondition(endOfShortWord == .endOfTurn(utteranceDurationMs: 80))
+        let quietSpeech = speechFrame.map { $0 * 0.10 }
+        let quietSignal = vad.processFrame(quietSpeech, frameDurationMs: 20, assistantIsSpeaking: false, assistantPlaybackRMS: 0, vpioEchoCancellationActive: true)
+        precondition({ if case .speechOngoing = quietSignal { return true }; return false }())
 
         let tracker = WisdLiveLatencyTracker()
         tracker.recordInferenceTtfaMs(120); tracker.recordInferenceTtfaMs(140); tracker.recordInferenceTtfaMs(220)

@@ -683,6 +683,8 @@ struct DesktopSettings: View {
                     settingsRow("Entrada física → PCM", value: "\(Int(liveAudio.inputDeviceSampleRate)) Hz → 16.000 Hz · \(liveAudio.captureFrames) amostras")
                     settingsRow("PCM → saída física", value: "24.000 Hz → \(Int(liveAudio.outputDeviceSampleRate)) Hz · \(liveAudio.playbackFrames) amostras renderizadas")
                     settingsRow("Processamento de voz do macOS", value: liveAudio.isVPIOActive ? "Ativo" : "Inativo")
+                    settingsRow("Turnos enviados / reconhecidos", value: "\(liveCoordinator.sentVoiceTurns) / \(liveCoordinator.recognizedVoiceTurns)")
+                    settingsRow("Blocos recebidos do motor", value: "\(liveCoordinator.receivedVoiceChunks)")
                     if let elapsed = liveCoordinator.lastEndOfSpeechToRenderMs {
                         settingsRow("Envio da fala → primeiro render", value: String(format: "%.0f ms", elapsed))
                     }

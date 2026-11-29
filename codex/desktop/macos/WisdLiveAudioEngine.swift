@@ -118,14 +118,14 @@ public enum WisdLiveTurnSignal: Equatable, Sendable {
 
 /// Real-time adaptive VAD + hesitation vs end-of-turn detector + echo-aware barge-in gate.
 public final class WisdLiveTurnDetector: @unchecked Sendable {
-    private var noiseFloorRMS: Float = 0.004
+    private var noiseFloorRMS: Float = 0.002
     private var consecutiveSpeechMs: Int = 0
     private var consecutiveSilenceMs: Int = 0
     private var utteranceSpeechMs: Int = 0
     private var inUserTurn: Bool = false
 
-    public var baseSpeechMarginMultiplier: Float = 3.2
-    public var minimumSpeechThresholdRMS: Float = 0.014
+    public var baseSpeechMarginMultiplier: Float = 2.6
+    public var minimumSpeechThresholdRMS: Float = 0.006
     public var hesitationPauseThresholdMs: Int = 340
     public var endOfTurnSilenceMs: Int = 680
 
@@ -174,7 +174,7 @@ public final class WisdLiveTurnDetector: @unchecked Sendable {
         if !looksLikeSpeech {
             if !assistantIsSpeaking && !inUserTurn {
                 // Smoothly adapt ambient noise floor when room is quiet.
-                noiseFloorRMS = noiseFloorRMS * 0.94 + min(rms, 0.03) * 0.06
+                noiseFloorRMS = noiseFloorRMS * 0.94 + min(rms, minimumSpeechThresholdRMS * 0.75) * 0.06
             }
             consecutiveSpeechMs = 0
             if inUserTurn {

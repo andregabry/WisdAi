@@ -52,6 +52,9 @@ public final class WisdLiveCoordinator: ObservableObject {
     @Published public private(set) var compatibilityReports: [WisdLiveEngineCompatibilityReport] = []
     @Published public private(set) var peakMetalMB: Double = 0
     @Published public private(set) var lastEndOfSpeechToRenderMs: Double?
+    @Published public private(set) var sentVoiceTurns = 0
+    @Published public private(set) var recognizedVoiceTurns = 0
+    @Published public private(set) var receivedVoiceChunks = 0
     @Published public private(set) var transcript: [WisdLiveTranscriptItem] = []
 
     @Published public var selectedPersonalityID: String {
@@ -100,7 +103,9 @@ public final class WisdLiveCoordinator: ObservableObject {
     private var currentTurnID: String?
     private var sessionStartTask: Task<Void, Never>?
     private var startupTimeout: Task<Void, Never>?
+    private var responseTimeout: Task<Void, Never>?
     private var synthesisFinished = false
+    private var greetedInSession = false
     private var submittedAudioAt: UInt64?
     private var resourceRecoveryTask: Task<Void, Never>?
     private var attemptedResourceRecovery = false
@@ -199,6 +204,10 @@ public final class WisdLiveCoordinator: ObservableObject {
         guard !isSessionPresented else { return }
         isSessionPresented = true
         attemptedResourceRecovery = false
+        greetedInSession = false
+        sentVoiceTurns = 0
+        recognizedVoiceTurns = 0
+        receivedVoiceChunks = 0
         lastEndOfSpeechToRenderMs = nil
         transcript.removeAll()
         voiceThreadID = workspace?.selected
@@ -309,6 +318,11 @@ public final class WisdLiveCoordinator: ObservableObject {
         startupTimeout?.cancel()
         startupTimeout = nil
         phase = .listening
+        if !greetedInSession {
+            greetedInSession = true
+            let greeting = selectedLanguage == .enUS ? "Hi. I'm listening." : "Olá. Estou ouvindo."
+            speakText(greeting, turnID: UUID().uuidString)
+        }
     }
 
     private func setupAudioCallbacks() {
@@ -336,6 +350,8 @@ public final class WisdLiveCoordinator: ObservableObject {
         audioEngine.onPlaybackStarted = { [weak self] in
             guard let self, self.isSessionActive, self.currentTurnID != nil,
                   self.phase == .processing || self.phase == .speaking else { return }
+            self.responseTimeout?.cancel()
+            self.responseTimeout = nil
             if let submitted = self.submittedAudioAt {
                 self.lastEndOfSpeechToRenderMs = Double(DispatchTime.now().uptimeNanoseconds - submitted) / 1_000_000
                 self.submittedAudioAt = nil
@@ -364,10 +380,21 @@ public final class WisdLiveCoordinator: ObservableObject {
     }
 
     private func cancelActiveGeneration() {
+        responseTimeout?.cancel()
+        responseTimeout = nil
         submittedAudioAt = nil
         guard let turnID = currentTurnID else { return }
         currentTurnID = nil
         sendWorkerJSON(["op": "cancel", "turn_id": turnID])
+    }
+
+    private func watchResponse(_ turnID: String) {
+        responseTimeout?.cancel()
+        responseTimeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(25))
+            guard !Task.isCancelled, let self, self.currentTurnID == turnID else { return }
+            self.failSession("O turno de voz não chegou ao alto-falante em 25 segundos.")
+        }
     }
 
     private func flushUtteranceToWorker() {
@@ -379,7 +406,9 @@ public final class WisdLiveCoordinator: ObservableObject {
         let turnID = UUID().uuidString
         currentTurnID = turnID
         submittedAudioAt = DispatchTime.now().uptimeNanoseconds
+        sentVoiceTurns += 1
         phase = .processing
+        watchResponse(turnID)
 
         let data = audioToSend.withUnsafeBufferPointer { Data(buffer: $0) }
         let contextSummary = voiceContextSummary()
@@ -474,6 +503,7 @@ public final class WisdLiveCoordinator: ObservableObject {
         currentTurnID = turnID
         synthesisFinished = false
         phase = .processing
+        watchResponse(turnID)
         let voice = currentVoiceIdentity
         sendWorkerJSON([
             "op": "speak_clauses",
@@ -708,6 +738,7 @@ public final class WisdLiveCoordinator: ObservableObject {
             peakMetalMB = msg["active_metal_mb"] as? Double ?? 0
         case "user_transcript":
             if let text = msg["text"] as? String, !text.isEmpty {
+                recognizedVoiceTurns += 1
                 appendTranscript(role: "Você", text: text)
             }
         case "tool_calls":
@@ -728,6 +759,7 @@ public final class WisdLiveCoordinator: ObservableObject {
                 peakMetalMB = mem
             }
             if let b64 = msg["pcm_f32_b64"] as? String, let pcmData = Data(base64Encoded: b64) {
+                receivedVoiceChunks += 1
                 let count = pcmData.count / MemoryLayout<Float>.size
                 let samples = pcmData.withUnsafeBytes { raw -> [Float] in
                     Array(raw.bindMemory(to: Float.self).prefix(count))
@@ -738,6 +770,8 @@ public final class WisdLiveCoordinator: ObservableObject {
             synthesisFinished = true
             if let mem = msg["peak_metal_mb"] as? Double { peakMetalMB = mem }
             if audioEngine.playbackRing.availableSamples == 0 && audioEngine.speakerLevelRMS == 0 && isSessionActive {
+                responseTimeout?.cancel()
+                responseTimeout = nil
                 phase = .listening
             }
         case "error":
