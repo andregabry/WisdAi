@@ -378,7 +378,7 @@ def eligible_tools(utterance: str) -> set[str]:
         allowed.add("list_agents_and_quotas")
     if words & {"issue", "issues"}:
         allowed.add("query_github_issues")
-    if "nao" in words or utterance.startswith(("como ", "por que ", "o que ")):
+    if words & {"nao", "nunca", "jamais", "nem", "evite", "exceto"} or utterance.startswith(("como ", "por que ", "o que ")):
         return allowed
     if task and words & {"cancele", "cancela", "cancelar", "interrompa"}:
         allowed.add("cancel_task")
@@ -433,7 +433,7 @@ def evaluate_intent_and_reply(
         sys_prompt = (
             f"{req.get('system_prompt', '')}\n"
             f"Contexto e últimas trocas:\n{req.get('context_summary', '')}\n"
-            "Converse no idioma solicitado. Responda diretamente, com frases prontas para falar. "
+            "Converse no idioma solicitado. Responda diretamente em até duas frases prontas para falar. "
             "Use as últimas trocas para resolver referências e correções. "
             "Se o usuário mudar de assunto, siga o assunto novo. "
             "Evite repetir a saudação, formatação Markdown e introduções genéricas."
@@ -445,7 +445,7 @@ def evaluate_intent_and_reply(
         ],
         tools=available_tools or None,
         task="chat",
-        max_new_tokens=180 if available_tools else 110,
+        max_new_tokens=180 if available_tools else 80,
         temperature=float(req.get("temperature", 0.2)),
     )
     if state.is_cancelled(turn_id):
@@ -499,6 +499,20 @@ def evaluate_intent_and_reply(
     )
 
 
+def prepare_asr_pcm(pcm: np.ndarray) -> np.ndarray:
+    """Apply bounded gain after VAD; never estimate speech confidence from level."""
+    if not np.isfinite(pcm).all():
+        pcm = np.nan_to_num(pcm, nan=0.0, posinf=0.0, neginf=0.0)
+    if not pcm.size:
+        return pcm
+    peak = float(np.max(np.abs(pcm)))
+    rms = float(np.sqrt(np.mean(np.square(pcm))))
+    if rms < 0.0001 or rms >= 0.055 or peak <= 0:
+        return pcm
+    gain = min(6.0, 0.055 / rms, 0.95 / peak)
+    return pcm * gain if gain > 1 else pcm
+
+
 def handle_request(state: LiveWorkerState, req: dict[str, Any]) -> None:
     op = req.get("op")
     if op == "ping":
@@ -538,6 +552,8 @@ def handle_request(state: LiveWorkerState, req: dict[str, Any]) -> None:
                 state.load_engine(req.get("engine", "lfm3_mlx_q4"), req.get("voice_anchor_wav"), req.get("voice_anchor_text"))
             pcm_bytes = base64.b64decode(req["pcm_f32_b64"])
             pcm = np.frombuffer(pcm_bytes, dtype=np.float32)
+            if req.get("normalize_input"):
+                pcm = prepare_asr_pcm(pcm)
             sr = int(req.get("sample_rate", 16000))
             lang_name = str(req.get("language_name", "Portuguese"))
 
@@ -556,6 +572,9 @@ def handle_request(state: LiveWorkerState, req: dict[str, Any]) -> None:
                 return
             transcript = asr_out.text.strip()
             emit({"op": "user_transcript", "turn_id": turn_id, "text": transcript, "encode_ms": encode_ms})
+
+            if req.get("transcribe_only"):
+                return
 
             if not transcript:
                 clarification = (

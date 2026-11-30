@@ -4,6 +4,7 @@ import base64
 from array import array
 import json
 import os
+import runpy
 from pathlib import Path
 import select
 import subprocess
@@ -15,6 +16,12 @@ import wave
 
 def main():
     worker_path = Path(__file__).resolve().parents[1] / "WisdAILiveRuntime" / "live_server.py"
+    sys.path.insert(0, str(worker_path.parent))
+    eligible = runpy.run_path(str(worker_path))["eligible_tools"]
+    for rejection in ("nunca inicie uma tarefa no projeto", "nao analise o projeto",
+                      "jamais interrompa a tarefa", "evite selecionar o projeto"):
+        assert not eligible(rejection) & {"dispatch_agent_task", "cancel_task", "select_project"}
+    assert "dispatch_agent_task" in eligible("pede ao codex para analisar o projeto sem alterar arquivos")
     env = {**os.environ, "HF_HUB_OFFLINE": "1"}
     with subprocess.Popen(
         [sys.argv[1], str(worker_path)],

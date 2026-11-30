@@ -375,6 +375,27 @@ struct StateSmoke {
         let projectStatus = bridge.queryActiveProjectStatus()
         precondition(projectStatus.state == .completed && projectStatus.projectName == selProjRes.projectName)
         precondition(ctxSummary.contains("WisdFin"))
+        for turnCount in [10, 25, 50, 100] {
+            ws.messages = [Message(author: "Você", text: "O codinome acordado desta conversa é Aurora.")]
+            for index in 1...turnCount {
+                ws.messages.append(Message(author: "Você", text: "Vamos falar de documentação, etapa \(index)."))
+                ws.messages.append(Message(author: "WisdAI", text: "Podemos avaliar o material."))
+                if index.isMultiple(of: 10) {
+                    ws.messages.append(Message(author: "Você", text: "Qual foi o codinome que eu disse"))
+                    ws.messages.append(Message(author: "WisdAI", text: "Era Aurora."))
+                }
+            }
+            let recall = bridge.buildSelectiveContextSummary(query: "Qual foi o codinome que eu disse?")
+            precondition(recall.contains("Aurora"))
+            let unrelated = WisdLiveCoreBridge.relevantPriorUserMessages(ws.messages, query: "Quais são os testes do servidor?")
+            precondition(unrelated.isEmpty)
+        }
+        ws.messages = [Message(author: "Você", text: "O codinome deste outro chat é Horizonte.")]
+        precondition(!bridge.buildSelectiveContextSummary(query: "Qual foi o codinome?").contains("Aurora"))
+        ws.selected = "different-project-chat"
+        ws.conversations = [Conversation(id: "different-project-chat", title: "Outro projeto", cwd: "/tmp/wisdai-not-active", agyConversationId: nil)]
+        precondition(!bridge.buildSelectiveContextSummary(query: "Qual foi o codinome?").contains("Horizonte"))
+
 
         precondition(WisdLivePersonalityProfile.jarvis.defaultVoiceID != WisdLivePersonalityProfile.ultron.defaultVoiceID)
         _ = WisdLivePersonalityProfile.allBuiltIn

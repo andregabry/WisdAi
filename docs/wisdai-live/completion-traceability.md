@@ -1,0 +1,49 @@
+# WisdAI Live — rastreabilidade da implementação
+
+| Requisito | Componente e implementação | Teste e evidência | Resultado e estado |
+| --- | --- | --- | --- |
+| Fluxo digital completo | WisdLiveAudioEngine, WisdLiveCoordinator, worker LFM3, Core Audio | `tests/run-live-coordinator-e2e.sh` injeta PCM na entrada usada pelo tap, passa pelo conversor de produção e pelo Silero. A reprodução é medida pelo render. | Não constitui medição acústica. |
+| Histórico e recuperação | WisdLiveCoreBridge.buildSelectiveContextSummary e relevantPriorUserMessages, ChatStorage | StateSmoke testa recuperação após 10, 25, 50 e 100 turnos representados e troca de chat. O teste de integração semeia um facto uma vez no ChatStorage e exige o termo recuperado na resposta. | Parcialmente implementado. Recuperação literal no chat atual, no máximo 2.000 mensagens examinadas e três trechos acrescidos ao contexto recente. Parafraseamento sem vocabulário compartilhado e reinício completo do app ainda sem prova. |
+| Precisão PT-BR | live_server.prepare_asr_pcm e reconhecimento LFM3 | 42 frases de desenvolvimento e 108 de avaliação, com três vozes sintéticas PT-BR, variações de velocidade, ruído e nível. | Parcialmente implementado. O ganho limitado melhorou o áudio baixo e as metas no conjunto limpo ainda não foram atingidas. |
+| Comandos operacionais | WisdLiveCoordinator.requestVoiceIntent e executeToolCallsFromWorker, WisdLiveCoreBridge, autorização WisdAI Core | A transcrição é separada da decisão. Mutações aguardam confirmação explícita e o alvo resolvido é apresentado antes da execução. | Implementado, aguardando validação humana. Dispatch real via Codex e Antigravity, resultado e tarefa simultânea exigem sessão autorizada. |
+| Latência | live_server.evaluate_intent_and_reply e WisdLiveCoordinator | Medição de ASR no mesmo corpus antes e depois. Telemetria de endpoint, contexto e render existente; resposta textual tem limite menor. | Parcialmente implementado. A síntese continua incremental após a decisão textual. Não há P95 acústico de 800 ms comprovado. |
+| Isolamento | WisdLiveAudioEngine, WisdLiveCoordinator.handleWorkerMessage, fila Python | Identificadores obrigatórios, validação de PCM e sequência, cancelamento e época. A fila cheia devolve estado recuperável. | Implementado e validado nas regressões digitais de base. Troca de projeto durante síntese, reinício e interrupção acústica exigem validação adicional. |
+| Memória e resistência | worker, Core ML, Core Audio e diagnósticos de pressão | Prova anterior de 628 turnos no runtime. A primeira tentativa da integração com dois LFM3 residentes sofreu pressão crítica real e recuperação. | Parcialmente implementado. A política libera cache entre operações; protege inferências ativas. Sessão de 15 minutos com agente real e prova de 60 minutos da aplicação continuam requisitos independentes do benchmark do worker. |
+| JARVIS e ULTRON | WisdLivePersonality e TTS local | Ensaios anteriores em máquina de 8 GB confirmam síntese condicionada JARVIS e caminho sem a sua referência para ULTRON. | Implementado, aguardando avaliação auditiva. |
+| Captura física e interrupção | VPIO, Silero, época da fila Core Audio e coordenador | Autoativação durante reprodução é uma hipótese para a sessão anterior. Limpeza de PCM e callbacks de render têm evidência técnica. | Implementado, aguardando validação humana de áudio completo e latência acústica. |
+| Full-duplex generativo | LFM3 MLX e avaliação anterior de alternativas | A revisão opera por turnos, com captura simultânea e síntese incremental. PersonaPlex e Moshi não tiveram aprovação PT-BR/8 GB. | Não implementado no produto. |
+| Interface | WisdLiveVoiceOrb e composer existente | Mantém controlos e estados reais de voz dentro do chat. | Implementado, aguardando validação humana nesta revisão. |
+
+## Reconhecimento sintético pareado
+
+Cada WAV de avaliação foi enviado ao mesmo LFM3 com e sem ganho. A normalização de comparação usa NFC, minúsculas, palavras Unicode e espaços únicos. A pontuação é ignorada. Números por extenso, dígitos e nomes são comparados literalmente. Por exemplo, «quinze» e «15» são contados como diferentes. WER e CER são calculados sobre a soma de edições de cada grupo e não são diretamente comparáveis com o ensaio anterior de cinco frases.
+
+| Conjunto | N | WER original → ganho | CER original → ganho | Exatas original → ganho |
+| --- | ---: | ---: | ---: | ---: |
+| Avaliação total | 108 | 46,16% → 32,20% | 28,44% → 17,17% | 18 → 18 |
+| Limpo | 72 | 30,66% → 30,66% | 14,83% → 14,83% | 16 → 16 |
+| Voz atenuada | 18 | 101,79% → 26,34% | 76,19% → 16,26% | 1 → 1 |
+| Ruído | 18 | 43,93% → 43,93% | 27,11% → 27,11% | 1 → 1 |
+
+WER pode passar de 100% quando ocorrem muitas inserções. As perdas de negação na avaliação total passaram de dez para nove pela deteção de termos, o que não mede toda a semântica. A latência P50/P95/P99 do reconhecimento no worker passou de 519/761/805 ms para 520/722/779 ms na mesma metodologia. Não contém tempo acústico, Silero ou render.
+
+No subconjunto pareado de 24 exemplos, Whisper Tiny MLX de 4 bits teve WER 172,82%, P95 de 319 ms e pico Metal de 256,3 MiB em execução isolada. O LFM3 com ganho teve WER de 33,01% e P95 de 547 ms nos mesmos exemplos. Tiny foi mais rápido, com precisão inferior. O macOS reportou que o reconhecedor nativo pt-BR não tinha suporte local disponível nesta máquina. O reconhecedor de produção permanece LFM3. [Implementação Whisper em MLX](https://github.com/ml-explore/mlx-examples/tree/main/whisper)
+
+## Primeira execução de resistência da aplicação
+
+O caminho digital completo, com render Core Audio e histórico real no ChatStorage de teste, passou no ensaio curto e nos marcos de dez e 25 turnos gerados. A prova longa inicial reprovou no marco de 50. As três perguntas anteriores com a palavra «codinome» podiam deixar o facto original fora da seleção por recência. A revisão de recuperação passou a excluir perguntas dos registos factuais antigos. O ensaio foi reexecutado com o mesmo critério de aprovação.
+
+Na primeira execução, antes da correção de recuperação, 55 turnos medidos no coordenador produziram os seguintes valores. O início de «desde o último quadro de voz» é o quadro classificado pelo VAD na entrada digital, não um relógio acústico.
+
+| Medida | P50 | P95 | P99 |
+| --- | ---: | ---: | ---: |
+| Envio ao ASR | 334 ms | 492 ms | 824 ms |
+| Envio ao render | 1.453 ms | 1.680 ms | 2.412 ms |
+| Último quadro de voz ao render | 2.331 ms | 2.567 ms | 3.291 ms |
+| Recuperação do contexto | 1,88 ms | 2,47 ms | 2,61 ms |
+
+Amostras de recursos nessa execução mostraram Swift RSS de 34 a 50 MiB, Python RSS de 47 a 246 MiB, MLX ativo de 1.580,75 a 1.580,86 MiB e swap usado de 1.691 a 1.731 MiB. As contabilizações de RSS e Metal não são aditivas. Cinco ciclos offline de criação, leitura, arquivo, restauração e exclusão de chats do backend passaram em paralelo com o pipeline. O ensaio offline não executou inferência de agente externo.
+
+## Resultado após corrigir a recuperação
+
+A segunda execução aprovou recuperação nos marcos de 10, 25, 50 e 100 trocas, com 312 mensagens no último marco. Passou por 240 trocas e 1.335 segundos ativos antes da interrupção. O log do macOS registou fecho da tampa às 08:03:37 e suspensão de manutenção das 08:03:51 às 08:11:48. O timeout do aplicativo disparou às 08:11:48. Os watchdogs de arranque e resposta e o relógio do teste passaram a excluir tempo de suspensão. A execução subsequente deve comprovar a duração completa.

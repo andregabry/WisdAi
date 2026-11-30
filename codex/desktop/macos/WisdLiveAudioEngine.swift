@@ -518,6 +518,12 @@ public final class WisdLiveAudioEngine: ObservableObject {
     public private(set) var inputDeviceSampleRate: Double = 0
     public private(set) var outputDeviceSampleRate: Double = 0
 
+    #if WISDAI_DIGITAL_TEST
+    var usesFixtureInput = false
+    private(set) var fixtureInputFormat: AVAudioFormat?
+    private(set) var feedFixturePCM: ((AVAudioPCMBuffer, AVAudioTime) -> Void)?
+    #endif
+
     private var engine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
     private var neuralVAD: WisdSileroVAD?
@@ -776,7 +782,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
         var mappedChannel = 0
         var candidateChannel: Int?
         var candidateWindows = 0
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwInputFormat) { [weak self, weak audioEngine] pcmBuffer, time in
+        let processInput: AVAudioNodeTapBlock = { [weak self, weak audioEngine] pcmBuffer, time in
             let t0 = CFAbsoluteTimeGetCurrent()
             let shouldProbe = t0 - lastProbe >= 1
             if shouldProbe { lastProbe = t0 }
@@ -851,6 +857,20 @@ public final class WisdLiveAudioEngine: ObservableObject {
             captureTracker.recordCaptureMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
         }
 
+        #if WISDAI_DIGITAL_TEST
+        if usesFixtureInput {
+            fixtureInputFormat = hwInputFormat
+            feedFixturePCM = processInput
+            // Keep the native VPIO input bus active without sending physical input to the fixture.
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwInputFormat) { _, _ in }
+            if ProcessInfo.processInfo.environment["WISDAI_TEST_MINUTES"] != nil { mainMixer.outputVolume = 0 }
+        } else {
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwInputFormat, block: processInput)
+        }
+        #else
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwInputFormat, block: processInput)
+        #endif
+
         self.engine = audioEngine
         self.sourceNode = srcNode
         audioEngine.prepare()
@@ -895,6 +915,10 @@ public final class WisdLiveAudioEngine: ObservableObject {
     private func teardownEngine() {
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
+            #if WISDAI_DIGITAL_TEST
+            feedFixturePCM = nil
+            fixtureInputFormat = nil
+            #endif
             engine.stop()
             engine.reset()
         }

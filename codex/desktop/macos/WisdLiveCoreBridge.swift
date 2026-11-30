@@ -164,7 +164,7 @@ public final class WisdLiveCoreBridge {
 
     /// Retrieves strictly bounded relevant context (project + active tasks + last 6 messages)
     /// without loading full SQLite chat history or all repositories into model RAM.
-    public func buildSelectiveContextSummary(maxMessages: Int = 6) -> String {
+    public func buildSelectiveContextSummary(maxMessages: Int = 6, query: String = "") -> String {
         var lines: [String] = []
         let resolved = workspace.resolvedProjectContext
         if resolved.hasValidWorkspaceDirectory, let cwd = resolved.absoluteDirectoryPath {
@@ -184,8 +184,10 @@ public final class WisdLiveCoreBridge {
             lines.append("Agente padrão ativo: \(acc.provider.displayName) (\(acc.name)) | Modelo: \(workspace.modelName())")
         }
 
-        let running = workspace.executionEventBus.snapshotsByConversation.values.filter {
-            $0.status == "running" || $0.status == "queued" || $0.status == "waiting_approval"
+        let running = workspace.executionEventBus.snapshotsByConversation.values.filter { task in
+            let inCurrentScope = task.conversationID == workspace.selected
+                || (resolved.absoluteDirectoryPath != nil && task.workingDirectory == resolved.absoluteDirectoryPath)
+            return inCurrentScope && ["running", "queued", "waiting_approval"].contains(task.status)
         }
         if !running.isEmpty {
             let desc = running.prefix(5).map {
@@ -198,17 +200,51 @@ public final class WisdLiveCoreBridge {
             lines.append("Aprovações pendentes: \(workspace.pendingApprovals.count) aguardando confirmação do usuário.")
         }
 
-        let recent = workspace.messages
-            .filter { $0.kind == .text && ["Você", "WisdAI", "Sistema", "JARVIS", "ULTRON"].contains($0.author) }
-            .suffix(maxMessages)
-            .map { msg -> String in
-                let snippet = String(msg.text.replacingOccurrences(of: "\n", with: " ").prefix(140))
-                return "[\(msg.author)]: \(snippet)"
-            }
-        if !recent.isEmpty {
-            lines.append("Últimas trocas:\n" + recent.joined(separator: "\n"))
+        if let selected = workspace.selected,
+           let chat = workspace.conversations.first(where: { $0.id == selected }),
+           let projectPath = resolved.absoluteDirectoryPath,
+           !chat.cwd.isEmpty,
+           URL(fileURLWithPath: chat.cwd).standardizedFileURL.path != URL(fileURLWithPath: projectPath).standardizedFileURL.path {
+            return lines.joined(separator: "\n")
         }
+
+        let messages = workspace.messages.filter {
+            $0.kind == .text && ["Você", "WisdAI", "Sistema", "JARVIS", "ULTRON"].contains($0.author)
+        }
+        func snippet(_ msg: Message) -> String {
+            let text = msg.text.replacingOccurrences(of: "\n", with: " ").prefix(140)
+            return "[\(msg.author)]: \(text)"
+        }
+        let recent = messages.suffix(maxMessages).map(snippet)
+        if !recent.isEmpty { lines.append("Últimas trocas:\n" + recent.joined(separator: "\n")) }
+        let recalled = Self.relevantPriorUserMessages(Array(messages.dropLast(maxMessages)), query: query)
+        if !recalled.isEmpty { lines.append("Registos anteriores relevantes deste chat:\n" + recalled.map(snippet).joined(separator: "\n")) }
         return lines.joined(separator: "\n")
+    }
+
+    static func relevantPriorUserMessages(_ messages: [Message], query: String) -> [Message] {
+        let stopWords: Set<String> = ["qual", "quais", "quando", "como", "onde", "disse", "falei", "lembra",
+                                      "antes", "sobre", "para", "voce", "preciso", "quero", "tinha", "mesmo"]
+        func terms(_ value: String) -> Set<String> {
+            Set(value.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "pt_BR"))
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                .map(String.init).filter { $0.count >= 4 && !stopWords.contains($0) })
+        }
+        let requested = terms(query)
+        guard !requested.isEmpty else { return [] }
+        // ponytail: bounded literal retrieval from the open chat. Add indexed or semantic retrieval when paraphrase or longer-history cases justify it.
+        return messages.suffix(2_000).enumerated().compactMap { index, message -> (Message, Int, Int)? in
+            guard message.author == "Você" else { return nil }
+            let text = String(message.text.prefix(500)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let folded = text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "pt_BR"))
+            // Repeated recall questions are not facts and otherwise outrank the original answer by recency.
+            let questionPrefixes = ["qual ", "quais ", "quem ", "onde ", "quando ", "como ", "quanto ",
+                                    "voce lembra ", "voce se lembra ", "me lembra ", "lembra "]
+            guard !text.hasSuffix("?"), !questionPrefixes.contains(where: folded.hasPrefix) else { return nil }
+            let score = requested.intersection(terms(text)).count
+            return score > 0 ? (message, score, index) : nil
+        }.sorted { $0.1 == $1.1 ? $0.2 > $1.2 : $0.1 > $1.1 }
+         .prefix(3).map { $0.0 }
     }
 
     public func listProjectsSummary() -> WisdLiveCoreToolResult {
@@ -233,6 +269,13 @@ public final class WisdLiveCoreBridge {
             agentName: nil,
             details: names
         )
+    }
+
+    func registeredProjectName(matching query: String) -> String? {
+        let projects = workspace.localDataRef?.projects ?? []
+        guard let matched = WisdLiveSecurityPolicy.fuzzyMatchProject(query: query, in: projects),
+              projects.filter({ $0.name.caseInsensitiveCompare(matched.name) == .orderedSame }).count == 1 else { return nil }
+        return matched.name
     }
 
     public func selectProject(query: String) -> WisdLiveCoreToolResult {

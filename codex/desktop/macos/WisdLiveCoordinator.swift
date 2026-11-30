@@ -199,6 +199,8 @@ public final class WisdLiveCoordinator: ObservableObject {
     private var utterancePCMBuffer: [Float] = []
     private var currentTurnID: String?
     private var currentGenerationID: String?
+    private var generationProjectPath: String?
+    private var pendingVoiceAction: (call: [String: Any], projectPath: String?, expires: ContinuousClock.Instant)?
     private var nextAudioChunkIndex = 0
     private var acceptsAudioChunks = false
     private var acceptedToolCalls = false
@@ -213,6 +215,7 @@ public final class WisdLiveCoordinator: ObservableObject {
     private var resourceRecoveryTask: Task<Void, Never>?
     private var attemptedResourceRecovery = false
     private var voiceThreadID: String?
+    private var voiceThreadProjectPath: String?
     private var eventBusHooked = false
 
     private static let personalityDefaultsKey = "wisdai.live.personalityID"
@@ -309,6 +312,7 @@ public final class WisdLiveCoordinator: ObservableObject {
         pipelineSessionID = UUID()
         pipelineEvents.removeAll()
         pendingTaskAnnouncements.removeAll()
+        pendingVoiceAction = nil
         lastVoicedAt = nil
         lastVoicedSample = 0
         audioEngine.onCaptureDiagnostic = { [weak self] step, detail in self?.recordPipeline(step, result: detail) }
@@ -327,6 +331,7 @@ public final class WisdLiveCoordinator: ObservableObject {
         lastEndOfSpeechToRenderMs = nil
         transcript.removeAll()
         voiceThreadID = workspace?.selected
+        voiceThreadProjectPath = workspace?.project?.path
         sessionStartTask = Task { await startLiveSession() }
     }
 
@@ -338,6 +343,7 @@ public final class WisdLiveCoordinator: ObservableObject {
         resourceRecoveryTask?.cancel()
         resourceRecoveryTask = nil
         voiceThreadID = nil
+        voiceThreadProjectPath = nil
         transcript.removeAll()
         stopLiveSession()
     }
@@ -399,6 +405,7 @@ public final class WisdLiveCoordinator: ObservableObject {
         lastVoicedSample = 0
         lastVoicedAt = nil
         pendingTaskAnnouncements.removeAll()
+        pendingVoiceAction = nil
         isSessionActive = false
         phase = .idle
     }
@@ -419,7 +426,7 @@ public final class WisdLiveCoordinator: ObservableObject {
     private func watchStartup() {
         startupTimeout?.cancel()
         startupTimeout = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(45))
+            try? await Task.sleep(for: .seconds(45), clock: SuspendingClock())
             guard !Task.isCancelled, let self else { return }
             switch self.phase {
             case .loadingEngine:
@@ -504,6 +511,12 @@ public final class WisdLiveCoordinator: ObservableObject {
             guard let self, self.isSessionActive, let turnID = self.currentTurnID,
                   self.enqueuedPlaybackTurnID == turnID,
                   self.phase == .processing || self.phase == .speaking else { return }
+            if self.workspace?.project?.path != self.generationProjectPath || self.workspace?.selected != self.voiceThreadID {
+                self.cancelActiveGeneration()
+                self.synchronizeVoiceThread()
+                self.phase = .listening
+                return
+            }
             self.responseTimeout?.cancel()
             self.responseTimeout = nil
             if turnID != self.renderedTurnID {
@@ -568,6 +581,7 @@ public final class WisdLiveCoordinator: ObservableObject {
         audioEngine.discardPendingPlayback()
         currentTurnID = nil
         currentGenerationID = nil
+        generationProjectPath = nil
         acceptsAudioChunks = false
         sendWorkerJSON(["op": "cancel", "turn_id": turnID])
     }
@@ -575,7 +589,7 @@ public final class WisdLiveCoordinator: ObservableObject {
     private func watchResponse(_ turnID: String) {
         responseTimeout?.cancel()
         responseTimeout = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(25))
+            try? await Task.sleep(for: .seconds(25), clock: SuspendingClock())
             guard !Task.isCancelled, let self, self.currentTurnID == turnID else { return }
             self.failSession("O turno de voz não chegou ao alto-falante em 25 segundos.")
         }
@@ -607,11 +621,7 @@ public final class WisdLiveCoordinator: ObservableObject {
         watchResponse(turnID)
 
         let data = audioToSend.withUnsafeBufferPointer { Data(buffer: $0) }
-        let contextStart = DispatchTime.now().uptimeNanoseconds
-        let contextSummary = voiceContextSummary()
-        let contextMs = Double(DispatchTime.now().uptimeNanoseconds - contextStart) / 1_000_000
-        recordPipeline("turn.prepared", result: String(format: "context_ms=%.3f,trimmed_tail_samples=%d", contextMs, tailDiscarded))
-        let voice = currentVoiceIdentity
+        recordPipeline("turn.prepared", result: "trimmed_tail_samples=\(tailDiscarded)")
         sendWorkerJSON([
             "op": "process_audio_turn",
             "turn_id": turnID,
@@ -619,12 +629,33 @@ public final class WisdLiveCoordinator: ObservableObject {
             "sample_rate": 16000,
             "pcm_f32_b64": data.base64EncodedString(),
             "language_name": selectedLanguage.engineLanguageName,
-            "personality_id": selectedPersonalityID,
+            "transcribe_only": true,
+            "normalize_input": true,
+        ])
+    }
+
+    private func requestVoiceIntent(_ text: String, turnID: String) {
+        let pending = pendingVoiceAction
+        pendingVoiceAction = nil
+        let normalized = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "pt_BR"))
+            .split(whereSeparator: { !$0.isLetter }).joined(separator: " ")
+        if normalized == "confirmo a acao" {
+            if let pending, ContinuousClock.now < pending.expires, workspace?.project?.path == pending.projectPath {
+                Task { await executeToolCallsFromWorker([pending.call], turnID: turnID, confirmed: true) }
+            } else {
+                speakText("Não há uma ação pendente. Pode repetir o pedido?", turnID: turnID)
+            }
+            return
+        }
+        let contextStart = DispatchTime.now().uptimeNanoseconds
+        let context = voiceContextSummary(query: text)
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - contextStart) / 1_000_000
+        recordPipeline("turn.context", result: String(format: "context_ms=%.3f,bytes=%d", elapsed, context.utf8.count))
+        sendWorkerJSON([
+            "op": "process_text_turn", "turn_id": turnID, "engine": selectedEngine.rawValue,
+            "text": text, "language_name": selectedLanguage.engineLanguageName,
             "system_prompt": currentPersonality.systemInstructions(for: selectedLanguage),
-            "context_summary": contextSummary,
-            "temperature": currentPersonality.generationParameters.temperature,
-            "voice_anchor_wav": resolveRepoOrBundleFile(voice.canonicalAnchorRelativePath) ?? "",
-            "voice_anchor_text": voice.canonicalAnchorTranscript,
+            "context_summary": context, "temperature": currentPersonality.generationParameters.temperature,
         ])
     }
 
@@ -647,7 +678,7 @@ public final class WisdLiveCoordinator: ObservableObject {
                 "language_name": selectedLanguage.engineLanguageName,
                 "personality_id": selectedPersonalityID,
                 "system_prompt": currentPersonality.systemInstructions(for: selectedLanguage),
-                "context_summary": voiceContextSummary(),
+                "context_summary": voiceContextSummary(query: text),
                 "temperature": currentPersonality.generationParameters.temperature,
                 "voice_anchor_wav": resolveRepoOrBundleFile(voice.canonicalAnchorRelativePath) ?? "",
                 "voice_anchor_text": voice.canonicalAnchorTranscript,
@@ -871,14 +902,17 @@ public final class WisdLiveCoordinator: ObservableObject {
 
     private func synchronizeVoiceThread() {
         let selected = workspace?.selected
-        guard selected != voiceThreadID else { return }
+        let projectPath = workspace?.project?.path
+        guard selected != voiceThreadID || projectPath != voiceThreadProjectPath else { return }
         voiceThreadID = selected
+        voiceThreadProjectPath = projectPath
+        pendingVoiceAction = nil
         transcript.removeAll()
         pendingTaskAnnouncements.removeAll()
     }
 
-    private func voiceContextSummary() -> String {
-        let core = coreBridge?.buildSelectiveContextSummary() ?? ""
+    private func voiceContextSummary(query: String = "") -> String {
+        let core = coreBridge?.buildSelectiveContextSummary(query: query) ?? ""
         guard !privacyPolicy.persistTranscripts || voiceThreadID == nil || workspace?.temporaryChat == true else {
             return core
         }
@@ -964,6 +998,7 @@ public final class WisdLiveCoordinator: ObservableObject {
         if let op = obj["op"] as? String, ["process_audio_turn", "process_text_turn", "speak_clauses"].contains(op) {
             let generation = UUID().uuidString
             currentGenerationID = generation
+            generationProjectPath = workspace?.project?.path
             nextAudioChunkIndex = 0
             acceptsAudioChunks = op == "speak_clauses"
             acceptedToolCalls = false
@@ -1024,12 +1059,18 @@ public final class WisdLiveCoordinator: ObservableObject {
     private func handleWorkerMessage(_ msg: [String: Any]) {
         guard let op = msg["op"] as? String else { return }
         if op == "cancelled" { return }
+        let turnEvents: Set<String> = ["user_transcript", "assistant_text", "audio_chunk", "turn_done",
+                                       "intent_complete", "tool_calls", "turn_rejected"]
+        if turnEvents.contains(op), (msg["turn_id"] as? String)?.isEmpty != false {
+            recordPipeline("worker.invalid_event", result: op)
+            return
+        }
         if let turnID = msg["turn_id"] as? String {
             guard turnID == currentTurnID,
                   msg["session_id"] as? String == pipelineSessionID.uuidString,
                   msg["conversation_id"] as? String == (voiceThreadID ?? pipelineSessionID.uuidString),
                   msg["generation_id"] as? String == currentGenerationID else { return }
-            if workspace?.selected != voiceThreadID {
+            if workspace?.selected != voiceThreadID || workspace?.project?.path != generationProjectPath {
                 cancelActiveGeneration()
                 synchronizeVoiceThread()
                 phase = .listening
@@ -1053,9 +1094,15 @@ public final class WisdLiveCoordinator: ObservableObject {
                 recognizedVoiceTurns += 1
                 let ms = submittedAudioAt.map { Double(DispatchTime.now().uptimeNanoseconds - $0) / 1_000_000 }
                 recordPipeline("asr.completed", result: ms.map { String(format: "submit_to_asr_ms=%.0f", $0) } ?? "ok")
+                if let turnID = msg["turn_id"] as? String {
+                    requestVoiceIntent(text, turnID: turnID)
+                }
                 appendTranscript(role: "Você", text: text)
             } else {
                 recordPipeline("asr.empty", result: "no_text")
+                if let turnID = msg["turn_id"] as? String {
+                    speakText(selectedLanguage == .ptBR ? "Não consegui entender. Pode repetir?" : "I couldn't understand. Could you repeat that?", turnID: turnID)
+                }
             }
         case "tool_calls":
             guard !acceptedToolCalls, let turnID = msg["turn_id"] as? String else { return }
@@ -1082,6 +1129,7 @@ public final class WisdLiveCoordinator: ObservableObject {
             recordPipeline("turn.resources", result: worker + ",app_rss_mib=\(appRSS),worker_rss_mib=\(workerRSS),swap_used_mib=\(swap),active_core_tasks=\(workspace?.activeTasks.count ?? 0),capture_samples=\(audioEngine.captureRing.availableSamples),playback_samples=\(audioEngine.playbackRing.availableSamples),events=\(pipelineEvents.count),announcements=\(pendingTaskAnnouncements.count),compressed_mib=\(hardwareSnapshot.compressedMemoryMB),pressure=\(hardwareSnapshot.memoryPressureLevel)")
         case "turn_rejected":
             recordPipeline("turn.rejected", result: "worker_busy")
+            statusBanner = "O motor de voz está ocupado. Pode repetir o pedido?"
             cancelActiveGeneration()
             phase = .listening
         case "audio_chunk":
@@ -1094,6 +1142,14 @@ public final class WisdLiveCoordinator: ObservableObject {
                 phase = .listening
                 return
             }
+            guard let b64 = msg["pcm_f32_b64"] as? String, let pcmData = Data(base64Encoded: b64),
+                  !pcmData.isEmpty, pcmData.count.isMultiple(of: MemoryLayout<Float>.size),
+                  msg["sample_rate"] as? Int == 24_000 else {
+                recordPipeline("playback.invalid_pcm")
+                cancelActiveGeneration()
+                phase = .listening
+                return
+            }
             nextAudioChunkIndex += 1
             if let ttfa = msg["first_audio_ms"] as? Double, ttfa > 0, (msg["chunk_index"] as? Int) == 0 {
                 audioEngine.latencyTracker.recordInferenceTtfaMs(ttfa)
@@ -1101,7 +1157,7 @@ public final class WisdLiveCoordinator: ObservableObject {
             if let mem = msg["peak_metal_mb"] as? Double {
                 peakMetalMB = mem
             }
-            if let b64 = msg["pcm_f32_b64"] as? String, let pcmData = Data(base64Encoded: b64) {
+            do {
                 receivedVoiceChunks += 1
                 let count = pcmData.count / MemoryLayout<Float>.size
                 let samples = pcmData.withUnsafeBytes { raw -> [Float] in
@@ -1137,8 +1193,55 @@ public final class WisdLiveCoordinator: ObservableObject {
         }
     }
 
-    private func executeToolCallsFromWorker(_ calls: [[String: Any]], turnID: String) async {
+    private func executeToolCallsFromWorker(_ calls: [[String: Any]], turnID: String, confirmed: Bool = false) async {
         guard let bridge = coreBridge, currentTurnID == turnID else { return }
+        let mutations: Set<String> = ["dispatch_agent_task", "select_project", "cancel_task"]
+        if !confirmed, let call = calls.first(where: { ($0["name"] as? String).map(mutations.contains) == true }) {
+            guard calls.count == 1 else {
+                speakText("Peça uma ação de cada vez para eu confirmar o que deve ser feito.", turnID: turnID)
+                return
+            }
+            var args = call["arguments"] as? [String: Any] ?? [:]
+            if let requested = args["project_name"] as? String, !requested.isEmpty {
+                guard let canonical = bridge.registeredProjectName(matching: requested) else {
+                    speakText("Não consegui confirmar o projeto. Qual é o nome cadastrado?", turnID: turnID)
+                    return
+                }
+                args["project_name"] = canonical
+            }
+            let preview: String
+            switch call["name"] as? String {
+            case "dispatch_agent_task":
+                let project = args["project_name"] as? String ?? bridge.queryActiveProjectStatus().projectName ?? "projeto ativo"
+                let instruction = args["instruction"] as? String ?? ""
+                let requestedAgent = args["agent_provider"] as? String
+                let provider = WisdLiveSecurityPolicy.resolveAgentProvider(from: requestedAgent)
+                if let requestedAgent, !requestedAgent.isEmpty, provider == nil {
+                    speakText("Qual agente devo usar para esse pedido?", turnID: turnID)
+                    return
+                }
+                let agent = provider?.displayName ?? "agente padrão"
+                preview = "Enviar ao \(agent), no projeto \(project), o pedido: \(instruction)."
+            case "select_project":
+                preview = "Selecionar o projeto \(args["project_name"] as? String ?? "sem nome")."
+            default:
+                preview = "Cancelar a tarefa ativa."
+            }
+            guard preview.count <= 420 else {
+                speakText("O pedido é longo demais para confirmar por voz. Envie-o pelo chat.", turnID: turnID)
+                return
+            }
+            var bound = call
+            bound["arguments"] = args
+            pendingVoiceAction = (bound, workspace?.project?.path, ContinuousClock.now + .seconds(90))
+            recordPipeline("tool.confirmation_requested")
+            appendTranscript(role: "Sistema", text: "(preview) Para confirmar, diga «confirmo a ação».")
+            let cue = privacyPolicy.persistTranscripts
+                ? " Confirme apenas se o pedido estiver correto. A frase de confirmação está no chat."
+                : " Se estiver correto, junte a palavra confirmo às duas palavras seguintes: a ação."
+            speakText(preview + cue, turnID: turnID)
+            return
+        }
         phase = .executingTask
         var replies: [String] = []
         var lastState: WisdLiveTaskLifecycleState = .received
