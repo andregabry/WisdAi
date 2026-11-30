@@ -47,3 +47,9 @@ Amostras de recursos nessa execução mostraram Swift RSS de 34 a 50 MiB, Python
 ## Resultado após corrigir a recuperação
 
 A segunda execução aprovou recuperação nos marcos de 10, 25, 50 e 100 trocas, com 312 mensagens no último marco. Passou por 240 trocas e 1.335 segundos ativos antes da interrupção. O log do macOS registou fecho da tampa às 08:03:37 e suspensão de manutenção das 08:03:51 às 08:11:48. O timeout do aplicativo disparou às 08:11:48. Os watchdogs de arranque e resposta e o relógio do teste passaram a excluir tempo de suspensão. A execução subsequente deve comprovar a duração completa.
+
+## Estado da entrega
+
+As regressões StateSmoke, RecoverySmoke, Silero e worker passaram. As tentativas posteriores da suíte completa receberam PCM do worker na saudação, mas o Core Audio não reportou render. O teste de render independente do coordenador falhou também depois de o LFM3 concluir a síntese. O sistema reportava a tampa fechada. Isso confirma a falha na saída compartilhada e não determina sozinho a causa exata da ausência de render.
+
+O binário de produção foi compilado e passou na verificação de assinatura local. A aplicação instalada permanece em `3f95c1e`. O instalador desta revisão aguarda a repetição do render e da resistência da aplicação. Para reproduzir a prova longa com a tampa aberta e sem suspensão por inatividade: `caffeinate -i env WISDAI_TEST_MINUTES=60 codex/desktop/macos/tests/run-live-coordinator-e2e.sh`.
