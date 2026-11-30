@@ -8,12 +8,13 @@ deterministic barge-in cancellation, real memory accounting, and zero orphan soc
 from __future__ import annotations
 
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from queue import Empty, Full, Queue
 
 import base64
 import json
 import os
 import re
+import resource
 import sys
 import threading
 import time
@@ -114,10 +115,13 @@ WISDAI_TOOLS_SCHEMA = [
 
 PROTOCOL_OUTPUT = sys.stdout
 PROTOCOL_OUTPUT_LOCK = threading.Lock()
+REQUEST_SCOPE = threading.local()
+SCOPE_FIELDS = ("session_id", "conversation_id", "generation_id")
 
 
 def emit(payload: dict[str, Any]) -> None:
-    line = json.dumps(payload, ensure_ascii=False) + "\n"
+    scope = getattr(REQUEST_SCOPE, "fields", {})
+    line = json.dumps({**scope, **payload}, ensure_ascii=False) + "\n"
     with PROTOCOL_OUTPUT_LOCK:
         PROTOCOL_OUTPUT.write(line)
         PROTOCOL_OUTPUT.flush()
@@ -149,6 +153,31 @@ class LiveWorkerState:
         self.stopping = threading.Event()
         self.cancel_lock = threading.Lock()
         self.inference_lock = threading.Lock()
+        self.normal_cache_limit = min(512, max(128, os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // (32 * 1024**2))) * 1024**2
+        self.cache_limit = self.normal_cache_limit
+        mx.set_cache_limit(self.cache_limit)
+
+    def apply_pressure(self, warning: bool) -> None:
+        limit = 64 * 1024**2 if warning else self.normal_cache_limit
+        if limit != self.cache_limit:
+            self.cache_limit = limit
+            mx.set_cache_limit(limit)
+            if warning:
+                mx.clear_cache()
+
+    def report_resources(self, req: dict[str, Any], phase: str, pending: int) -> None:
+        if not req.get("telemetry"):
+            return
+        emit({
+            "op": "resources", "turn_id": req.get("turn_id"), "phase": phase,
+            "active_mib": round(mx.get_active_memory() / 1024**2, 2),
+            "cache_mib": round(mx.get_cache_memory() / 1024**2, 2),
+            "cache_limit_mib": self.cache_limit // 1024**2,
+            "peak_mib": round(mx.get_peak_memory() / 1024**2, 2),
+            "worker_peak_rss_mib": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024**2, 2),
+            "context_bytes": len(str(req.get("context_summary", "")).encode()),
+            "encoded_pcm_bytes": len(req.get("pcm_f32_b64", "")), "pending": pending,
+        })
 
     def set_cancelled(self, turn_id: str) -> None:
         with self.cancel_lock:
@@ -585,15 +614,34 @@ def main() -> None:
     sys.stdout = sys.stderr
     state = LiveWorkerState()
     emit({"op": "ready", "pid": os.getpid()})
+    pending = Queue(maxsize=3)
+    pressure = threading.Event()
     shutdown_requested = False
 
-    def run_req(req: dict[str, Any]) -> None:
-        try:
-            handle_request(state, req)
-        except Exception as exc:
-            emit({"op": "error", "turn_id": req.get("turn_id"), "error": str(exc)})
+    def consume() -> None:
+        while not state.stopping.is_set():
+            state.apply_pressure(pressure.is_set())
+            try:
+                req = pending.get(timeout=0.25)
+            except Empty:
+                continue
+            REQUEST_SCOPE.fields = {k: req[k] for k in SCOPE_FIELDS if k in req}
+            turn_id = req.get("turn_id")
+            try:
+                if turn_id and state.is_cancelled(str(turn_id)):
+                    emit({"op": "turn_done", "turn_id": turn_id, "cancelled": True})
+                    continue
+                state.report_resources(req, "before", pending.qsize())
+                handle_request(state, req)
+                state.report_resources(req, "after", pending.qsize())
+            except Exception as exc:
+                emit({"op": "error", "turn_id": turn_id, "error": str(exc)})
+            finally:
+                REQUEST_SCOPE.fields = {}
+                pending.task_done()
 
-    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wisdai-live")
+    worker = threading.Thread(target=consume, name="wisdai-live", daemon=True)
+    worker.start()
     try:
         for raw_line in sys.stdin:
             line = raw_line.strip()
@@ -605,18 +653,27 @@ def main() -> None:
                 emit({"op": "error", "error": f"JSON inválido: {exc}"})
                 continue
             op = req.get("op")
+            scope = {k: req[k] for k in SCOPE_FIELDS if k in req}
             if op == "cancel":
                 turn_id = str(req.get("turn_id", ""))
                 state.set_cancelled(turn_id)
-                emit({"op": "cancelled", "turn_id": turn_id})
+                emit({**scope, "op": "cancelled", "turn_id": turn_id})
+            elif op == "memory_pressure":
+                if req.get("warning"):
+                    pressure.set()
+                else:
+                    pressure.clear()
             elif op == "shutdown":
                 shutdown_requested = True
                 break
             else:
-                executor.submit(run_req, req)
+                try:
+                    pending.put_nowait(req)
+                except Full:
+                    emit({**scope, "op": "turn_rejected", "turn_id": req.get("turn_id"), "reason": "queue_full"})
     finally:
         state.stopping.set()
-        executor.shutdown(wait=True, cancel_futures=True)
+        worker.join()
         state.unload()
     if shutdown_requested:
         emit({"op": "bye"})

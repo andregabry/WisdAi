@@ -142,6 +142,33 @@ def main():
             assert reference["op"] == "assistant_text" and "aurora" in reference["text"].lower(), reference
             assert receive()["has_tools"] is False
 
+            # Cancel a real stream after receiving its first chunk and change chats.
+            stale = {"session_id": "session-test", "conversation_id": "chat-one", "generation_id": "old-generation"}
+            fresh = {"session_id": "session-test", "conversation_id": "chat-two", "generation_id": "new-generation"}
+            send("speak_clauses", turn_id="interrupted", clauses=["Vamos revisar as tarefas do projeto."] * 8, **stale)
+            first = receive()
+            assert first["op"] == "audio_chunk" and first["generation_id"] == stale["generation_id"]
+            send("cancel", turn_id="interrupted", **stale)
+            send("speak_clauses", turn_id="replacement", clauses=["Podemos continuar."], **fresh)
+            next_index = 0
+            cancelled_old = False
+            while True:
+                event = receive()
+                if event["turn_id"] == "interrupted":
+                    assert all(event[key] == value for key, value in stale.items())
+                    if event["op"] == "turn_done":
+                        assert event["cancelled"]
+                        cancelled_old = True
+                    continue
+                assert event["turn_id"] == "replacement"
+                assert all(event[key] == value for key, value in fresh.items())
+                assert cancelled_old
+                if event["op"] == "turn_done":
+                    assert next_index > 0 and not event["cancelled"]
+                    break
+                assert event["op"] == "audio_chunk" and event["chunk_index"] == next_index
+                next_index += 1
+
             send("shutdown")
             assert receive()["op"] == "bye"
             assert worker.wait(timeout=10) == 0

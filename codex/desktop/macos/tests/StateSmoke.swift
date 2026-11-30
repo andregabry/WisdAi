@@ -281,6 +281,19 @@ struct StateSmoke {
         writeSamples.withUnsafeBufferPointer { _ = pcmRing.write($0) } // wraps around 1024 capacity cleanly
         precondition(pcmRing.availableSamples == 950)
 
+        let turnoverRing = WisdLivePCMBuffer(capacity: 1024)
+        let cancelled = [Float](repeating: 0.25, count: 60)
+        let replacement = [Float](repeating: 0.75, count: 60)
+        cancelled.withUnsafeBufferPointer { _ = turnoverRing.write($0) }
+        var rendered = [Float](repeating: 0, count: 32)
+        rendered.withUnsafeMutableBufferPointer { _ = turnoverRing.read(into: $0) }
+        precondition(turnoverRing.renderedSnapshot().belongsToCurrentEpoch)
+        turnoverRing.clear()
+        precondition(!turnoverRing.renderedSnapshot().belongsToCurrentEpoch)
+        replacement.withUnsafeBufferPointer { _ = turnoverRing.write($0) }
+        rendered.withUnsafeMutableBufferPointer { _ = turnoverRing.read(into: $0) }
+        precondition(rendered.allSatisfy { $0 == 0.75 } && turnoverRing.renderedSnapshot().belongsToCurrentEpoch)
+
         let discreteLayout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 7)!
         let vpioFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channelLayout: discreteLayout)
         let liveFormat = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!

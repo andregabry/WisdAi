@@ -11,6 +11,9 @@ public final class WisdLivePCMBuffer: @unchecked Sendable {
     private var readIndex: Int = 0
     private var writeIndex: Int = 0
     private var count: Int = 0
+    private var epoch: UInt64 = 0
+    private var renderedEpoch: UInt64 = 0
+    private var renderedSamples = 0
     private var lock = os_unfair_lock_s()
 
     public let capacity: Int
@@ -78,6 +81,10 @@ public final class WisdLivePCMBuffer: @unchecked Sendable {
         }
         readIndex = (readIndex + readable) % capacity
         count -= readable
+        if readable > 0 {
+            renderedEpoch = epoch
+            renderedSamples += readable
+        }
         return readable
     }
 
@@ -101,8 +108,15 @@ public final class WisdLivePCMBuffer: @unchecked Sendable {
         return out
     }
 
+    func renderedSnapshot() -> (samples: Int, belongsToCurrentEpoch: Bool) {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return (renderedSamples, renderedEpoch == epoch)
+    }
+
     public func clear() {
         os_unfair_lock_lock(&lock)
+        epoch &+= 1
         readIndex = 0
         writeIndex = 0
         count = 0
@@ -500,6 +514,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
     public private(set) var hasCaptureSignal = false
     private var capturePeakSinceProbe: Float = 0
     public private(set) var playbackFrames = 0
+    private var playbackFrameBaseline = 0
     public private(set) var inputDeviceSampleRate: Double = 0
     public private(set) var outputDeviceSampleRate: Double = 0
 
@@ -515,7 +530,6 @@ public final class WisdLiveAudioEngine: ObservableObject {
     private var isAssistantPlaying: Bool { currentPlaybackRMSBox.load() > 0 || playbackRing.availableSamples > 0 }
     private var wasAssistantPlaying = false
     private let currentPlaybackRMSBox = WisdLiveAtomicFloat()
-    private let renderedFramesBox = WisdLiveAtomicFloat()
     private let nativeCapturePeak = WisdLiveAtomicFloat()
 
     public init() {}
@@ -543,14 +557,18 @@ public final class WisdLiveAudioEngine: ObservableObject {
         latencyTracker.recordPlaybackMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
     }
 
-    /// Aborts speaker output immediately on user barge-in and records real cancellation latency in ms.
-    @discardableResult
-    public func abortPlaybackForBargeIn() -> Double {
-        let t0 = CFAbsoluteTimeGetCurrent()
+    func discardPendingPlayback() {
         playbackRing.clear()
         currentPlaybackRMSBox.store(0)
         speakerLevelRMS = 0
         wasAssistantPlaying = false
+    }
+
+    /// Aborts speaker output immediately on user barge-in and records real cancellation latency in ms.
+    @discardableResult
+    public func abortPlaybackForBargeIn() -> Double {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        discardPendingPlayback()
         let elapsedMs = max(0.05, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
         latencyTracker.recordBargeInMs(elapsedMs)
         latencyMetrics = latencyTracker.snapshot()
@@ -584,7 +602,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
             hasCaptureSignal = false
             capturePeakSinceProbe = 0
             playbackFrames = 0
-            renderedFramesBox.store(0)
+            playbackFrameBaseline = playbackRing.renderedSnapshot().samples
             restartAttempts = 0
             if voiceProcessing == nil, let url = Bundle.main.url(forResource: "SileroV6", withExtension: "mlmodelc") {
                 neuralVAD = try? WisdSileroVAD(contentsOf: url)
@@ -731,7 +749,6 @@ public final class WisdLiveAudioEngine: ObservableObject {
         let playbackRingRef = playbackRing
         let captureTracker = latencyTracker
         let playbackRMSBox = currentPlaybackRMSBox
-        let renderedFrames = renderedFramesBox
         let nativePeak = nativeCapturePeak
 
         // Real-time Source Node pulling cleanly from playbackRing at 24 kHz mono (zero locks/allocs that block capture!)
@@ -741,7 +758,7 @@ public final class WisdLiveAudioEngine: ObservableObject {
             let count = Int(frameCount)
             let ptr = mData.bindMemory(to: Float.self, capacity: count)
             let outBuf = UnsafeMutableBufferPointer(start: ptr, count: count)
-            renderedFrames.add(Float(playbackRingRef.read(into: outBuf)))
+            _ = playbackRingRef.read(into: outBuf)
             var sq: Float = 0
             for i in 0..<count { sq += ptr[i] * ptr[i] }
             let rms = count > 0 ? sqrt(sq / Float(count)) : 0
@@ -937,8 +954,9 @@ public final class WisdLiveAudioEngine: ObservableObject {
 
                 let playingNow = self.isAssistantPlaying
                 let playbackRMS = self.currentPlaybackRMSBox.load()
-                let rendered = Int(self.renderedFramesBox.load())
-                if rendered > self.playbackFrames && self.playbackEnabled {
+                let snapshot = self.playbackRing.renderedSnapshot()
+                let rendered = snapshot.samples - self.playbackFrameBaseline
+                if rendered > self.playbackFrames && snapshot.belongsToCurrentEpoch && self.playbackEnabled {
                     self.onPlaybackStarted?()
                 }
                 self.playbackFrames = rendered

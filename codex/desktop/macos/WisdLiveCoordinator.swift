@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import OSLog
 
@@ -68,6 +69,7 @@ public final class WisdLiveCoordinator: ObservableObject {
     private var probedPlainInput = false
     private var discardedCaptureFrames = 0
     private var renderedTurnID: String?
+    private var enqueuedPlaybackTurnID: String?
     private let pipelineClock = ISO8601DateFormatter()
     private let pipelineLogger = Logger(subsystem: "local.wisdai.desktop", category: "LivePipeline")
 
@@ -196,6 +198,12 @@ public final class WisdLiveCoordinator: ObservableObject {
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var utterancePCMBuffer: [Float] = []
     private var currentTurnID: String?
+    private var currentGenerationID: String?
+    private var nextAudioChunkIndex = 0
+    private var acceptsAudioChunks = false
+    private var acceptedToolCalls = false
+    private var workerConnectionID = UUID()
+    private var sentMemoryWarning = false
     private var sessionStartTask: Task<Void, Never>?
     private var startupTimeout: Task<Void, Never>?
     private var responseTimeout: Task<Void, Never>?
@@ -493,12 +501,13 @@ public final class WisdLiveCoordinator: ObservableObject {
             }
         }
         audioEngine.onPlaybackStarted = { [weak self] in
-            guard let self, self.isSessionActive, self.currentTurnID != nil,
+            guard let self, self.isSessionActive, let turnID = self.currentTurnID,
+                  self.enqueuedPlaybackTurnID == turnID,
                   self.phase == .processing || self.phase == .speaking else { return }
             self.responseTimeout?.cancel()
             self.responseTimeout = nil
-            if self.currentTurnID != self.renderedTurnID {
-                self.renderedTurnID = self.currentTurnID
+            if turnID != self.renderedTurnID {
+                self.renderedTurnID = turnID
                 self.recordPipeline("playback.core_audio_render")
             }
             if let submitted = self.submittedAudioAt {
@@ -554,8 +563,12 @@ public final class WisdLiveCoordinator: ObservableObject {
         responseTimeout = nil
         submittedAudioAt = nil
         renderedUtteranceEndedAt = nil
+        enqueuedPlaybackTurnID = nil
         guard let turnID = currentTurnID else { return }
+        audioEngine.discardPendingPlayback()
         currentTurnID = nil
+        currentGenerationID = nil
+        acceptsAudioChunks = false
         sendWorkerJSON(["op": "cancel", "turn_id": turnID])
     }
 
@@ -772,6 +785,7 @@ public final class WisdLiveCoordinator: ObservableObject {
                 try? await Task.sleep(for: .seconds(2))
                 guard !Task.isCancelled, let self, self.isSessionActive else { break }
                 self.refreshHardwareAndCompatibility()
+                self.updateWorkerCachePolicy()
                 self.markListeningWhenReady()
                 self.deliverPendingTaskAnnouncement()
                 levelSamples += 1
@@ -812,6 +826,7 @@ public final class WisdLiveCoordinator: ObservableObject {
     }
 
     private func pauseForResources(_ reason: String) {
+        recordPipeline("session.resource_pause", result: "pressure=\(hardwareSnapshot.memoryPressureLevel),thermal=\(hardwareSnapshot.thermalLabel),cache_warning_sent=\(sentMemoryWarning)")
         stopLiveSession()
         statusBanner = reason
         guard isSessionPresented, !attemptedResourceRecovery else {
@@ -892,6 +907,8 @@ public final class WisdLiveCoordinator: ObservableObject {
         proc.standardInput = stdinPipe
         proc.standardOutput = stdoutPipe
         proc.standardError = FileHandle.nullDevice
+        workerConnectionID = UUID()
+        sentMemoryWarning = false
         proc.terminationHandler = { [weak self] child in
             Task { @MainActor [weak self] in
                 guard let self, self.workerProcess === child else { return }
@@ -910,6 +927,7 @@ public final class WisdLiveCoordinator: ObservableObject {
     }
 
     private func stopWorkerProcess() {
+        workerConnectionID = UUID()
         stdoutTask?.cancel()
         stdoutTask = nil
         if let workerProcess, workerProcess.isRunning {
@@ -920,7 +938,17 @@ public final class WisdLiveCoordinator: ObservableObject {
         stdinHandle = nil
     }
 
+    private func updateWorkerCachePolicy() {
+        let level = hardwareSnapshot.memoryPressureLevel
+        let warns = level == "Moderada" || level == "Crítica"
+        guard warns != sentMemoryWarning else { return }
+        sentMemoryWarning = warns
+        sendWorkerJSON(["op": "memory_pressure", "warning": warns])
+        recordPipeline("memory.cache_policy", result: warns ? "reduced" : "normal")
+    }
+
     private func sendLoadCommand() {
+        updateWorkerCachePolicy()
         let voice = currentVoiceIdentity
         sendWorkerJSON([
             "op": "load",
@@ -931,8 +959,20 @@ public final class WisdLiveCoordinator: ObservableObject {
     }
 
     private func sendWorkerJSON(_ obj: [String: Any]) {
-        guard let stdinHandle,
-              let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
+        guard let stdinHandle else { return }
+        var request = obj
+        if let op = obj["op"] as? String, ["process_audio_turn", "process_text_turn", "speak_clauses"].contains(op) {
+            let generation = UUID().uuidString
+            currentGenerationID = generation
+            nextAudioChunkIndex = 0
+            acceptsAudioChunks = op == "speak_clauses"
+            acceptedToolCalls = false
+            request["session_id"] = pipelineSessionID.uuidString
+            request["conversation_id"] = voiceThreadID ?? pipelineSessionID.uuidString
+            request["generation_id"] = generation
+            request["telemetry"] = true
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: request) else { return }
         var line = data
         line.append(0x0A)
         do {
@@ -946,6 +986,7 @@ public final class WisdLiveCoordinator: ObservableObject {
     }
 
     private func listenWorkerStdout(_ handle: FileHandle) {
+        let connection = workerConnectionID
         stdoutTask = Task.detached(priority: .userInitiated) { [weak self] in
             var buffer = Data()
             while !Task.isCancelled {
@@ -958,8 +999,8 @@ public final class WisdLiveCoordinator: ObservableObject {
                     if let json = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] {
                         if Task.isCancelled { return }
                         await MainActor.run { [weak self] in
-                            guard !Task.isCancelled else { return }
-                            self?.handleWorkerMessage(json)
+                            guard !Task.isCancelled, let self, self.workerConnectionID == connection else { return }
+                            self.handleWorkerMessage(json)
                         }
                     }
                 }
@@ -967,9 +1008,34 @@ public final class WisdLiveCoordinator: ObservableObject {
         }
     }
 
+    private func usedSwapMiB() -> UInt64? {
+        var usage = xsw_usage()
+        var size = MemoryLayout<xsw_usage>.size
+        return sysctlbyname("vm.swapusage", &usage, &size, nil, 0) == 0 ? usage.xsu_used / 1024 / 1024 : nil
+    }
+
+    private func residentBytes(pid: pid_t) -> UInt64? {
+        var info = proc_taskinfo()
+        let size = Int32(MemoryLayout<proc_taskinfo>.size)
+        let received = withUnsafeMutablePointer(to: &info) { proc_pidinfo(pid, PROC_PIDTASKINFO, 0, $0, size) }
+        return received == size ? info.pti_resident_size : nil
+    }
+
     private func handleWorkerMessage(_ msg: [String: Any]) {
         guard let op = msg["op"] as? String else { return }
-        if let turnID = msg["turn_id"] as? String, turnID != currentTurnID { return }
+        if op == "cancelled" { return }
+        if let turnID = msg["turn_id"] as? String {
+            guard turnID == currentTurnID,
+                  msg["session_id"] as? String == pipelineSessionID.uuidString,
+                  msg["conversation_id"] as? String == (voiceThreadID ?? pipelineSessionID.uuidString),
+                  msg["generation_id"] as? String == currentGenerationID else { return }
+            if workspace?.selected != voiceThreadID {
+                cancelActiveGeneration()
+                synchronizeVoiceThread()
+                phase = .listening
+                return
+            }
+        }
         switch op {
         case "ready":
             recordPipeline("worker.ndjson_ready")
@@ -992,7 +1058,8 @@ public final class WisdLiveCoordinator: ObservableObject {
                 recordPipeline("asr.empty", result: "no_text")
             }
         case "tool_calls":
-            guard let turnID = msg["turn_id"] as? String else { return }
+            guard !acceptedToolCalls, let turnID = msg["turn_id"] as? String else { return }
+            acceptedToolCalls = true
             let calls = msg["calls"] as? [[String: Any]] ?? []
             Task { await executeToolCallsFromWorker(calls, turnID: turnID) }
         case "intent_complete":
@@ -1005,8 +1072,29 @@ public final class WisdLiveCoordinator: ObservableObject {
             recordPipeline("response.generated")
             appendTranscript(role: currentPersonality.name, text: text)
             speakText(text, turnID: turnID)
+        case "resources":
+            let fields = ["phase", "active_mib", "cache_mib", "peak_mib", "worker_peak_rss_mib",
+                          "cache_limit_mib", "context_bytes", "encoded_pcm_bytes", "pending"]
+            let worker = fields.compactMap { key in msg[key].map { "\(key)=\($0)" } }.joined(separator: ",")
+            let swap = usedSwapMiB().map(String.init) ?? "unavailable"
+            let appRSS = residentBytes(pid: getpid()).map { String($0 / 1024 / 1024) } ?? "unavailable"
+            let workerRSS = workerProcess.flatMap { residentBytes(pid: $0.processIdentifier) }.map { String($0 / 1024 / 1024) } ?? "unavailable"
+            recordPipeline("turn.resources", result: worker + ",app_rss_mib=\(appRSS),worker_rss_mib=\(workerRSS),swap_used_mib=\(swap),active_core_tasks=\(workspace?.activeTasks.count ?? 0),capture_samples=\(audioEngine.captureRing.availableSamples),playback_samples=\(audioEngine.playbackRing.availableSamples),events=\(pipelineEvents.count),announcements=\(pendingTaskAnnouncements.count),compressed_mib=\(hardwareSnapshot.compressedMemoryMB),pressure=\(hardwareSnapshot.memoryPressureLevel)")
+        case "turn_rejected":
+            recordPipeline("turn.rejected", result: "worker_busy")
+            cancelActiveGeneration()
+            phase = .listening
         case "audio_chunk":
-            guard msg["turn_id"] is String else { return }
+            guard acceptsAudioChunks, let turnID = msg["turn_id"] as? String,
+                  let index = msg["chunk_index"] as? Int, index >= nextAudioChunkIndex else { return }
+            guard index == nextAudioChunkIndex else {
+                recordPipeline("playback.chunk_gap", result: "expected=\(nextAudioChunkIndex),received=\(index)")
+                cancelActiveGeneration()
+                statusBanner = "A resposta de voz foi interrompida. Pode repetir o pedido?"
+                phase = .listening
+                return
+            }
+            nextAudioChunkIndex += 1
             if let ttfa = msg["first_audio_ms"] as? Double, ttfa > 0, (msg["chunk_index"] as? Int) == 0 {
                 audioEngine.latencyTracker.recordInferenceTtfaMs(ttfa)
             }
@@ -1022,12 +1110,14 @@ public final class WisdLiveCoordinator: ObservableObject {
                 if (msg["chunk_index"] as? Int) == 0 {
                     recordPipeline("worker.pcm_received", result: "samples=\(samples.count)")
                 }
+                if audioEngine.playbackEnabled, !samples.isEmpty { enqueuedPlaybackTurnID = turnID }
                 audioEngine.enqueuePlayback24k(samples)
                 if (msg["chunk_index"] as? Int) == 0 {
                     recordPipeline("playback.enqueued", result: audioEngine.playbackEnabled ? "ok" : "muted")
                 }
             }
         case "turn_done":
+            acceptsAudioChunks = false
             synthesisFinished = true
             if let mem = msg["peak_metal_mb"] as? Double { peakMetalMB = mem }
             if audioEngine.playbackRing.availableSamples == 0 && audioEngine.speakerLevelRMS == 0 && isSessionActive {
