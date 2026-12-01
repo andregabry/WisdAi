@@ -242,7 +242,7 @@ public final class WisdLiveCoordinator: ObservableObject {
 
         let savedEngineRaw = UserDefaults.standard.string(forKey: Self.engineDefaultsKey)
         self.selectedEngine = savedEngineRaw.flatMap(WisdLiveEngineKind.init(rawValue:))
-            ?? WisdLiveHardwareInspector.recommendedDefaultEngine(for: initialLang.rawValue, snapshot: initialHardware)
+            ?? WisdLiveHardwareInspector.recommendedDefaultEngine(for: WisdLiveLanguage.ptBR.rawValue, snapshot: initialHardware)
 
         if let data = UserDefaults.standard.data(forKey: Self.privacyDefaultsKey),
            let decoded = try? JSONDecoder().decode(WisdLivePrivacyPolicy.self, from: data) {
