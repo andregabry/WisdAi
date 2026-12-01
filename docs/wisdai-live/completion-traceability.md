@@ -53,3 +53,20 @@ A segunda execução aprovou recuperação nos marcos de 10, 25, 50 e 100 trocas
 As regressões StateSmoke, RecoverySmoke, Silero e worker passaram. As tentativas posteriores da suíte completa receberam PCM do worker na saudação, mas o Core Audio não reportou render. O teste de render independente do coordenador falhou também depois de o LFM3 concluir a síntese. O sistema reportava a tampa fechada. Isso confirma a falha na saída compartilhada e não determina sozinho a causa exata da ausência de render.
 
 O binário de produção foi compilado e passou na verificação de assinatura local. A aplicação instalada permanece em `3f95c1e`. O instalador desta revisão aguarda a repetição do render e da resistência da aplicação. Para reproduzir a prova longa com a tampa aberta e sem suspensão por inatividade: `caffeinate -i env WISDAI_TEST_MINUTES=60 codex/desktop/macos/tests/run-live-coordinator-e2e.sh`.
+
+## 1 de dezembro — saída recuperada e comparação local
+
+Com a tampa aberta e os alto-falantes internos a 48 kHz, o teste de render independente completou dois turnos (620 e 862 ms do envio ao primeiro render). O teste do coordenador passou com recuperação após reinício do worker e troca de chat. A revisão `5e97701` foi instalada e teve a assinatura verificada.
+
+Os modelos Whisper foram executados separadamente, offline, via MLX sobre as mesmas 108 formas de onda de referência. Os modelos Whisper receberam o PCM original. O LFM3 recebeu o ganho de produção depois da segmentação simulada. A coluna de latência mede somente o reconhecimento. As colunas de memória medem o processo isolado, sem adicionar RSS ao contador de Metal.
+
+| Reconhecedor | WER total | WER limpo | WER atenuado | WER com ruído | CER total | Exatas | Negações perdidas | P50/P95/P99 ms | MLX ativo/pico MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| LFM3 com ganho | 32,20% | 30,66% | 26,34% | 43,93% | 17,17% | 18/108 | 9 | 520/722/779 | — |
+| Whisper Base 8 bits | 61,19% | 71,93% | 37,95% | 46,73% | 30,40% | 8/108 | 15 | 107/150/437 | 99,6/472,3 |
+| Whisper Small 4 bits | 44,84% | 23,93% | 28,57% | 137,38% | 23,52% | 15/108 | 8 | 277/321/403 | 194,6/982,4 |
+| Whisper Medium 4 bits | 19,16% | 15,27% | 17,41% | 35,05% | 10,99% | 25/108 | 3 | 760/833/865 | 491,4/1.144,0 |
+
+O alinhamento por palavra do LFM3 somou 266 substituições, 65 omissões e 59 inserções. No Medium foram 126, 65 e 41. Em verificações por presença de termos conhecidos, LFM3 e Medium preservaram respetivamente 50/115 e 59/115 entidades, 7/11 e 8/11 datas e 30/49 e 39/49 ocorrências numéricas. Esta contagem permite dígitos equivalentes, verifica presença literal e não mede papéis semânticos. A vantagem do Medium em precisão ainda inclui latência e memória adicionais. Nenhum modelo Whisper foi instalado no WisdAI.
+
+O SpeechTranscriber do macOS 27.0.1 reportou português brasileiro instalado localmente e transcreveu a frase de prova. O reconhecedor legado SFSpeechRecognizer não tinha suporte local pt-BR na verificação anterior. whisper.cpp não estava instalado. A implementação oficial oferece Metal e Core ML no Apple Silicon e modelos multilíngues, com licença MIT. [Apple SpeechTranscriber](https://developer.apple.com/documentation/speech/speechtranscriber) · [whisper.cpp](https://github.com/ggml-org/whisper.cpp) · [OpenAI Whisper](https://github.com/openai/whisper)

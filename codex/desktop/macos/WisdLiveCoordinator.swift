@@ -200,7 +200,8 @@ public final class WisdLiveCoordinator: ObservableObject {
     private var currentTurnID: String?
     private var currentGenerationID: String?
     private var generationProjectPath: String?
-    private var pendingVoiceAction: (call: [String: Any], projectPath: String?, expires: ContinuousClock.Instant)?
+    private var pendingVoiceAction: (call: [String: Any], conversationID: String?,
+                                     projectPath: String?, expires: ContinuousClock.Instant)?
     private var nextAudioChunkIndex = 0
     private var acceptsAudioChunks = false
     private var acceptedToolCalls = false
@@ -637,13 +638,16 @@ public final class WisdLiveCoordinator: ObservableObject {
     private func requestVoiceIntent(_ text: String, turnID: String) {
         let pending = pendingVoiceAction
         pendingVoiceAction = nil
-        let normalized = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "pt_BR"))
-            .split(whereSeparator: { !$0.isLetter }).joined(separator: " ")
-        if normalized == "confirmo a acao" {
-            if let pending, ContinuousClock.now < pending.expires, workspace?.project?.path == pending.projectPath {
+        if let decision = WisdLiveSecurityPolicy.spokenConfirmationDecision(text) {
+            if !decision {
+                speakText("A confirmação foi cancelada.", turnID: turnID)
+            } else if let pending, ContinuousClock.now < pending.expires,
+                      workspace?.selected == pending.conversationID,
+                      workspace?.project?.path == pending.projectPath {
+                recordPipeline("tool.voice_confirmed")
                 Task { await executeToolCallsFromWorker([pending.call], turnID: turnID, confirmed: true) }
             } else {
-                speakText("Não há uma ação pendente. Pode repetir o pedido?", turnID: turnID)
+                speakText("Não há uma ação pendente neste chat e projeto. Pode repetir o pedido?", turnID: turnID)
             }
             return
         }
@@ -1099,6 +1103,7 @@ public final class WisdLiveCoordinator: ObservableObject {
                 }
                 appendTranscript(role: "Você", text: text)
             } else {
+                pendingVoiceAction = nil
                 recordPipeline("asr.empty", result: "no_text")
                 if let turnID = msg["turn_id"] as? String {
                     speakText(selectedLanguage == .ptBR ? "Não consegui entender. Pode repetir?" : "I couldn't understand. Could you repeat that?", turnID: turnID)
@@ -1233,7 +1238,7 @@ public final class WisdLiveCoordinator: ObservableObject {
             }
             var bound = call
             bound["arguments"] = args
-            pendingVoiceAction = (bound, workspace?.project?.path, ContinuousClock.now + .seconds(90))
+            pendingVoiceAction = (bound, workspace?.selected, workspace?.project?.path, ContinuousClock.now + .seconds(90))
             recordPipeline("tool.confirmation_requested")
             appendTranscript(role: "Sistema", text: "(preview) Para confirmar, diga «confirmo a ação».")
             let cue = privacyPolicy.persistTranscripts

@@ -4,6 +4,7 @@ from array import array
 import base64
 import importlib.util
 import json
+import math
 from pathlib import Path
 import random
 import subprocess
@@ -74,7 +75,7 @@ def fixture(text, voice, rate, variant, path, seed):
     return base64.b64encode(pcm.tobytes()).decode()
 
 
-def run(python, split):
+def run(python, split, matched_quiet=False):
     development = corpus(DEVELOPMENT)
     evaluation = [text for text in corpus(EVALUATION) if text not in development]
     evaluation += ["O acesso é somente de leitura. Você entendeu?", "Não apague o ficheiro de configuração.",
@@ -98,25 +99,34 @@ def run(python, split):
         receive("loaded")
         for index, reference in enumerate(cases):
             variant = ("clean", "clean", "clean", "clean", "quiet", "noise")[(index // len(voices)) % 6]
-            pcm = fixture(reference, voices[index % 3], (155, 190, 225)[(index // 3) % 3],
-                          variant, Path(tmp), index)
-            for normalize_input in (False, True):
-                send("process_audio_turn", turn_id=str(index), sample_rate=16000, language_name="Portuguese",
-                     pcm_f32_b64=pcm, transcribe_only=True, normalize_input=normalize_input)
-                result = receive("user_transcript")
-                expected, actual = (endurance.normalized(text) for text in (reference, result["text"]))
-                negations = {"nao", "não", "nunca", "jamais", "nem"}
-                print(json.dumps(dict(split=split, normalize_input=normalize_input, variant=variant, voice=voices[index % 3],
-                                      reference=reference, transcript=result["text"], ms=result["encode_ms"],
-                                      words=len(expected.split()), chars=len(expected),
-                                      word_edits=endurance.edits(expected.split(), actual.split()),
-                                      char_edits=endurance.edits(expected, actual),
-                                      negation_loss=bool(set(expected.split()) & negations) and
-                                      not bool(set(actual.split()) & negations)), ensure_ascii=False), flush=True)
+            if matched_quiet and variant != "quiet":
+                continue
+            conditions = ("clean", "quiet") if matched_quiet else (variant,)
+            for condition in conditions:
+                pcm = fixture(reference, voices[index % 3], (155, 190, 225)[(index // 3) % 3],
+                              condition, Path(tmp), index)
+                for normalize_input in (False, True):
+                    send("process_audio_turn", turn_id=str(index), sample_rate=16000, language_name="Portuguese",
+                         pcm_f32_b64=pcm, transcribe_only=True, normalize_input=normalize_input)
+                    result = receive("user_transcript")
+                    waveforms = array("f")
+                    waveforms.frombytes(base64.b64decode(pcm))
+                    peak = max(map(abs, waveforms), default=0.0)
+                    rms = math.sqrt(sum(x * x for x in waveforms) / max(1, len(waveforms)))
+                    expected, actual = (endurance.normalized(text) for text in (reference, result["text"]))
+                    negations = {"nao", "não", "nunca", "jamais", "nem"}
+                    print(json.dumps(dict(split=split, normalize_input=normalize_input, variant=condition, voice=voices[index % 3],
+                                          reference=reference, transcript=result["text"], ms=result["encode_ms"],
+                                          rms=rms, peak=peak, clipped=sum(abs(x) >= 1 for x in waveforms),
+                                          words=len(expected.split()), chars=len(expected),
+                                          word_edits=endurance.edits(expected.split(), actual.split()),
+                                          char_edits=endurance.edits(expected, actual),
+                                          negation_loss=bool(set(expected.split()) & negations) and
+                                          not bool(set(actual.split()) & negations)), ensure_ascii=False), flush=True)
         send("shutdown")
         receive("bye")
         assert worker.wait() == 0
 
 
 if __name__ == "__main__":
-    run(sys.argv[1], sys.argv[2])
+    run(sys.argv[1], sys.argv[2], "--matched-quiet" in sys.argv[3:])

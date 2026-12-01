@@ -61,6 +61,16 @@ public enum WisdLiveSecurityPolicy {
         "| sh",
     ]
 
+    static func spokenConfirmationDecision(_ text: String) -> Bool? {
+        let terms = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "pt_BR"))
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator: " ")
+        switch terms {
+        case "confirmo a acao", "i confirm the action": return true
+        case "nao confirmo", "cancelo a acao", "cancelar a acao", "cancel the action": return false
+        default: return nil
+        }
+    }
+
     public static func sanitizeExternalToolInstruction(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
