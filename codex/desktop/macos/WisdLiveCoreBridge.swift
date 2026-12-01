@@ -1,5 +1,112 @@
 import Foundation
 
+@MainActor
+enum WisdLivePublicSources {
+    static let enabledKey = "wisdai.live.publicSources"
+    static let weatherTermsKey = "wisdai.live.metTermsAccepted"
+    private static var weatherCache: (url: URL, until: Date, object: [String: Any])?
+    static let coordinatesKey = "wisdai.live.weatherCoordinates"
+
+    struct Answer {
+        let speech: String
+        let source: URL?
+    }
+
+    static func coordinates(_ text: String) -> (Double, Double)? {
+        let parts = text.split(whereSeparator: { $0.isWhitespace || $0 == ";" })
+        guard parts.count == 2, let latitude = Double(parts[0]), let longitude = Double(parts[1]),
+              (-90...90).contains(latitude), (-180...180).contains(longitude) else { return nil }
+        return (latitude, longitude)
+    }
+
+    static func lookup(_ name: String, arguments: [String: Any]) async -> Answer {
+        func reply(_ text: String) -> Answer { Answer(speech: text, source: nil) }
+        guard UserDefaults.standard.bool(forKey: enabledKey) else {
+            return reply("As fontes públicas estão desativadas nos ajustes do WisdAI Live.")
+        }
+        let weather = name == "weather_forecast"
+        var parts = URLComponents()
+        parts.scheme = "https"
+        if weather {
+            guard UserDefaults.standard.bool(forKey: weatherTermsKey) else {
+                return reply("Leia e aceite os termos da fonte meteorológica nos ajustes do Live.")
+            }
+            guard let (latitude, longitude) = coordinates(UserDefaults.standard.string(forKey: coordinatesKey) ?? "") else {
+                return reply("Informe nos ajustes do Live as coordenadas da região para a previsão.")
+            }
+            parts.host = "api.met.no"
+            parts.path = "/weatherapi/locationforecast/2.0/compact"
+            parts.queryItems = [("lat", latitude), ("lon", longitude)].map {
+                URLQueryItem(name: $0.0, value: String(format: "%.4f", locale: Locale(identifier: "en_US_POSIX"), $0.1))
+            }
+        } else {
+            guard let query = arguments["query"] as? String, (2...220).contains(query.count) else {
+                return reply("O que você quer pesquisar na Wikipédia?")
+            }
+            parts.host = "pt.wikipedia.org"
+            parts.path = "/w/rest.php/v1/search/page"
+            parts.queryItems = [URLQueryItem(name: "q", value: query), URLQueryItem(name: "limit", value: "3")]
+        }
+        guard let url = parts.url else { return reply("Não consegui montar a consulta.") }
+        var request = URLRequest(url: url, timeoutInterval: 8)
+        request.setValue("WisdAI-Live/1.0 (https://github.com/andregabry/WisdAi)", forHTTPHeaderField: "User-Agent")
+        do {
+            let object: [String: Any]
+            if weather, let cached = weatherCache, cached.url == url, cached.until > Date() {
+                object = cached.object
+            } else {
+                let (data, response) = try await URLSession.shared.data(for: request)
+                guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                      http.url?.host == url.host,
+                      let payload = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    return reply("A fonte não respondeu à consulta.")
+                }
+                object = payload
+                if weather {
+                    let formatter = DateFormatter()
+                    formatter.locale = Locale(identifier: "en_US_POSIX")
+                    formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+                    let expires = http.value(forHTTPHeaderField: "Expires").flatMap(formatter.date(from:))
+                    let until = max(expires ?? .distantPast, Date().addingTimeInterval(3 * 3600))
+                    weatherCache = (url, until, object)
+                }
+            }
+            if weather {
+                guard let properties = object["properties"] as? [String: Any],
+                      let readings = properties["timeseries"] as? [[String: Any]] else {
+                    return reply("A fonte não retornou uma previsão utilizável.")
+                }
+                let calendar = Calendar.current
+                let tomorrow = arguments["tomorrow"] as? Bool == true
+                let now = Date()
+                let day = calendar.date(byAdding: .day, value: tomorrow ? 1 : 0, to: now) ?? now
+                let iso = ISO8601DateFormatter()
+                let temperatures = readings.compactMap { reading -> Double? in
+                    guard let stamp = reading["time"] as? String, let time = iso.date(from: stamp),
+                          time >= now, calendar.isDate(time, inSameDayAs: day),
+                          let data = reading["data"] as? [String: Any], let instant = data["instant"] as? [String: Any],
+                          let details = instant["details"] as? [String: Any] else { return nil }
+                    return details["air_temperature"] as? Double
+                }
+                guard let low = temperatures.min(), let high = temperatures.max() else {
+                    return reply("A fonte não retornou temperaturas para o período solicitado.")
+                }
+                let period = tomorrow ? "amanhã" : "o restante de hoje"
+                return Answer(speech: "Segundo o Instituto Meteorológico da Noruega, na região configurada, a previsão para \(period) varia de \(Int(low.rounded())) a \(Int(high.rounded())) graus Celsius, no horário deste Mac.",
+                              source: URL(string: "https://api.met.no/weatherapi/locationforecast/2.0/documentation"))
+            }
+            guard let page = (object["pages"] as? [[String: Any]])?.first,
+                  let title = page["title"] as? String, let key = page["key"] as? String else {
+                return reply("Não encontrei um artigo correspondente na Wikipédia em português.")
+            }
+            let source = URL(string: "https://pt.wikipedia.org")?.appendingPathComponent("wiki").appendingPathComponent(key)
+            return Answer(speech: "Encontrei na Wikipédia em português o artigo \(title.prefix(160)). O link está no chat se o histórico de voz estiver ativado.", source: source)
+        } catch {
+            return reply("Não consegui acessar a fonte. Tente novamente mais tarde.")
+        }
+    }
+}
+
 /// Explicit truthful lifecycle states required for asynchronous agentic voice execution.
 public enum WisdLiveTaskLifecycleState: String, Codable, CaseIterable, Sendable {
     case received = "Solicitação recebida"
@@ -84,26 +191,21 @@ public enum WisdLiveSecurityPolicy {
     public static func fuzzyMatchProject(query: String, in projects: [ProjectItem]) -> ProjectItem? {
         let qNorm = normalizePhoneticKey(query)
         guard !qNorm.isEmpty else { return nil }
-        if let exact = projects.first(where: { normalizePhoneticKey($0.name) == qNorm }) {
-            return exact
+        let exact = projects.filter { normalizePhoneticKey($0.name) == qNorm }
+        if !exact.isEmpty { return exact.count == 1 ? exact[0] : nil }
+        guard qNorm.count >= 4 else { return nil }
+        let partial = projects.filter {
+            let name = normalizePhoneticKey($0.name)
+            return name.count >= 4 && (name.contains(qNorm) || qNorm.contains(name))
         }
-        if let contains = projects.first(where: {
-            let pNorm = normalizePhoneticKey($0.name)
-            return pNorm.contains(qNorm) || qNorm.contains(pNorm)
-        }) {
-            return contains
-        }
-        // Levenshtein fallback catches speech-encoder variants like "Wizdefim" / "Wiz de Finn" -> "WisdFin"
-        var best: (ProjectItem, Int)?
-        for project in projects {
-            let pNorm = normalizePhoneticKey(project.name)
-            let dist = levenshtein(qNorm, pNorm)
-            let limit = max(2, pNorm.count / 2)
-            if dist <= limit && (best == nil || dist < best!.1) {
-                best = (project, dist)
-            }
-        }
-        return best?.0
+        if !partial.isEmpty { return partial.count == 1 ? partial[0] : nil }
+        let ranked = projects.compactMap { project -> (ProjectItem, Int)? in
+            let name = normalizePhoneticKey(project.name)
+            let distance = levenshtein(qNorm, name)
+            return distance <= max(2, name.count / 3) ? (project, distance) : nil
+        }.sorted { $0.1 < $1.1 }
+        guard let best = ranked.first, ranked.dropFirst().first?.1 != best.1 else { return nil }
+        return best.0
     }
 
     public static func resolveAgentProvider(from query: String?) -> AIProvider? {
@@ -235,10 +337,15 @@ public final class WisdLiveCoreBridge {
     static func relevantPriorUserMessages(_ messages: [Message], query: String) -> [Message] {
         let stopWords: Set<String> = ["qual", "quais", "quando", "como", "onde", "disse", "falei", "lembra",
                                       "antes", "sobre", "para", "voce", "preciso", "quero", "tinha", "mesmo"]
+        let equivalentTerms = ["codinome": "nomeclave", "apelido": "nomeclave", "alcunha": "nomeclave",
+                               "aniversario": "dataaniversario", "nascimento": "dataaniversario",
+                               "favorito": "preferencia", "preferido": "preferencia", "favorita": "preferencia",
+                               "preferida": "preferencia", "preferencia": "preferencia"]
         func terms(_ value: String) -> Set<String> {
             Set(value.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "pt_BR"))
                 .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-                .map(String.init).filter { $0.count >= 4 && !stopWords.contains($0) })
+                .map(String.init).filter { $0.count >= 4 && !stopWords.contains($0) }
+                .map { equivalentTerms[$0] ?? $0 })
         }
         let requested = terms(query)
         guard !requested.isEmpty else { return [] }

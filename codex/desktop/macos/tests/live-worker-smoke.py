@@ -29,6 +29,11 @@ def main():
         assert kind == "tool" and tool["name"] == "dispatch_agent_task"
         assert tool["arguments"]["instruction"] == command and "project_name" not in tool["arguments"]
         assert route(command, command, False)[0] == "reply"
+    assert route("qual a previsao do tempo para amanha", "", False)[1]["arguments"]["tomorrow"]
+    assert route("pesquise na web sobre vulcoes", "Pesquise na web sobre vulcões", False)[1]["arguments"]["query"] == "vulcões"
+    assert route("calcule 142 dividido por 2", "Calcule 142 dividido por 2", False) == ("reply", "O resultado é 71.")
+    assert "dispatch_agent_task" in eligible("da uma olhada no que ja construimos")
+    assert "dispatch_agent_task" not in eligible("nao verifica se ainda falta alguma coisa")
     assert validate("<final>Brasília é a capital.</final>", "qual e a capital") == "Brasília é a capital."
     for leak in ("<think>Análise.</think><final>Olá.</final>", "<final>Devo responder em português.</final>",
                  "<final>A virtualização começa", "O usuário quer entender redes."):

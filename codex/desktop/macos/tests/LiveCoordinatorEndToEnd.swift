@@ -77,6 +77,9 @@ import Foundation
             try await playFixture(nil, duration: 0.6)
             try await wait("Greeting did not render", limit: 15) { engine.playbackFrames > 0 && live.phase == .listening }
         }
+        let olderFact = Message(author: "Você", text: "O codinome para a próxima revisão é Aurora.")
+        let paraphrase = WisdLiveCoreBridge.relevantPriorUserMessages([olderFact], query: "Qual apelido você lembra?")
+        precondition(paraphrase.first?.text == olderFact.text, "Recall using a paraphrase lost the stored fact")
         try await awaitGreeting()
         func exchange(fixture: Int, gain: Float = 1) async throws {
             let earlier = engine.playbackFrames

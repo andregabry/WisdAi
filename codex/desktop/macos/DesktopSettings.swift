@@ -651,6 +651,21 @@ struct DesktopSettings: View {
                         .font(.system(size: 15, weight: .semibold))
                     Toggle("Salvar transcrições no chat ativo", isOn: $liveCoordinator.privacyPolicy.persistTranscripts)
                         .toggleStyle(.switch)
+                    Toggle("Permitir fontes públicas da internet", isOn: Binding(
+                        get: { UserDefaults.standard.bool(forKey: WisdLivePublicSources.enabledKey) },
+                        set: { UserDefaults.standard.set($0, forKey: WisdLivePublicSources.enabledKey) }
+                    ))
+                    Link("Termos da fonte meteorológica MET Norway", destination: URL(string: "https://docs.api.met.no/doc/TermsOfService.html")!)
+                    Toggle("Li e aceito os termos da fonte meteorológica", isOn: Binding(
+                        get: { UserDefaults.standard.bool(forKey: WisdLivePublicSources.weatherTermsKey) },
+                        set: { UserDefaults.standard.set($0, forKey: WisdLivePublicSources.weatherTermsKey) }
+                    ))
+                    Text("A pesquisa envia a consulta à Wikipédia. A previsão envia as coordenadas configuradas ao MET Norway.")
+                        .font(.caption)
+                    TextField("Coordenadas da previsão (latitude longitude)", text: Binding(
+                        get: { UserDefaults.standard.string(forKey: WisdLivePublicSources.coordinatesKey) ?? "" },
+                        set: { UserDefaults.standard.set($0, forKey: WisdLivePublicSources.coordinatesKey) }
+                    ))
                     settingsRow("Áudio", value: "Processado no Mac, sem gravação")
                 }
             }

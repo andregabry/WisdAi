@@ -115,3 +115,18 @@ O Core recebe a instrução original após confirmação e continua responsável
 A prova semântica no Apple M2 verificou saudação, virtualização, Brasília como capital e dois mais três, seguida de recuperação de contexto e cancelamento de áudio em geração. Na prova fria e quente de síntese, os primeiros blocos chegaram em 229 e 168 ms, com pico Metal de 1.771 MiB. A frase sintética sobre escuta passou pelo reconhecimento e gerou áudio em português. O teste integrado isolado verificou Silero, conversor, LFM3, Core Audio, recuperação após reinício do worker e isolamento de chat. A execução paralela dos testes de modelo foi interrompida pela proteção de recursos do macOS, que permaneceu ativa.
 
 A revisão de produção `0dded8349a183ddbeb60d6b4bbbf0c1a66e9c771` foi compilada, assinada localmente e instalada em `/Applications/WisdAI.app`, com verificação recursiva da assinatura. A atualização reutilizou os binários auxiliares assinados da instalação anterior. O empacotamento em DMG falhou ao assinar uma cópia do binário auxiliar com menos de 1 GiB de espaço livre. Os logs da revisão anterior registraram quatro reconhecimentos e cinco renders na sessão física. A passagem por todo o fluxo e o conteúdo audível na revisão atual ainda aguardam a prova com o usuário.
+
+### Fontes públicas, entidades e recuperação
+
+| Requisito | Fluxo | Teste e limite |
+| --- | --- | --- |
+| Rede autorizada | `WisdLivePublicSources.lookup` e ajustes gerais do Live | Pesquisa explícita envia somente a consulta para a Wikimedia. A ferramenta devolve o título e o link de um artigo em português, sem cobertura geral da web ou leitura de páginas arbitrárias. |
+| Previsão | `weather_forecast` → `WisdLivePublicSources.lookup` | Coordenadas configuradas manualmente, consentimento separado para os termos do MET Norway e cache local. Mostra o intervalo arredondado de temperatura no fuso do Mac, com atribuição. O uso real fica condicionado à aceitação dos termos. |
+| Cálculos | `direct_voice_intent` | Teste de divisão e rotas locais para quatro operações com dois inteiros. |
+| Entidades | `fuzzyMatchProject` e catálogo limitado enviado somente ao worker local | Empates e correspondências ambíguas pedem esclarecimento. Isso atua após a transcrição e não constitui vocabulário dinâmico no reconhecedor. |
+| Memória | `relevantPriorUserMessages` | Teste de recuperação de um codinome por “apelido”. Equivalências limitadas ao índice de consulta, com histórico e transcrição originais preservados. |
+| Idioma e latência | `handleWorkerMessage` e `evaluate_intent_and_reply` | Respostas curtas em inglês conhecidas e respostas identificadas com alta confiança em outro idioma são rejeitadas. Eventos incluem tempos de decisão, geração, validação e contagem de tentativas. Isso não comprova sotaque do sintetizador. |
+
+A integração meteorológica adapta dados do MET Norway em uma faixa de temperaturas arredondada. [Licença CC BY 4.0 e atribuição](https://docs.api.met.no/doc/License.html) · [Termos do MET Weather API](https://docs.api.met.no/doc/TermsOfService.html) · [Regras da API Wikimedia](https://www.mediawiki.org/wiki/Wikimedia_APIs/Access_policy)
+
+O modo de conversação permanece local. O lançamento assíncrono de agentes pelo Core continua separado da produção de respostas. Ainda faltam um modo híbrido conversacional comprovado, leitura de páginas e arquivos por ferramenta geral, prova acústica de ASR comparativa, reativação após suspensão, aprovação das duas vozes e execução real assistida. O pipeline continua operando por turnos.

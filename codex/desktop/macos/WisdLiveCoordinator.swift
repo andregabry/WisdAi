@@ -652,6 +652,7 @@ public final class WisdLiveCoordinator: ObservableObject {
             "system_prompt": currentPersonality.systemInstructions(for: selectedLanguage),
             "context_summary": context,
             "has_active_project": workspace?.resolvedProjectContext.hasValidWorkspaceDirectory ?? false,
+            "known_projects": Array(workspace?.localDataRef?.projects.prefix(30).map(\.name) ?? []),
         ])
     }
 
@@ -1059,7 +1060,10 @@ public final class WisdLiveCoordinator: ObservableObject {
             Task { await executeToolCallsFromWorker(calls, turnID: turnID) }
         case "intent_complete":
             if let elapsed = msg["decision_ms"] as? Double {
-                recordPipeline("intent.completed", result: String(format: "decision_ms=%.1f", elapsed))
+                let generation = msg["generation_ms"] as? Double ?? 0
+                let validation = msg["validation_ms"] as? Double ?? 0
+                let attempts = msg["generation_attempts"] as? Int ?? 0
+                recordPipeline("intent.completed", result: String(format: "decision_ms=%.1f,generation_ms=%.1f,validation_ms=%.1f,attempts=%d", elapsed, generation, validation, attempts))
             }
         case "assistant_text":
             guard let turnID = msg["turn_id"] as? String else { return }
@@ -1067,8 +1071,13 @@ public final class WisdLiveCoordinator: ObservableObject {
             let recognizer = NLLanguageRecognizer()
             recognizer.processString(candidate)
             let confidence = recognizer.languageHypotheses(withMaximum: 2)
-            let wrongLanguage = confidence.contains { $0.key != .portuguese && $0.value > 0.75 }
-            let text = wrongLanguage && candidate.split(separator: " ").count >= 4
+            let shortForeignReplies: Set<String> = ["yes", "no", "thanks", "thank you", "hello", "good morning",
+                                                   "good night", "of course", "sure", "okay", "you're welcome"]
+            let phrase = candidate.lowercased().trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
+            let wrongLanguage = shortForeignReplies.contains(phrase)
+                || confidence.contains { $0.key != .portuguese && $0.value > 0.85 }
+
+            let text = wrongLanguage
                 ? "Não consegui formular essa resposta em português. Pode tentar de novo?"
                 : candidate
             if text != candidate { recordPipeline("response.language_rejected") }
@@ -1159,6 +1168,15 @@ public final class WisdLiveCoordinator: ObservableObject {
             let reply = "Agora é \(formatter.string(from: Date())), no horário deste Mac."
             appendTranscript(role: currentPersonality.name, text: reply)
             speakText(reply, turnID: turnID)
+            return
+        }
+        if calls.count == 1, let tool = calls[0]["name"] as? String,
+           ["weather_forecast", "web_reference"].contains(tool) {
+            let answer = await WisdLivePublicSources.lookup(tool, arguments: calls[0]["arguments"] as? [String: Any] ?? [:])
+            guard currentTurnID == turnID else { return }
+            let transcriptText = answer.source.map { answer.speech + "\n" + $0.absoluteString } ?? answer.speech
+            appendTranscript(role: currentPersonality.name, text: transcriptText)
+            speakText(answer.speech, turnID: turnID)
             return
         }
         guard let bridge = coreBridge else {

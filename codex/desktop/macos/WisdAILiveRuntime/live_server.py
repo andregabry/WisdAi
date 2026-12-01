@@ -386,8 +386,13 @@ def eligible_tools(utterance: str) -> set[str]:
         allowed.add("select_project")
     target = project or task or agent or bool(words & {"backend", "frontend", "codigo", "build", "arquivo", "arquivos"})
     action = words & {"pede", "peca", "analisa", "analise", "analisar", "verifica", "verifique", "revise",
-                      "audita", "audite", "corrige", "corrija", "corrigir", "implemente", "execute", "roda", "rode"}
-    if target and action:
+                      "audita", "audite", "corrige", "corrija", "corrigir", "implemente", "execute", "roda", "rode",
+                      "construimos", "implementado", "opiniao", "olhada", "falta"}
+    implicit_review = (
+        bool(words & {"construimos", "implementado", "falta"})
+        and utterance.startswith(("da uma olhada", "quero saber se", "verifica se", "verifique se"))
+    )
+    if (target and action) or implicit_review:
         allowed.add("dispatch_agent_task")
     return allowed
 
@@ -410,7 +415,21 @@ def direct_voice_intent(command: str, transcript: str, has_project: bool) -> tup
                    "qual e o dia de hoje", "que dia e hoje"}:
         return "tool", {"name": "local_date_time", "arguments": {}}
     if re.match(r"^(?:(?:qual|como) (?:e |esta )?(?:a )?(?:previsao do tempo|clima|tempo)|vai chover)\b", command):
-        return "reply", "A previsão do tempo está indisponível neste modo."
+        return "tool", {"name": "weather_forecast", "arguments": {"tomorrow": "amanha" in command.split()}}
+    lookup = re.match(r"^(?:pesquise|procure|busque|consulte)\s+(?:na internet|na web|na wikipedia)\s+(?:sobre\s+)?(.{2,220})$", transcript.strip(), re.IGNORECASE)
+    if lookup:
+        return "tool", {"name": "web_reference", "arguments": {"query": lookup[1].strip(" ?.!")}}
+    arithmetic = re.fullmatch(r"(?:calcule|quanto (?:é|dá))\s+(-?\d{1,8})\s*(mais|menos|vezes|dividido por|[+*/-])\s*(-?\d{1,8})[?!.]?", transcript.strip(), re.IGNORECASE)
+    if arithmetic:
+        left, operator, right = int(arithmetic[1]), arithmetic[2].casefold(), int(arithmetic[3])
+        if operator in {"/", "dividido por"}:
+            if right == 0:
+                return "reply", "Divisão por zero é indefinida."
+            result = f"{left / right:.8f}".rstrip("0").rstrip(".").replace(".", ",")
+        else:
+            result = str(left + right if operator in {"+", "mais"} else
+                         left - right if operator in {"-", "menos"} else left * right)
+        return "reply", f"O resultado é {result}."
     if re.match(r"^(?:qual|quais) (?:e |sao )?(?:a |as |o )?(?:cotacao atual|noticias de hoje)\b", command):
         return "reply", "A consulta a fontes atualizadas está indisponível neste modo."
     if command in {"qual projeto esta aberto", "qual e o projeto ativo", "qual projeto esta ativo",
@@ -461,6 +480,8 @@ def evaluate_intent_and_reply(
     utterance = normalized_speech(transcript)
     command = re.sub(r"^(?:jarvis|ultron) ", "", utterance)
     decision_started = time.perf_counter()
+    generation_ms = validation_ms = 0.0
+    attempts = 0
     direct = direct_voice_intent(command, transcript, bool(req.get("has_active_project")))
     calls = []
     reply_text = None
@@ -482,6 +503,11 @@ def evaluate_intent_and_reply(
             "Nunca afirme ter consultado fontes ou executado ações sem resultado confirmado.\n"
             f"Histórico e contexto:\n{req.get('context_summary', '')}"
         )
+        if available_tools and req.get("known_projects"):
+            system += "\nNomes cadastrados para desambiguar o pedido atual: " + json.dumps(
+                req["known_projects"], ensure_ascii=False
+            )
+            system += "\nOmita project_name quando o pedido se refere ao projeto ativo."
         for attempt in range(2):
             if state.is_cancelled(turn_id):
                 emit({"op": "turn_done", "turn_id": turn_id, "cancelled": True})
@@ -489,17 +515,22 @@ def evaluate_intent_and_reply(
             prompt = system
             if attempt:
                 prompt += "\nFormato obrigatório. Exemplo: <final>Posso explicar a diferença.</final>"
+            attempts += 1
+            generated_at = time.perf_counter()
             output = state.sts_model.generate(
                 messages=[{"role": "system", "content": prompt}, {"role": "user", "content": transcript}],
                 tools=available_tools if not attempt and available_tools else None,
                 task="chat", max_new_tokens=280, temperature=0.15 if not attempt else 0.0,
             )
+            validated_at = time.perf_counter()
+            generation_ms += (validated_at - generated_at) * 1000
             if not attempt and available_tools:
                 calls = [call for call in parse_tool_calls(output.text) if call.get("name") in permitted]
                 for call in calls:
                     if call["name"] == "dispatch_agent_task":
                         call["arguments"]["instruction"] = transcript
             reply_text = final_spoken_reply(output.text, utterance)
+            validation_ms += (time.perf_counter() - validated_at) * 1000
             if calls or reply_text:
                 break
 
@@ -513,6 +544,8 @@ def evaluate_intent_and_reply(
               "text": reply_text or "Não consegui formular uma resposta. Pode perguntar de outro jeito?"})
     emit({"op": "intent_complete", "turn_id": turn_id, "has_tools": bool(calls),
           "decision_ms": round((time.perf_counter() - decision_started) * 1000.0, 1),
+          "generation_ms": round(generation_ms, 1), "validation_ms": round(validation_ms, 1),
+          "generation_attempts": attempts,
           "total_ms": round((time.perf_counter() - t0) * 1000.0, 1),
           "peak_metal_mb": round(mx.get_peak_memory() / (1024**2), 1)})
 
