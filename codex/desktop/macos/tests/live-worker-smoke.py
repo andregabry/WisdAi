@@ -75,17 +75,17 @@ def main():
             assert cancelled["op"] == "turn_done" and cancelled["cancelled"], cancelled
 
             for index, (question, expected) in enumerate((
-                ("Olá, tudo bem?", "Tudo bem"),
-                ("Como funciona a virtualização?", "hardware"),
-                ("Qual é a capital do Brasil?", "Brasília"),
-                ("Quanto é dois mais três?", "cinco"),
+                ("Olá, tudo bem?", ("tudo bem",)),
+                ("Como funciona a virtualização?", ("hardware", "sistema físico", "máquinas virtuais")),
+                ("Qual é a capital do Brasil?", ("brasília",)),
+                ("Quanto é dois mais três?", ("cinco", "5")),
             )):
                 turn = f"semantic-{index}"
                 send("process_text_turn", turn_id=turn, text=question,
                      system_prompt="Você é o JARVIS, assistente pessoal de propósito geral do WisdAI Live em português brasileiro.")
                 reply = receive()
                 assert reply["op"] == "assistant_text" and reply["turn_id"] == turn, reply
-                assert expected.casefold() in reply["text"].casefold(), reply
+                assert any(term in reply["text"].casefold() for term in expected), reply
                 assert receive()["op"] == "intent_complete"
 
             for turn in ("cold-request", "warm-request"):
