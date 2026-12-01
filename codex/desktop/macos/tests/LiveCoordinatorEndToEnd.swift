@@ -19,7 +19,6 @@ import Foundation
         let live = WisdLiveCoordinator(workspace: workspace)
         live.privacyPolicy.persistTranscripts = true
         live.selectedEngine = .lfm3AudioMLX4Bit
-        live.selectedLanguage = .ptBR
         live.audioEngine.usesFixtureInput = true
         live.presentSession()
         defer { live.dismissSession() }

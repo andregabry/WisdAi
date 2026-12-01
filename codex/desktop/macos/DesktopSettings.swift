@@ -641,12 +641,7 @@ struct DesktopSettings: View {
 
                     Divider().padding(.vertical, 4)
 
-                    Picker("Idioma de fala", selection: $liveCoordinator.selectedLanguage) {
-                        ForEach(WisdLiveLanguage.allCases) { lang in
-                            Text(lang.displayName).tag(lang)
-                        }
-                    }
-                    .pickerStyle(.segmented)
+                    settingsRow("Idioma de fala", value: "Português (Brasil)")
                 }
             }
 

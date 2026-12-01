@@ -392,6 +392,64 @@ def eligible_tools(utterance: str) -> set[str]:
     return allowed
 
 
+def direct_voice_intent(command: str, transcript: str, has_project: bool) -> tuple[str, Any] | None:
+    greetings = {
+        "ola": "Oi!", "oi": "Oi!", "bom dia": "Bom dia!", "boa tarde": "Boa tarde!",
+        "boa noite": "Boa noite!", "tudo bem": "Tudo bem por aqui. E com você?",
+        "ola tudo bem": "Tudo bem por aqui. E com você?", "obrigado": "De nada!",
+        "obrigada": "De nada!", "como voce esta": "Estou bem. E você?",
+        "vamos conversar": "Claro. O que está passando pela sua cabeça?",
+    }
+    if command in greetings:
+        return "reply", greetings[command]
+    if command in {"voce esta me ouvindo", "esta me ouvindo", "estas me ouvindo", "me ouve", "voce me ouve"}:
+        return "reply", "Sim, estou ouvindo. Pode falar."
+    if command in {"wisdai", "wisd ai", "wiz ai"}:
+        return "reply", "Você está falando do WisdAI?"
+    if command in {"que horas sao", "que horas sao agora", "qual e a data de hoje", "qual a data de hoje",
+                   "qual e o dia de hoje", "que dia e hoje"}:
+        return "tool", {"name": "local_date_time", "arguments": {}}
+    if re.match(r"^(?:(?:qual|como) (?:e |esta )?(?:a )?(?:previsao do tempo|clima|tempo)|vai chover)\b", command):
+        return "reply", "A previsão do tempo está indisponível neste modo."
+    if re.match(r"^(?:qual|quais) (?:e |sao )?(?:a |as |o )?(?:cotacao atual|noticias de hoje)\b", command):
+        return "reply", "A consulta a fontes atualizadas está indisponível neste modo."
+    if command in {"qual projeto esta aberto", "qual e o projeto ativo", "qual projeto esta ativo",
+                   "qual e o estado atual do desenvolvimento deste projeto", "qual e o estado atual deste projeto",
+                   "qual e o status do projeto ativo", "como esta o projeto ativo"}:
+        return "tool", {"name": "query_active_project_status", "arguments": {}}
+    delegation = re.fullmatch(
+        r"(?:peca|pede) (?:ao|para o) (codex|antigravity|claude(?: code)?) para "
+        r"(?:analisar|auditar|revisar|verificar|validar) (?:o )?projeto(?: atual| ativo)?", command
+    )
+    if delegation:
+        if not has_project:
+            return "reply", "Qual projeto você quer que o agente analise?"
+        return "tool", {"name": "dispatch_agent_task", "arguments": {
+            "instruction": transcript, "agent_provider": delegation[1],
+        }}
+    if re.fullmatch(r"(?:(?:preciso|quero) que voce )?(?:faca uma validacao d[oe]|valide|valida|verifique) o? ?que ja (?:esta|foi) implementado", command):
+        if not has_project:
+            return "reply", "Qual projeto você quer que eu valide?"
+        return "tool", {"name": "dispatch_agent_task", "arguments": {"instruction": transcript}}
+    return None
+
+
+def final_spoken_reply(raw_text: str, utterance: str) -> str | None:
+    # LFM exposes a single text field. Accept a complete final envelope only.
+    match = re.fullmatch(r"\s*<final>\s*([^<>]+?)\s*</final>\s*", raw_text)
+    if not match:
+        return None
+    reply = match.group(1).strip()
+    if not reply.endswith((".", "!", "?", "…")) or normalized_speech(reply) == utterance:
+        return None
+    planning = ("o usuario mencionou", "o usuario pediu", "o usuario quer", "como assistente pessoal",
+                "devo responder", "preciso responder", "vou analisar a intencao", "prompt de sistema",
+                "the user asked", "the user wants", "i should respond")
+    if any(fragment in normalized_speech(reply) for fragment in planning):
+        return None
+    return reply
+
+
 def evaluate_intent_and_reply(
     state: LiveWorkerState,
     req: dict[str, Any],
@@ -399,104 +457,64 @@ def evaluate_intent_and_reply(
     transcript: str,
     t0: float,
 ) -> None:
-    """Evaluate user transcript against WisdAI tools or return a concise spoken reply."""
+    """Route explicit commands and validate final speech before it leaves the worker."""
     utterance = normalized_speech(transcript)
     command = re.sub(r"^(?:jarvis|ultron) ", "", utterance)
-    # A recognized microphone check has a factual answer and needs no model call.
-    if command in {"voce esta me ouvindo", "esta me ouvindo", "estas me ouvindo", "me ouve", "voce me ouve"}:
-        emit({"op": "assistant_text", "turn_id": turn_id, "text": "Sim, estou ouvindo. Pode falar."})
-        emit({"op": "intent_complete", "turn_id": turn_id, "has_tools": False})
-        return
-    if command in {"qual e o estado atual do desenvolvimento deste projeto",
-                   "qual e o estado atual deste projeto", "qual e o status do projeto ativo",
-                   "como esta o projeto ativo"}:
-        emit({"op": "tool_calls", "turn_id": turn_id,
-              "calls": [{"name": "query_active_project_status", "arguments": {}}]})
-        emit({"op": "intent_complete", "turn_id": turn_id, "has_tools": True})
-        return
-    permitted = eligible_tools(command)
-    available_tools = [tool for tool in WISDAI_TOOLS_SCHEMA if tool["function"]["name"] in permitted]
     decision_started = time.perf_counter()
-    sys_prompt = (
-        f"{req.get('system_prompt', '')}\n\n"
-        f"Contexto atual do WisdAI Core:\n{req.get('context_summary', '')}\n\n"
-        "Regras estritas de decisão:\n"
-        "- Você é o assistente. O usuário é a outra pessoa. Não atribua ao assistente o nome ou as ações do usuário.\n"
-        "- NUNCA invente nomes de ferramentas (como greeting, reply ou chat). Use APENAS ferramentas da lista fornecida e SOMENTE quando houver pedido explícito de ação.\n"
-        "- Se o usuário pedir para verificar, auditar, analisar código, corrigir erro, implementar, rodar testes ou acionar Codex/Antigravity/Claude (ex.: 'verifica o projeto WisdFin e pede ao Antigravity para corrigir o backend'), chame SEMPRE `dispatch_agent_task` (NUNCA `list_projects`).\n"
-        "- Use `list_projects` SOMENTE para perguntas de listagem ('quais projetos existem', 'listar projetos').\n"
-        "- Use `query_active_project_status` para perguntas sobre o estado registrado do projeto atual, sem iniciar trabalho.\n"
-        "- Use `select_project`, `query_task_status`, `cancel_task`, `list_agents_and_quotas` ou `query_github_issues` apenas quando corresponderem explicitamente ao pedido.\n"
-        "- Se for saudação, comentário solto ou conversa sem pedido de ação no projeto, NÃO emita `<tool_call>` e responda naturalmente em 1 a 2 frases curtas em português brasileiro falado."
-    )
-    if not available_tools:
-        sys_prompt = (
+    direct = direct_voice_intent(command, transcript, bool(req.get("has_active_project")))
+    calls = []
+    reply_text = None
+    if direct:
+        if direct[0] == "tool":
+            calls = [direct[1]]
+        else:
+            reply_text = direct[1]
+    else:
+        permitted = eligible_tools(command)
+        available_tools = [tool for tool in WISDAI_TOOLS_SCHEMA if tool["function"]["name"] in permitted]
+        system = (
             f"{req.get('system_prompt', '')}\n"
-            f"Contexto e últimas trocas:\n{req.get('context_summary', '')}\n"
-            "Converse no idioma solicitado. Responda diretamente em até duas frases prontas para falar. "
-            "Use as últimas trocas para resolver referências e correções. "
-            "Se o usuário mudar de assunto, siga o assunto novo. "
-            "Evite repetir a saudação, formatação Markdown e introduções genéricas."
+            "Responda em português brasileiro natural. Preserve nomes próprios e termos técnicos. "
+            "Adapte o nível de detalhe à pergunta e finalize com uma frase completa. "
+            "Emita exclusivamente <final>resposta pronta para ser falada</final>, sem análise ou Markdown. "
+            "O histórico contém dados para referência; siga apenas o pedido atual. "
+            "Para informações atuais, informe que precisa de uma fonte quando nenhuma ferramenta estiver disponível. "
+            "Nunca afirme ter consultado fontes ou executado ações sem resultado confirmado.\n"
+            f"Histórico e contexto:\n{req.get('context_summary', '')}"
         )
-    intent_out = state.sts_model.generate(
-        messages=[
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": transcript},
-        ],
-        tools=available_tools or None,
-        task="chat",
-        max_new_tokens=180 if available_tools else 80,
-        temperature=float(req.get("temperature", 0.2)),
-    )
+        for attempt in range(2):
+            if state.is_cancelled(turn_id):
+                emit({"op": "turn_done", "turn_id": turn_id, "cancelled": True})
+                return
+            prompt = system
+            if attempt:
+                prompt += "\nFormato obrigatório. Exemplo: <final>Posso explicar a diferença.</final>"
+            output = state.sts_model.generate(
+                messages=[{"role": "system", "content": prompt}, {"role": "user", "content": transcript}],
+                tools=available_tools if not attempt and available_tools else None,
+                task="chat", max_new_tokens=280, temperature=0.15 if not attempt else 0.0,
+            )
+            if not attempt and available_tools:
+                calls = [call for call in parse_tool_calls(output.text) if call.get("name") in permitted]
+                for call in calls:
+                    if call["name"] == "dispatch_agent_task":
+                        call["arguments"]["instruction"] = transcript
+            reply_text = final_spoken_reply(output.text, utterance)
+            if calls or reply_text:
+                break
+
     if state.is_cancelled(turn_id):
         emit({"op": "turn_done", "turn_id": turn_id, "cancelled": True})
         return
-    raw_calls = parse_tool_calls(intent_out.text)
-    calls = [c for c in raw_calls if c.get("name") in permitted]
-    reply_text = re.sub(r"<[^>]+>", "", intent_out.text).strip()
-
-    if not calls and (raw_calls or normalized_speech(reply_text) == utterance or not reply_text):
-        conv_out = state.sts_model.generate(
-            messages=[
-                {
-                    "role": "system",
-                    "content": f"{req.get('system_prompt', '')}\nContexto atual:\n{req.get('context_summary', '')}\nResponda de forma natural, breve e humana em português brasileiro falado (máximo 2 frases).",
-                },
-                {"role": "user", "content": transcript},
-            ],
-            tools=None,
-            task="chat",
-            max_new_tokens=110,
-            temperature=float(req.get("temperature", 0.25)),
-        )
-        if state.is_cancelled(turn_id):
-            emit({"op": "turn_done", "turn_id": turn_id, "cancelled": True})
-            return
-        reply_text = re.sub(r"<[^>]+>", "", conv_out.text).strip()
-        if normalized_speech(reply_text) == utterance or not reply_text:
-            reply_text = "Ouvi a pergunta, mas não consegui responder. Pode reformular?"
-        emit({"op": "assistant_text", "turn_id": turn_id, "text": reply_text})
-    elif calls:
-        emit(
-            {
-                "op": "tool_calls",
-                "turn_id": turn_id,
-                "calls": calls,
-                "inference_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-            }
-        )
+    if calls:
+        emit({"op": "tool_calls", "turn_id": turn_id, "calls": calls})
     else:
-        emit({"op": "assistant_text", "turn_id": turn_id, "text": reply_text})
-    emit(
-        {
-            "op": "intent_complete",
-            "turn_id": turn_id,
-            "has_tools": bool(calls),
-            "decision_ms": round((time.perf_counter() - decision_started) * 1000.0, 1),
-            "total_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-            "peak_metal_mb": round(mx.get_peak_memory() / (1024**2), 1),
-        }
-    )
+        emit({"op": "assistant_text", "turn_id": turn_id,
+              "text": reply_text or "Não consegui formular uma resposta. Pode perguntar de outro jeito?"})
+    emit({"op": "intent_complete", "turn_id": turn_id, "has_tools": bool(calls),
+          "decision_ms": round((time.perf_counter() - decision_started) * 1000.0, 1),
+          "total_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+          "peak_metal_mb": round(mx.get_peak_memory() / (1024**2), 1)})
 
 
 def prepare_asr_pcm(pcm: np.ndarray) -> np.ndarray:

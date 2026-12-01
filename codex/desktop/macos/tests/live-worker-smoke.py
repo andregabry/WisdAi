@@ -17,7 +17,22 @@ import wave
 def main():
     worker_path = Path(__file__).resolve().parents[1] / "WisdAILiveRuntime" / "live_server.py"
     sys.path.insert(0, str(worker_path.parent))
-    eligible = runpy.run_path(str(worker_path))["eligible_tools"]
+    worker_api = runpy.run_path(str(worker_path))
+    eligible = worker_api["eligible_tools"]
+    route = worker_api["direct_voice_intent"]
+    validate = worker_api["final_spoken_reply"]
+    assert route("qual projeto esta aberto", "", True)[1]["name"] == "query_active_project_status"
+    assert route("que horas sao", "", False)[1]["name"] == "local_date_time"
+    for command in ("preciso que voce faca uma validacao do que ja esta implementado",
+                    "peca ao codex para analisar o projeto"):
+        kind, tool = route(command, command, True)
+        assert kind == "tool" and tool["name"] == "dispatch_agent_task"
+        assert tool["arguments"]["instruction"] == command and "project_name" not in tool["arguments"]
+        assert route(command, command, False)[0] == "reply"
+    assert validate("<final>Brasília é a capital.</final>", "qual e a capital") == "Brasília é a capital."
+    for leak in ("<think>Análise.</think><final>Olá.</final>", "<final>Devo responder em português.</final>",
+                 "<final>A virtualização começa", "O usuário quer entender redes."):
+        assert validate(leak, "como funciona") is None
     for rejection in ("nunca inicie uma tarefa no projeto", "nao analise o projeto",
                       "jamais interrompa a tarefa", "evite selecionar o projeto"):
         assert not eligible(rejection) & {"dispatch_agent_task", "cancel_task", "select_project"}
@@ -58,6 +73,20 @@ def main():
             send("process_text_turn", turn_id="cancelled-fixture", text="Bom dia.")
             cancelled = receive()
             assert cancelled["op"] == "turn_done" and cancelled["cancelled"], cancelled
+
+            for index, (question, expected) in enumerate((
+                ("Olá, tudo bem?", "Tudo bem"),
+                ("Como funciona a virtualização?", "hardware"),
+                ("Qual é a capital do Brasil?", "Brasília"),
+                ("Quanto é dois mais três?", "cinco"),
+            )):
+                turn = f"semantic-{index}"
+                send("process_text_turn", turn_id=turn, text=question,
+                     system_prompt="Você é o JARVIS, assistente pessoal de propósito geral do WisdAI Live em português brasileiro.")
+                reply = receive()
+                assert reply["op"] == "assistant_text" and reply["turn_id"] == turn, reply
+                assert expected.casefold() in reply["text"].casefold(), reply
+                assert receive()["op"] == "intent_complete"
 
             for turn in ("cold-request", "warm-request"):
                 send(

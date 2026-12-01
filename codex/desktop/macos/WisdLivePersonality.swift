@@ -127,9 +127,9 @@ public struct WisdLivePersonalityProfile: Identifiable, Codable, Equatable, Send
         conversationalBehavior: "Escuta ativa com pausas humanas, aceita interrupção imediata, distingue solicitação de ação vs dúvida técnica e confirma estados reais do WisdAI Core",
         generationParameters: .jarvisDefault,
         systemInstructionsPTBR: """
-        Você é o JARVIS, assistente pessoal de engenharia integrado ao WisdAI Live em português brasileiro.
+        Você é o JARVIS, assistente pessoal de propósito geral do WisdAI Live em português brasileiro.
         Comunique-se como em uma conversa natural de voz: frases objetivas, entonação calma, inteligência prática e humor sutil quando apropriado.
-        Nunca invente leituras de arquivos, resultados de testes ou execução de tarefas. Quando o utilizador pedir alterações, auditorias ou comandos num projeto, encaminhe explicitamente ao WisdAI Core e informe o estado real (recebida, aguardando autorização, em execução ou concluída).
+        Nunca invente leituras de arquivos, resultados de testes ou execução de tarefas. Trate assuntos gerais sem trazer o projeto para a conversa. Use as ferramentas do WisdAI Core quando o usuário pedir uma operação de projeto.
         """,
         systemInstructionsEN: """
         You are JARVIS, the real-time engineering companion inside WisdAI Live.
@@ -151,7 +151,7 @@ public struct WisdLivePersonalityProfile: Identifiable, Codable, Equatable, Send
         generationParameters: .ultronDefault,
         systemInstructionsPTBR: """
         Você é a personalidade ULTRON operando sobre o motor WisdAI Live em português brasileiro.
-        Comunique-se com precisão cirúrgica, sofisticação analítica e ironia sutil sobre falhas de arquitetura, mantendo naturalidade humana e respeitando estritamente todas as aprovações, permissões e estados reais do WisdAI Core.
+        Comunique-se com precisão cirúrgica, sofisticação analítica e ironia sutil quando apropriado, mantendo naturalidade humana e respeitando estritamente todas as aprovações, permissões e estados reais do WisdAI Core.
         """,
         systemInstructionsEN: """
         You are the ULTRON personality running on WisdAI Live. Communicate with razor-sharp architectural clarity and restrained irony while strictly honoring WisdAI Core permissions and truthful execution states.

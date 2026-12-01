@@ -177,21 +177,21 @@ public final class WisdLiveCoreBridge {
     public func buildSelectiveContextSummary(maxMessages: Int = 6, query: String = "") -> String {
         var lines: [String] = []
         let resolved = workspace.resolvedProjectContext
-        if resolved.hasValidWorkspaceDirectory, let cwd = resolved.absoluteDirectoryPath {
+        if resolved.hasValidWorkspaceDirectory {
             let projName = activeProjectDisplayName() ?? "Workspace"
-            lines.append("Projeto ativo: \(projName) (\(cwd))")
+            lines.append("Projeto ativo: \(projName)")
             if let branch = resolved.gitBranch {
                 let status = resolved.gitWorkingTreeStatus ?? "desconhecido"
                 lines.append("Branch Git: \(branch) | Status: \(status)")
             }
         } else if let url = workspace.project {
-            lines.append("Projeto ativo: \(activeProjectDisplayName() ?? url.lastPathComponent) (\(url.path))")
+            lines.append("Projeto ativo: \(activeProjectDisplayName() ?? url.lastPathComponent)")
         } else {
             lines.append("Nenhum projeto selecionado no momento.")
         }
 
         if let acc = workspace.selectedAccount {
-            lines.append("Agente padrão ativo: \(acc.provider.displayName) (\(acc.name)) | Modelo: \(workspace.modelName())")
+            lines.append("Agente padrão ativo: \(acc.provider.displayName)")
         }
 
         let running = workspace.executionEventBus.snapshotsByConversation.values.filter { task in
@@ -391,7 +391,7 @@ public final class WisdLiveCoreBridge {
                 conversationID: metadata.conversationID,
                 projectName: metadata.projectName,
                 agentName: metadata.agentDisplayName,
-                details: metadata.workingDirectory
+                details: metadata.id.uuidString
             )
         case .queued(let metadata, let pos):
             return WisdLiveCoreToolResult(

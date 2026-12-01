@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import NaturalLanguage
 import OSLog
 
 public enum WisdLiveSessionPhase: String, Equatable, Sendable {
@@ -157,12 +158,7 @@ public final class WisdLiveCoordinator: ObservableObject {
     @Published public var selectedPersonalityID: String {
         didSet { UserDefaults.standard.set(selectedPersonalityID, forKey: Self.personalityDefaultsKey) }
     }
-    @Published public var selectedLanguage: WisdLiveLanguage {
-        didSet {
-            UserDefaults.standard.set(selectedLanguage.rawValue, forKey: Self.languageDefaultsKey)
-            refreshHardwareAndCompatibility()
-        }
-    }
+    public let selectedLanguage: WisdLiveLanguage = .ptBR
     @Published public var selectedEngine: WisdLiveEngineKind {
         didSet {
             UserDefaults.standard.set(selectedEngine.rawValue, forKey: Self.engineDefaultsKey)
@@ -220,7 +216,6 @@ public final class WisdLiveCoordinator: ObservableObject {
     private var eventBusHooked = false
 
     private static let personalityDefaultsKey = "wisdai.live.personalityID"
-    private static let languageDefaultsKey = "wisdai.live.language"
     private static let engineDefaultsKey = "wisdai.live.engine"
     private static let privacyDefaultsKey = "wisdai.live.privacyPolicy"
     private static let transcriptDefaultsKey = "wisdai.live.recentTranscript"
@@ -241,10 +236,6 @@ public final class WisdLiveCoordinator: ObservableObject {
     init(workspace: Workspace? = nil) {
         let initialHardware = WisdLiveHardwareInspector.captureSnapshot()
         self.hardwareSnapshot = initialHardware
-
-        let savedLangRaw = UserDefaults.standard.string(forKey: Self.languageDefaultsKey) ?? WisdLiveLanguage.ptBR.rawValue
-        let initialLang = WisdLiveLanguage(rawValue: savedLangRaw) ?? .ptBR
-        self.selectedLanguage = initialLang
 
         let savedPersonality = UserDefaults.standard.string(forKey: Self.personalityDefaultsKey) ?? WisdLivePersonalityProfile.jarvis.id
         self.selectedPersonalityID = savedPersonality
@@ -457,7 +448,7 @@ public final class WisdLiveCoordinator: ObservableObject {
         phase = .listening
         if !greetedInSession {
             greetedInSession = true
-            let greeting = selectedLanguage == .enUS ? "Hi. I'm listening." : "Olá. Estou ouvindo."
+            let greeting = "Oi. Pode falar."
             speakText(greeting, turnID: UUID().uuidString)
         }
     }
@@ -659,69 +650,21 @@ public final class WisdLiveCoordinator: ObservableObject {
             "op": "process_text_turn", "turn_id": turnID, "engine": selectedEngine.rawValue,
             "text": text, "language_name": selectedLanguage.engineLanguageName,
             "system_prompt": currentPersonality.systemInstructions(for: selectedLanguage),
-            "context_summary": context, "temperature": currentPersonality.generationParameters.temperature,
+            "context_summary": context,
+            "has_active_project": workspace?.resolvedProjectContext.hasValidWorkspaceDirectory ?? false,
         ])
     }
 
     private func handleUserUtteranceText(_ text: String) async {
-        // Unified routing: use the active local MLX model when running, or explicit Core Bridge dispatch offline.
-        guard phase != .loadingEngine else { return }
+        guard isSessionActive, workerProcess?.isRunning == true, phase != .loadingEngine else { return }
         synchronizeVoiceThread()
         cancelActiveGeneration()
         let turnID = UUID().uuidString
         currentTurnID = turnID
         phase = .processing
-
-        if isSessionActive && workerProcess?.isRunning == true {
-            let voice = currentVoiceIdentity
-            sendWorkerJSON([
-                "op": "process_text_turn",
-                "turn_id": turnID,
-                "engine": selectedEngine.rawValue,
-                "text": text,
-                "language_name": selectedLanguage.engineLanguageName,
-                "personality_id": selectedPersonalityID,
-                "system_prompt": currentPersonality.systemInstructions(for: selectedLanguage),
-                "context_summary": voiceContextSummary(query: text),
-                "temperature": currentPersonality.generationParameters.temperature,
-                "voice_anchor_wav": resolveRepoOrBundleFile(voice.canonicalAnchorRelativePath) ?? "",
-                "voice_anchor_text": voice.canonicalAnchorTranscript,
-            ])
-            return
-        }
-
-        guard let bridge = coreBridge else {
-            speakText(text, turnID: turnID)
-            return
-        }
-        let lower = text.lowercased()
-        let isShortGreeting = ["olá", "ola", "oi", "bom dia", "boa tarde", "boa noite", "tudo bem"].contains(where: { lower.contains($0) }) && lower.split(separator: " ").count <= 6
-        if isShortGreeting {
-            let reply = "\(currentPersonality.name) pronto em modo local. Inicie o áudio ao vivo ou diga qual projeto devemos analisar."
-            appendTranscript(role: currentPersonality.name, text: reply, taskState: .completed)
-            speakText(reply, turnID: turnID)
-            return
-        }
-
-        let result: WisdLiveCoreToolResult
-        if lower.contains("lista") && lower.contains("projeto") {
-            result = bridge.listProjectsSummary()
-        } else if lower.contains("agente") || lower.contains("cota") || lower.contains("quota") {
-            result = bridge.listAgentsAndQuotasSummary()
-        } else if lower.contains("issue") || lower.contains("github") {
-            result = await bridge.queryGitHubIssuesReadOnly()
-        } else if lower.contains("sess") && lower.contains("recent") {
-            result = bridge.queryRecentSessionsSummary()
-        } else if lower.contains("cancel") {
-            result = bridge.cancelActiveTask()
-        } else if lower.contains("status") || lower.contains("tarefa") || lower.contains("andamento") {
-            result = bridge.queryTasksStatusSummary()
-        } else {
-            result = bridge.dispatchAgentTask(instruction: text)
-        }
-        guard currentTurnID == turnID else { return }
-        appendTranscript(role: currentPersonality.name, text: result.spokenSummary, taskState: result.state)
-        speakText(result.spokenSummary, turnID: turnID)
+        watchResponse(turnID)
+        appendTranscript(role: "Você", text: text)
+        requestVoiceIntent(text, turnID: turnID)
     }
 
     private func speakText(_ rawText: String, turnID: String) {
@@ -1120,7 +1063,15 @@ public final class WisdLiveCoordinator: ObservableObject {
             }
         case "assistant_text":
             guard let turnID = msg["turn_id"] as? String else { return }
-            guard let text = msg["text"] as? String, !text.isEmpty else { return }
+            guard let candidate = msg["text"] as? String, !candidate.isEmpty else { return }
+            let recognizer = NLLanguageRecognizer()
+            recognizer.processString(candidate)
+            let confidence = recognizer.languageHypotheses(withMaximum: 2)
+            let wrongLanguage = confidence.contains { $0.key != .portuguese && $0.value > 0.75 }
+            let text = wrongLanguage && candidate.split(separator: " ").count >= 4
+                ? "Não consegui formular essa resposta em português. Pode tentar de novo?"
+                : candidate
+            if text != candidate { recordPipeline("response.language_rejected") }
             recordPipeline("response.generated")
             appendTranscript(role: currentPersonality.name, text: text)
             speakText(text, turnID: turnID)
@@ -1199,7 +1150,21 @@ public final class WisdLiveCoordinator: ObservableObject {
     }
 
     private func executeToolCallsFromWorker(_ calls: [[String: Any]], turnID: String, confirmed: Bool = false) async {
-        guard let bridge = coreBridge, currentTurnID == turnID else { return }
+        guard currentTurnID == turnID else { return }
+        if calls.count == 1, calls[0]["name"] as? String == "local_date_time" {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "pt_BR")
+            formatter.dateStyle = .full
+            formatter.timeStyle = .short
+            let reply = "Agora é \(formatter.string(from: Date())), no horário deste Mac."
+            appendTranscript(role: currentPersonality.name, text: reply)
+            speakText(reply, turnID: turnID)
+            return
+        }
+        guard let bridge = coreBridge else {
+            speakText("O WisdAI Core está indisponível neste chat.", turnID: turnID)
+            return
+        }
         let mutations: Set<String> = ["dispatch_agent_task", "select_project", "cancel_task"]
         if !confirmed, let call = calls.first(where: { ($0["name"] as? String).map(mutations.contains) == true }) {
             guard calls.count == 1 else {
@@ -1217,7 +1182,10 @@ public final class WisdLiveCoordinator: ObservableObject {
             let preview: String
             switch call["name"] as? String {
             case "dispatch_agent_task":
-                let project = args["project_name"] as? String ?? bridge.queryActiveProjectStatus().projectName ?? "projeto ativo"
+                guard let project = args["project_name"] as? String ?? bridge.queryActiveProjectStatus().projectName else {
+                    speakText("Qual projeto você quer usar para essa tarefa?", turnID: turnID)
+                    return
+                }
                 let instruction = args["instruction"] as? String ?? ""
                 let requestedAgent = args["agent_provider"] as? String
                 let provider = WisdLiveSecurityPolicy.resolveAgentProvider(from: requestedAgent)
@@ -1240,7 +1208,7 @@ public final class WisdLiveCoordinator: ObservableObject {
             bound["arguments"] = args
             pendingVoiceAction = (bound, workspace?.selected, workspace?.project?.path, ContinuousClock.now + .seconds(90))
             recordPipeline("tool.confirmation_requested")
-            appendTranscript(role: "Sistema", text: "(preview) Para confirmar, diga «confirmo a ação».")
+            appendTranscript(role: "Sistema", text: "\(preview) Para confirmar, diga «confirmo a ação».")
             let cue = privacyPolicy.persistTranscripts
                 ? " Confirme apenas se o pedido estiver correto. A frase de confirmação está no chat."
                 : " Se estiver correto, junte a palavra confirmo às duas palavras seguintes: a ação."
