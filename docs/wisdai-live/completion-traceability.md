@@ -70,3 +70,30 @@ Os modelos Whisper foram executados separadamente, offline, via MLX sobre as mes
 O alinhamento por palavra do LFM3 somou 266 substituições, 65 omissões e 59 inserções. No Medium foram 126, 65 e 41. Em verificações por presença de termos conhecidos, LFM3 e Medium preservaram respetivamente 50/115 e 59/115 entidades, 7/11 e 8/11 datas e 30/49 e 39/49 ocorrências numéricas. Esta contagem permite dígitos equivalentes, verifica presença literal e não mede papéis semânticos. A vantagem do Medium em precisão ainda inclui latência e memória adicionais. Nenhum modelo Whisper foi instalado no WisdAI.
 
 O SpeechTranscriber do macOS 27.0.1 reportou português brasileiro instalado localmente e transcreveu a frase de prova. O reconhecedor legado SFSpeechRecognizer não tinha suporte local pt-BR na verificação anterior. whisper.cpp não estava instalado. A implementação oficial oferece Metal e Core ML no Apple Silicon e modelos multilíngues, com licença MIT. [Apple SpeechTranscriber](https://developer.apple.com/documentation/speech/speechtranscriber) · [whisper.cpp](https://github.com/ggml-org/whisper.cpp) · [OpenAI Whisper](https://github.com/openai/whisper)
+
+### Resistência de dezembro e correção do teste
+
+A repetição com a tampa aberta completou o trabalho do laço de 60 minutos. Os logs unificados confirmam 710 reconhecimentos e renders, incluindo os controlos iniciais e as perguntas de contexto nos marcos 10, 25, 50 e 100. O processo de teste saiu com erro numa asserção posterior ao laço: a verificação procurava o evento único de inicialização do Silero no buffer circular dos últimos 200 eventos. A asserção foi movida para depois dos turnos iniciais. A saída da suíte em si não foi verde. A prova de áudio físico continua separada.
+
+| Métrica digital do coordenador | P50 | P95 | P99 |
+| --- | ---: | ---: | ---: |
+| Envio ao reconhecimento | 330 ms | 384 ms | 638 ms |
+| Envio ao primeiro render | 1.419 ms | 1.520 ms | 1.813 ms |
+| Último quadro de voz ao primeiro render | 2.297 ms | 2.411 ms | 2.669 ms |
+| Preparação do contexto | 4,54 ms | 7,14 ms | 7,85 ms |
+
+O MLX ativo ficou entre 1.580,75 e 1.580,86 MiB. O pico Metal foi 2.057,98 MiB. Nas 2.842 amostras, o RSS Swift variou entre 25 e 52 MiB, o RSS Python de 21 a 198 MiB e o swap usado de 1.766 a 2.362 MiB. Houve 62 amostras de pressão moderada e nenhuma pausa por pressão crítica. O histórico é SQLite em memória no teste. Uma nova reativação com o Mac aberto recuperou a saída após a suspensão anterior. A transição de suspensão e recuperação dentro da mesma sessão ainda exige prova.
+
+### Decisão de arquitetura
+
+| Candidato | WER nas 108 referências | WER nas 24 gravações humanas | CER nas 24 gravações | Exatas nas 24 | ASR humano P50/P95/P99 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| LFM3 com ganho | 32,20% | 4,78% | 1,71% | 11 | 1.113/1.629/2.095 ms |
+| Whisper Medium 4 bits | 19,16% | 4,78% | 2,01% | 10 | 906/1.103/1.187 ms |
+| Apple SpeechTranscriber | 23,78% | 8,12% | 4,24% | 8 | 225/310/339 ms |
+
+A amostra humana inclui 24 gravações distintas da partição de teste pt-BR do Google FLEURS, CC BY 4.0, revisão `c176a772dc5e1ced954fdd22af1a3bf5be2cbe6e`. As gravações locais não foram incluídas no repositório. Trata-se de fala lida. Os resultados não se estendem automaticamente à conversa espontânea, a nomes de projetos ou a voz baixa no microfone. O Apple teve P95 de 139 ms nas referências sintéticas, mas perdeu dez negações contra nove do LFM3. Sua memória interna do serviço macOS não foi atribuída ao processo Swift de teste.
+
+Nas mesmas 18 frases, com voz, velocidade, texto e origem fixos, o LFM3 teve WER de 25,89% em nível normal e 26,34% em nível atenuado após ganho. Antes do ganho, a versão atenuada teve 101,79%. Nenhuma amostra do ensaio pareado clipou. Isso separa o efeito de nível da composição diferente dos grupos originais. A transcrição de ficheiros contorna o Silero e não mede cortes acústicos reais.
+
+Mantém-se a arquitetura A como padrão em 8 GB. O Medium melhora a amostra sintética e reduz a latência na amostra humana longa, com mais de 1.100 MiB de pico Metal isolado. Empatou em WER humano e teve menos referências exatas. Não há demonstração de vantagem operacional sustentada enquanto o LFM3 permanece residente e agentes estão ativos. O Apple reduz a latência com perda de exatidão na amostra humana. A meta de WER limpo foi observada apenas na pequena amostra humana lida, e as metas de frases exatas, vocabulário de projeto e conversa real continuam em aberto. [Google FLEURS pt-BR](https://huggingface.co/datasets/google/fleurs/tree/c176a772dc5e1ced954fdd22af1a3bf5be2cbe6e/data/pt_br)

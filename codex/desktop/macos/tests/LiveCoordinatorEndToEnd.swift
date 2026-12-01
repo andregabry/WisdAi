@@ -120,6 +120,10 @@ import Foundation
             workspace.selected = chat
             workspace.messages = db.loadMessages(for: chat)
         }
+        precondition(live.pipelineEvents.contains(where: { $0.contains("vad.engine") && $0.contains("silero_coreml_v6") }))
+        precondition(live.pipelineEvents.contains(where: { $0.contains("capture.converter_output") }))
+        precondition(live.pipelineEvents.contains(where: { $0.contains("turn.context") }))
+
         let limit = Int(ProcessInfo.processInfo.environment["WISDAI_TEST_MINUTES"] ?? "") ?? 0
         let started = SuspendingClock.now
         let deadline = started + .seconds(limit * 60)
@@ -139,9 +143,6 @@ import Foundation
             }
         }
         if limit > 0 { print("PASS duration=\(started.duration(to: .now)), turns=\(turns)") }
-        precondition(live.pipelineEvents.contains(where: { $0.contains("vad.engine") && $0.contains("silero_coreml_v6") }))
-        precondition(live.pipelineEvents.contains(where: { $0.contains("capture.converter_output") }))
-        precondition(live.pipelineEvents.contains(where: { $0.contains("turn.context") }))
         print("PASS: fixture PCM → AVAudioConverter → Silero → coordinator → real LFM3 → Core Audio, ChatStorage long context and Core")
     }
 }

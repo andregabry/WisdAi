@@ -37,12 +37,15 @@ def main():
         elif mode == "whisper":
             from mlx_audio.stt import load
             import mlx.core as mx
+            import numpy as np
 
             model = load(sys.argv[4])
             replies = []
             for path in paths:
+                with wave.open(str(path), "rb") as audio:
+                    waveform = np.frombuffer(audio.readframes(audio.getnframes()), dtype="<i2").astype(np.float32) / 32768
                 start = time.monotonic()
-                result = model.generate(str(path), language="pt", temperature=0.0, return_timestamps=False,
+                result = model.generate(waveform, language="pt", temperature=0.0, return_timestamps=False,
                                         condition_on_previous_text=False, verbose=None)
                 replies.append((result.text, (time.monotonic() - start) * 1000))
             print(f"whisper_peak_mib={mx.get_peak_memory() / 1024**2:.1f}", file=sys.stderr)
