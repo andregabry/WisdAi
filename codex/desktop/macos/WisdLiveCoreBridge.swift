@@ -1,4 +1,5 @@
 import Foundation
+import CoreLocation
 import NaturalLanguage
 
 @MainActor
@@ -6,6 +7,8 @@ enum WisdLivePublicSources {
     static let enabledKey = "wisdai.live.publicSources"
     static let weatherTermsKey = "wisdai.live.metTermsAccepted"
     private static var weatherCache: (url: URL, until: Date, object: [String: Any])?
+    static let weatherCityKey = "wisdai.live.weatherCity"
+    private static var geocodedCity: (name: String, coordinate: CLLocationCoordinate2D, timeZone: TimeZone?)?
     static let coordinatesKey = "wisdai.live.weatherCoordinates"
 
     struct Answer {
@@ -26,18 +29,47 @@ enum WisdLivePublicSources {
             return reply("As fontes públicas estão desativadas nos ajustes do WisdAI Live.")
         }
         let weather = name == "weather_forecast"
+        var forecastTimeZone: TimeZone?
+        var forecastLabel: String?
         var parts = URLComponents()
         parts.scheme = "https"
         if weather {
             guard UserDefaults.standard.bool(forKey: weatherTermsKey) else {
                 return reply("Leia e aceite os termos da fonte meteorológica nos ajustes do Live.")
             }
-            guard let (latitude, longitude) = coordinates(UserDefaults.standard.string(forKey: coordinatesKey) ?? "") else {
-                return reply("Informe nos ajustes do Live as coordenadas da região para a previsão.")
+            let city = (UserDefaults.standard.string(forKey: weatherCityKey) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let coordinate: CLLocationCoordinate2D
+            if !city.isEmpty {
+                if geocodedCity?.name != city {
+                    guard city.count <= 120 else { return reply("Informe uma cidade e a região nos ajustes.") }
+                    do {
+                        let found = try await CLGeocoder().geocodeAddressString(city)
+                        guard let first = found.first, let location = first.location else {
+                            return reply("Não encontrei essa cidade. Confira a cidade e a região nos ajustes.")
+                        }
+                        if let other = found.dropFirst().first?.location, location.distance(from: other) > 20_000 {
+                            return reply("Encontrei cidades diferentes. Acrescente o estado ou o país nos ajustes.")
+                        }
+                        geocodedCity = (city, location.coordinate, first.timeZone)
+                    } catch {
+                        return reply("O serviço de localização de cidades está indisponível.")
+                    }
+                }
+                guard let resolved = geocodedCity, resolved.name == city else {
+                    return reply("Não consegui localizar a cidade configurada.")
+                }
+                coordinate = resolved.coordinate
+                forecastTimeZone = resolved.timeZone
+                forecastLabel = city
+            } else if let (latitude, longitude) = coordinates(UserDefaults.standard.string(forKey: coordinatesKey) ?? "") {
+                coordinate = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+            } else {
+                return reply("Informe a cidade ou as coordenadas nos ajustes do Live.")
             }
             parts.host = "api.met.no"
             parts.path = "/weatherapi/locationforecast/2.0/compact"
-            parts.queryItems = [("lat", latitude), ("lon", longitude)].map {
+            parts.queryItems = [("lat", coordinate.latitude), ("lon", coordinate.longitude)].map {
                 URLQueryItem(name: $0.0, value: String(format: "%.4f", locale: Locale(identifier: "en_US_POSIX"), $0.1))
             }
         } else {
@@ -79,7 +111,8 @@ enum WisdLivePublicSources {
                       let readings = properties["timeseries"] as? [[String: Any]] else {
                     return reply("A fonte não retornou uma previsão utilizável.")
                 }
-                let calendar = Calendar.current
+                var calendar = Calendar.current
+                if let forecastTimeZone { calendar.timeZone = forecastTimeZone }
                 let tomorrow = arguments["tomorrow"] as? Bool == true
                 let now = Date()
                 let day = calendar.date(byAdding: .day, value: tomorrow ? 1 : 0, to: now) ?? now
@@ -115,7 +148,9 @@ enum WisdLivePublicSources {
                     summary.append("O vento pode chegar a \(Int((wind * 3.6).rounded())) quilômetros por hora.")
                 }
                 guard !hours.isEmpty else { return reply("A fonte não retornou dados para o período solicitado.") }
-                return Answer(speech: "Segundo o Instituto Meteorológico da Noruega, para \(period) no horário deste Mac: \(summary.joined(separator: " "))",
+                let label = forecastLabel.map { " em " + $0 } ?? ""
+                let timeBasis = forecastTimeZone == nil ? " no horário deste Mac" : " no horário local"
+                return Answer(speech: "Segundo o Instituto Meteorológico da Noruega, para \(period)\(label)\(timeBasis): \(summary.joined(separator: " "))",
                               source: URL(string: "https://api.met.no/weatherapi/locationforecast/2.0/documentation"))
             }
             guard let page = (object["pages"] as? [[String: Any]])?.first,

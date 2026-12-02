@@ -147,3 +147,11 @@ A execução longa de `5254bc8` terminou aprovada após 3.602,29 segundos e 757 
 | Previsão | `WisdLivePublicSources.lookup` | Usa precipitação e probabilidade horárias quando presentes, além de vento e temperatura, e usa a expiração do fornecedor para a cache. Dados reais do MET ainda dependem do aceite. |
 
 A revisão de produção `f0ff615ee546cd2c62806b8b25934a7268e21591` foi compilada, assinada e instalada em `/Applications/WisdAI.app`, com assinatura verificada recursivamente. O teste integrado curto passou com reinício do worker e troca de chat. A prova de produção da busca retornou conteúdo real da Wikipédia e o link. A prova simulada da previsão cobriu chuva, probabilidade, vento, expiração e cache. O volume tinha cerca de 398 MiB livres ao concluir a instalação, abaixo do espaço de trabalho esperado para empacotar o bundle de aproximadamente 650 MiB. O DMG desta revisão e a sessão física seguem pendentes.
+
+### Sprint de conclusão
+
+O [plano persistente](final-delivery-plan.md) registra os critérios, bloqueios, casos inéditos e a ordem de retomada. A limpeza de 5.208 MiB de cache Rust regenerável recuperou espaço sem remover bundles, modelos ou a venv de produção. O baseline longo permanece em `5254bc8`.
+
+A consulta híbrida explícita usa o Codex oficial, com a conta ChatGPT ativa e o modelo do composer, mediante ajuste de privacidade. O processo recebe somente a pergunta, usa diretório temporário e contrato de resposta final. Duas consultas públicas reais pelo CLI terminaram com sucesso. A consulta com contrato estruturado retornou a explicação do arco-íris com 10.326 tokens de entrada e 48 de saída. A rota ainda precisa de exercício através da interface instalada e de validação de cancelamento remoto. O modo automático local continua separado.
+
+O ensaio do Apple DictationTranscriber com `AnalysisContext` não retornou transcrição final na amostra técnica. O SpeechTranscriber retornou texto, mas perdeu os três nomes testados. A opção contextual permanece na suíte comparativa. A previsão aceita cidade e fuso retornado pela Apple nos ajustes. A consulta real ao MET continua condicionada ao aceite dos termos.

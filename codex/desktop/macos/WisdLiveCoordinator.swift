@@ -581,6 +581,8 @@ public final class WisdLiveCoordinator: ObservableObject {
     }
 
     private func cancelActiveGeneration() {
+        if let process = codexConversationProcess, process.isRunning { process.terminate() }
+        codexConversationProcess = nil
         localDecisionTask?.cancel()
         localDecisionTask = nil
         languageRetryRequest = nil
@@ -647,6 +649,95 @@ public final class WisdLiveCoordinator: ObservableObject {
     }
 
     static let automaticLocalModelKey = "wisdai.live.automaticLocalModel"
+    private var codexConversationProcess: Process?
+
+    private func askCodex(_ question: String, turnID: String) {
+        guard privacyPolicy.allowCloudEscalation else {
+            speakText("Ative consultas ao Codex nos ajustes do Live para enviar essa pergunta.", turnID: turnID)
+            return
+        }
+        guard !question.isEmpty, question.count <= 800, let workspace,
+              let account = workspace.selectedAccount, account.provider == .openai, account.isActive,
+              let sessionID = account.sessionID,
+              workspace.accountChoices.contains(where: {
+                  $0.active && $0.id == sessionID && $0.workspaceID == account.workspaceID
+              }),
+              let binary = Bundle.main.url(forAuxiliaryExecutable: "codex") else {
+            speakText("Selecione no composer a mesma conta ChatGPT ativa no Codex e tente novamente.", turnID: turnID)
+            return
+        }
+        let model = workspace.selectedModel
+        guard workspace.quotaStore.availability(accountID: account.id, modelID: model, account: account) != .exhausted else {
+            speakText("O modelo selecionado no Codex atingiu o limite da conta.", turnID: turnID)
+            return
+        }
+        let process = Process()
+        let input = Pipe()
+        let output = Pipe()
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("wisd-live-codex-" + UUID().uuidString)
+        let schema = scratch.appendingPathComponent("reply-schema.json")
+        process.executableURL = binary
+        process.currentDirectoryURL = scratch
+        process.arguments = ["exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
+                             "--sandbox", "read-only", "--disable", "shell_tool", "--disable", "view_image",
+                             "--disable", "apps", "--disable", "plugins", "--disable", "multi_agent",
+                             "--disable", "multi_agent_v2", "-c", "web_search=\"disabled\"",
+                             "--output-schema", schema.path, "--json"]
+        if model != "auto" { process.arguments?.append(contentsOf: ["--model", model]) }
+        var environment = ProcessInfo.processInfo.environment
+        environment.removeValue(forKey: "OPENAI_API_KEY")
+        process.environment = environment
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        do {
+            try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
+            let contract = #"{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}"#
+            try Data(contract.utf8).write(to: schema)
+            try process.run()
+            codexConversationProcess = process
+            let instruction = "Responda à pergunta geral em português brasileiro, em linguagem falada e com frases completas. Não alegue que executou tarefas nem consultou arquivos ou dados atuais. Pergunta:\n" + question
+            try input.fileHandleForWriting.write(contentsOf: Data(instruction.utf8))
+            try input.fileHandleForWriting.close()
+        } catch {
+            if process.isRunning { process.terminate() }
+            codexConversationProcess = nil
+            try? FileManager.default.removeItem(at: scratch)
+            speakText("Não consegui iniciar a consulta ao Codex.", turnID: turnID)
+            return
+        }
+        statusBanner = "Consultando o Codex com o modelo selecionado no composer."
+        recordPipeline("intent.codex_started")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            try? FileManager.default.removeItem(at: scratch)
+            let events = data.split(separator: 10).compactMap { try? JSONSerialization.jsonObject(with: Data($0)) as? [String: Any] }
+            let completed = events.last?["type"] as? String == "turn.completed"
+            let finalText = events.reversed().compactMap { event -> String? in
+                guard event["type"] as? String == "item.completed",
+                      let item = event["item"] as? [String: Any], item["type"] as? String == "agent_message" else { return nil }
+                return item["text"] as? String
+            }.first
+            let payload = finalText.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: String] }
+            let answer = payload?.count == 1 ? payload?["answer"] : nil
+            let success = process.terminationStatus == 0 && completed
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.currentTurnID == turnID, self.codexConversationProcess === process else { return }
+                self.codexConversationProcess = nil
+                self.languageRetryRequest = nil
+                guard success, let answer, !answer.isEmpty, answer.count <= 1_500,
+                      answer.last.map({ ".!?…".contains($0) }) == true,
+                      !answer.contains("<"), !answer.contains(">") else {
+                    self.speakText("O Codex não retornou uma resposta completa para esta consulta.", turnID: turnID)
+                    return
+                }
+                self.recordPipeline("intent.codex_completed")
+                self.deliverGeneratedAnswer(answer, turnID: turnID)
+            }
+        }
+    }
+
     private var localDecisionTask: Task<Void, Never>?
 
     private var languageRetryRequest: [String: Any]?
@@ -665,6 +756,11 @@ public final class WisdLiveCoordinator: ObservableObject {
             } else {
                 speakText("Não há uma ação pendente neste chat e projeto. Pode repetir o pedido?", turnID: turnID)
             }
+            return
+        }
+        let prefix = "consulte o codex sobre "
+        if text.lowercased().hasPrefix(prefix) {
+            askCodex(String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines), turnID: turnID)
             return
         }
         let contextStart = DispatchTime.now().uptimeNanoseconds

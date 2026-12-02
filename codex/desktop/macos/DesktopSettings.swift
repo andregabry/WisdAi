@@ -668,12 +668,19 @@ struct DesktopSettings: View {
                         get: { UserDefaults.standard.bool(forKey: WisdLivePublicSources.weatherTermsKey) },
                         set: { UserDefaults.standard.set($0, forKey: WisdLivePublicSources.weatherTermsKey) }
                     ))
-                    Text("A pesquisa envia a consulta à Wikipédia. A previsão envia as coordenadas configuradas ao MET Norway.")
+                    Text("A pesquisa envia a consulta à Wikipédia. A previsão envia a cidade à Apple para obter coordenadas e as coordenadas ao MET Norway.")
                         .font(.caption)
+                    TextField("Cidade da previsão (inclua estado ou país)", text: Binding(
+                        get: { UserDefaults.standard.string(forKey: WisdLivePublicSources.weatherCityKey) ?? "" },
+                        set: { UserDefaults.standard.set($0, forKey: WisdLivePublicSources.weatherCityKey) }
+                    ))
                     TextField("Coordenadas da previsão (latitude longitude)", text: Binding(
                         get: { UserDefaults.standard.string(forKey: WisdLivePublicSources.coordinatesKey) ?? "" },
                         set: { UserDefaults.standard.set($0, forKey: WisdLivePublicSources.coordinatesKey) }
                     ))
+                    Toggle("Permitir consultas explícitas ao Codex", isOn: $liveCoordinator.privacyPolicy.allowCloudEscalation)
+                    Text("Ao dizer ‘consulte o Codex sobre’, só a pergunta é enviada à conta ChatGPT ativa, com o modelo do composer.")
+                        .font(.caption)
                     settingsRow("Áudio", value: "Processado no Mac, sem gravação")
                 }
             }
