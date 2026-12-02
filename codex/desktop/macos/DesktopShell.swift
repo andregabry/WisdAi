@@ -68,6 +68,7 @@ struct DesktopView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var workspace: Workspace
     @ObservedObject var local: DesktopLocalData
+    @ObservedObject var liveCoordinator: WisdLiveCoordinator
     @State private var page: DesktopPage = .chat
     @State private var showSidebar = true
     @State private var showSearch = false
@@ -80,9 +81,6 @@ struct DesktopView: View {
     @State private var showEffortPopover = false
     @State private var showProjectPopover = false
     @State private var showPermissionPopover = false
-    @State private var showVoice = false
-    @State private var showVoiceConfigPopover = false
-    @State private var voicePopoverMessageID: UUID? = nil
     @State private var isScrolledToBottom = true
     @State private var suppressScrollUpDetectionUntil: Date = .distantPast
     @State private var editingMessageID: UUID? = nil
@@ -118,7 +116,7 @@ struct DesktopView: View {
 
     private var canSend: Bool {
         (workspace.ready || workspace.selectedAccount != nil || local.activeAccount != nil) &&
-            !workspace.accountBusy && !workspace.recording && hasPromptText
+            !workspace.accountBusy && hasPromptText
     }
 
     var body: some View {
@@ -134,7 +132,8 @@ struct DesktopView: View {
                     let minSidebar: Double = 200.0
                     let minInspector: Double = 280.0
                     let usableWidth = max(320.0, totalWidth - handlesWidth)
-                    let minCenter: Double = min(480.0, max(320.0, usableWidth - (showLeftSidebar ? minSidebar : 0.0) - (showInspector ? minInspector : 0.0)))
+                    let reservedSide = (showLeftSidebar ? minSidebar : 0.0) + (showInspector ? minInspector : 0.0)
+                    let minCenter: Double = min(460.0, max(280.0, usableWidth - reservedSide))
 
                     let maxInspector = max(minInspector, min(880.0, usableWidth - minCenter - (showLeftSidebar ? minSidebar : 0.0)))
                     let activeInspectorWidth = showInspector ? min(maxInspector, max(minInspector, inspectorWidth)) : 0.0
@@ -160,7 +159,7 @@ struct DesktopView: View {
                                 .clipped()
                                 .zIndex(0)
                         } else if page == .settings {
-                            DesktopSettings(workspace: workspace, local: local, selection: $settingsTab, page: $page)
+                            DesktopSettings(workspace: workspace, local: local, liveCoordinator: liveCoordinator, selection: $settingsTab, page: $page)
                                 .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
                                 .clipped()
                                 .zIndex(0)
@@ -197,6 +196,7 @@ struct DesktopView: View {
                             .transition(.move(edge: .trailing).combined(with: .opacity))
                             .zIndex(2)
                         }
+
                     }
                     .animation(.easeInOut(duration: 0.18), value: showInspector)
                     .animation(.easeInOut(duration: 0.18), value: showSidebar)
@@ -218,6 +218,11 @@ struct DesktopView: View {
                             }
                         }
                         .keyboardShortcut("b", modifiers: [.command, .option])
+
+                        Button("") {
+                            if page == .chat { liveCoordinator.presentSession() }
+                        }
+                        .keyboardShortcut("l", modifiers: [.command, .option])
                     }
                     .opacity(0)
                     .allowsHitTesting(false)
@@ -234,11 +239,22 @@ struct DesktopView: View {
         .onReceive(timer) { _ in workspace.recovery.tick(); local.runDue(using: workspace) }
         .onChange(of: workspace.ready) { local.runDue(using: workspace) }
         .onChange(of: workspace.accountIdentity) { local.runDue(using: workspace) }
-        .onChange(of: workspace.project) { rememberProject() }
+        .onChange(of: workspace.project) {
+            if liveCoordinator.isSessionPresented { liveCoordinator.dismissSession() }
+            rememberProject()
+        }
+        .onChange(of: workspace.selected) { old, new in
+            if old != nil && old != new && liveCoordinator.isSessionPresented {
+                liveCoordinator.dismissSession()
+            }
+        }
+        .onChange(of: page) {
+            if page != .chat && liveCoordinator.isSessionPresented { liveCoordinator.dismissSession() }
+        }
         .sheet(isPresented: $showSearch) { searchDialog.presentationBackground(.clear) }
         .sheet(item: $renameThread) { thread in renameDialog(thread).presentationBackground(.clear) }
         .sheet(isPresented: $showSettings) {
-            DesktopSettings(workspace: workspace, local: local, selection: $settingsTab, page: $settingsDestination)
+            DesktopSettings(workspace: workspace, local: local, liveCoordinator: liveCoordinator, selection: $settingsTab, page: $settingsDestination)
                 .frame(width: 980, height: 720)
                 .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(WisdTheme.border(.dark), lineWidth: 1))
@@ -787,6 +803,28 @@ struct DesktopView: View {
                             .frame(width: 34, height: 34).modifier(DesktopHover(selected: workspace.temporaryChat))
                     }.accessibilityLabel("Chat temporário").disabled(workspace.busy)
 
+                    // Botão WisdAI Live (Voz Conversacional MLX Local)
+                    Button {
+                        liveCoordinator.presentSession()
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: liveCoordinator.isSessionActive ? "waveform.circle.fill" : "waveform.circle")
+                                .font(.system(size: 15))
+                                .foregroundStyle(liveCoordinator.isSessionActive ? WisdTheme.success : (liveCoordinator.isSessionPresented ? WisdTheme.iconAccent : DesktopStyle.muted))
+                                .frame(width: 32, height: 32)
+                                .background(liveCoordinator.isSessionPresented ? WisdTheme.accent.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                            if liveCoordinator.isSessionActive {
+                                Circle()
+                                    .fill(WisdTheme.success)
+                                    .frame(width: 7, height: 7)
+                                    .offset(x: -2, y: 2)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Abrir WisdAI Live")
+                    .help("Alternar WisdAI Live (⌘⌥L)")
+
                     // Ícone de janela lateral direita SEMPRE DISPONÍVEL (Navegador e Terminal do Agente)
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) {
@@ -812,16 +850,10 @@ struct DesktopView: View {
             if workspace.messages.isEmpty {
                 home
             } else {
-                ZStack(alignment: .bottom) {
-                    transcript
-                    if workspace.voice.isVoiceModeActive {
-                        FloatingVoiceOrbOverlayView(workspace: workspace, voice: workspace.voice, coverBackground: true)
-                            .transition(.opacity)
-                    }
-                }
+                transcript
                 approvals
                 errorBanner
-                composer.padding(.horizontal, 28).padding(.bottom, 18)
+                chatComposer.padding(.horizontal, 28).padding(.bottom, 18)
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
@@ -867,39 +899,26 @@ struct DesktopView: View {
 
     private var home: some View {
         GeometryReader { geometry in
-            ZStack {
-                ScrollView {
-                    VStack(spacing: 0) {
-                        Color.clear.frame(height: max(50, geometry.size.height * 0.28))
-                        BrandLogoView(height: 56).padding(.bottom, 24)
-                        let currentProjectName = local.projects.first(where: { $0.matchesPath(workspace.project?.path ?? "") })?.name ?? workspace.project?.lastPathComponent
-                        Text(workspace.temporaryChat ? "Chat temporário" : currentProjectName != nil ? "O que vamos fazer em \(currentProjectName!)?" : "Por onde começamos?")
-                            .font(.system(size: 26, weight: .regular)).multilineTextAlignment(.center)
-                            .padding(.bottom, workspace.voice.isVoiceModeActive ? 196 : 36)
-                        composer
-                        VStack(spacing: 6) {
-                            suggestion("Revisar as alterações do projeto", icon: "arrow.triangle.branch",
-                                       prompt: "Revise as alterações atuais do projeto e aponte riscos e testes pendentes.")
-                            suggestion("Continuar o desenvolvimento", icon: "terminal",
-                                       prompt: "Leia o progresso documentado neste projeto e continue a próxima tarefa pendente.")
-                            suggestion("Agendar uma tarefa", icon: "calendar.badge.clock", prompt: nil)
-                        }.padding(.top, 26)
-                        errorBanner.padding(.top, 12)
-                        Spacer(minLength: 48)
-                    }.frame(minWidth: 0, maxWidth: 768).padding(.horizontal, 28).frame(minWidth: 0, maxWidth: .infinity)
-                }.scrollIndicators(.hidden).clipped()
-
-                if workspace.voice.isVoiceModeActive {
-                    VStack(spacing: 0) {
-                        FloatingVoiceOrbOverlayView(workspace: workspace, voice: workspace.voice, coverBackground: true)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        Spacer(minLength: 0).frame(height: max(120, geometry.size.height * 0.36))
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .allowsHitTesting(true)
-                    .transition(.opacity)
-                }
-            }
+            ScrollView {
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: max(50, geometry.size.height * 0.28))
+                    BrandLogoView(height: 56).padding(.bottom, 24)
+                    let currentProjectName = local.projects.first(where: { $0.matchesPath(workspace.project?.path ?? "") })?.name ?? workspace.project?.lastPathComponent
+                    Text(workspace.temporaryChat ? "Chat temporário" : currentProjectName != nil ? "O que vamos fazer em \(currentProjectName!)?" : "Por onde começamos?")
+                        .font(.system(size: 26, weight: .regular)).multilineTextAlignment(.center)
+                        .padding(.bottom, 36)
+                    chatComposer
+                    VStack(spacing: 6) {
+                        suggestion("Revisar as alterações do projeto", icon: "arrow.triangle.branch",
+                                   prompt: "Revise as alterações atuais do projeto e aponte riscos e testes pendentes.")
+                        suggestion("Continuar o desenvolvimento", icon: "terminal",
+                                   prompt: "Leia o progresso documentado neste projeto e continue a próxima tarefa pendente.")
+                        suggestion("Agendar uma tarefa", icon: "calendar.badge.clock", prompt: nil)
+                    }.padding(.top, 26)
+                    errorBanner.padding(.top, 12)
+                    Spacer(minLength: 48)
+                }.frame(minWidth: 0, maxWidth: 768).padding(.horizontal, 28).frame(minWidth: 0, maxWidth: .infinity)
+            }.scrollIndicators(.hidden).clipped()
         }
         .clipped()
     }
@@ -917,101 +936,19 @@ struct DesktopView: View {
         }
     }
 
+    private var chatComposer: some View {
+        VStack(spacing: 18) {
+            if liveCoordinator.isSessionPresented {
+                WisdLiveVoiceOrb(coordinator: liveCoordinator, audio: liveCoordinator.audioEngine)
+                    .transition(.opacity)
+            }
+            composer
+        }
+        .animation(.easeInOut(duration: 0.18), value: liveCoordinator.isSessionPresented)
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if !workspace.voice.isVoiceModeActive && (workspace.voice.dictationPhase == .starting || workspace.voice.dictationPhase == .recording || workspace.voice.dictationPhase == .processing) {
-                InlineDictationBarView(voice: workspace.voice, onSendNow: { transcribed in
-                    appendDictatedDraftAndSend(transcribed, sendImmediately: true)
-                }, onAcceptOnly: { transcribed in
-                    appendDictatedDraftAndSend(transcribed, sendImmediately: false)
-                })
-            } else if let recovery = workspace.voice.dictationRecovery {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.orange)
-                    Text(recovery.reason)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(DesktopStyle.ink)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                    if !recovery.recoveredText.isEmpty {
-                        Button("Inserir texto") {
-                            appendDictatedDraftAndSend(recovery.recoveredText, sendImmediately: false)
-                            workspace.voice.dismissDictationRecovery()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    if recovery.canRetry {
-                        Button("Tentar") {
-                            workspace.voice.dismissDictationRecovery()
-                            startInlineDictation()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    if recovery.reason.localizedCaseInsensitiveContains("Ajustes") || recovery.reason.localizedCaseInsensitiveContains("Permita") || recovery.reason.localizedCaseInsensitiveContains("Microfone") {
-                        Button("Ajustes…") {
-                            workspace.voice.openPrivacySettings()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    Button {
-                        workspace.voice.dismissDictationRecovery()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(DesktopStyle.muted)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.orange.opacity(0.28), lineWidth: 1))
-                .padding(.horizontal, 10)
-            } else if let err = workspace.voice.voiceErrorMessage, !err.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.red)
-                    Text(err)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.red)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                    Button("Tentar") {
-                        startInlineDictation()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    if err.localizedCaseInsensitiveContains("Ajustes") || err.localizedCaseInsensitiveContains("Permita") || err.localizedCaseInsensitiveContains("Microfone") || err.localizedCaseInsensitiveContains("Reconhecimento") {
-                        Button("Ajustes…") {
-                            workspace.voice.openPrivacySettings()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    Button {
-                        workspace.voice.voiceErrorMessage = nil
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(DesktopStyle.muted)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.red.opacity(0.28), lineWidth: 1))
-                .padding(.horizontal, 10)
-            }
-
             // Barra com seletor de projeto do chat: exibida apenas na criação de um novo chat (quando não há mensagens ainda)
             if workspace.messages.isEmpty {
                 HStack(spacing: 8) {
@@ -1092,7 +1029,7 @@ struct DesktopView: View {
                 .buttonStyle(.plain)
                 .fixedSize()
                 .accessibilityLabel("Adicionar arquivos e mais")
-                .disabled(workspace.busy || workspace.recording)
+                .disabled(workspace.busy)
                 .popover(isPresented: $showAttachments, arrowEdge: .top) { attachmentMenu }
 
                 // Seletor de Modelo de IA
@@ -1220,115 +1157,56 @@ struct DesktopView: View {
 
                 Spacer(minLength: 4)
 
-                // Lado direito: botões de voz, microfone e enviar agrupados lado a lado
-                HStack(spacing: 6) {
-                    // Ativar modo de conversação por voz estilo Codex
-                    Button {
-                        workspace.toggleVoiceConversation()
-                    } label: {
-                        HStack(spacing: 5) {
-                            if workspace.voice.isVoiceModeActive {
-                                CodexHorizonOrbView(
-                                    phase: workspace.voice.voicePhase,
-                                    activity: workspace.voice.voiceActivity,
-                                    levels: workspace.voice.orbLevels,
-                                    palette: workspace.voice.orbPalette,
-                                    isMuted: workspace.voice.isMuted,
-                                    size: 16
-                                )
-                                Text(workspace.voice.voicePhase == .starting ? "Iniciando" : "Voz ativa")
-                                    .font(.system(size: 11, weight: .medium))
-                            } else {
+                if liveCoordinator.isSessionPresented {
+                    WisdLiveComposerControls(coordinator: liveCoordinator, audio: liveCoordinator.audioEngine)
+                } else {
+                    HStack(spacing: 6) {
+                        Button {
+                            liveCoordinator.presentSession()
+                        } label: {
+                            HStack(spacing: 4) {
                                 Image(systemName: "waveform")
-                                    .font(.system(size: 14, weight: .semibold))
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                if liveCoordinator.isSessionActive {
+                                    Text(liveCoordinator.currentPersonality.name)
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
                             }
-                        }
-                        .foregroundStyle(workspace.voice.isVoiceModeActive ? Color.white : WisdTheme.softAccentText)
-                        .padding(.horizontal, workspace.voice.isVoiceModeActive ? 10 : 8)
-                        .frame(height: 32)
-                        .background(
-                            workspace.voice.isVoiceModeActive ? WisdTheme.accent : WisdTheme.accent.opacity(0.14),
-                            in: Capsule()
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                    .accessibilityLabel(workspace.voice.isVoiceModeActive ? "Encerrar conversa por voz" : (workspace.messages.isEmpty ? "Iniciar novo chat por voz" : "Iniciar conversa por voz"))
-                    .help(workspace.messages.isEmpty ? "Iniciar novo chat por voz · Clique direito para ajustar voz" : "Iniciar conversa por voz · Clique direito para ajustar voz")
-                    .contextMenu {
-                        ForEach(AgentVoiceGender.allCases) { gender in
-                            Button {
-                                workspace.voice.selectedVoiceID = "auto"
-                                workspace.voice.voiceGender = gender
-                            } label: {
-                                Label(
-                                    "Voz: \(gender.displayName)\(workspace.voice.voiceGender == gender ? " ✓" : "")",
-                                    systemImage: gender.iconName
-                                )
-                            }
-                        }
-                        Divider()
-                        Button {
-                            workspace.voice.previewVoice()
-                        } label: {
-                            Label("Testar voz atual", systemImage: "play.circle")
-                        }
-                        Button {
-                            showVoiceConfigPopover = true
-                        } label: {
-                            Label("Configurar voz, orbe e velocidade…", systemImage: "slider.horizontal.3")
-                        }
-                    }
-                    .popover(isPresented: $showVoiceConfigPopover, arrowEdge: .top) {
-                        VoiceSelectorPopoverView(voice: workspace.voice)
-                            .presentationBackground(.clear)
-                    }
-
-                    // Botão de ditado por voz estilo Codex (onda contínua + inserção ao texto)
-                    Button {
-                        if workspace.voice.isVoiceModeActive && workspace.voice.isSpeaking {
-                            workspace.voice.interruptAndListen()
-                        } else if workspace.voice.isVoiceModeActive {
-                            workspace.voice.toggleMute()
-                        } else if workspace.voice.dictationPhase == .recording || workspace.voice.dictationPhase == .starting || workspace.voice.isListening {
-                            workspace.voice.stopDictation(cancel: false)
-                        } else {
-                            startInlineDictation()
-                        }
-                    } label: {
-                        let isDictatingActive = workspace.voice.dictationPhase == .recording || workspace.voice.dictationPhase == .starting || (workspace.voice.isListening && !workspace.voice.isVoiceModeActive)
-                        Image(systemName: (workspace.voice.isMuted && workspace.voice.isVoiceModeActive) ? "mic.slash.fill" : (isDictatingActive || (workspace.voice.isVoiceModeActive && !workspace.voice.isMuted) ? "mic.fill" : "mic"))
-                            .font(.system(size: 15, weight: .regular))
-                            .foregroundStyle((isDictatingActive || (workspace.voice.isMuted && workspace.voice.isVoiceModeActive)) ? Color.red : Color(white: 0.8))
-                            .frame(width: 30, height: 32)
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                    .accessibilityLabel(workspace.voice.dictationPhase == .recording ? "Parar ditado" : "Ditar por voz")
-                    .help(workspace.voice.dictationPhase == .recording ? "Finalizar ditado" : "Ditar mensagem por voz")
-
-                    // Botão de Enviar Mensagem / Parar geração / Intervir
-                    Button {
-                        if workspace.busy && !hasPromptText {
-                            workspace.interrupt()
-                        } else if canSend {
-                            send()
-                        }
-                    } label: {
-                        let isStop = workspace.busy && !hasPromptText
-                        Image(systemName: isStop ? "stop.fill" : "arrow.up")
-                            .font(.system(size: 14, weight: .bold))
-                            .frame(width: 32, height: 32)
-                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, liveCoordinator.isSessionActive ? 9 : 0)
+                            .frame(minWidth: 32, minHeight: 32, maxHeight: 32)
+                            .foregroundStyle(liveCoordinator.isSessionActive ? .white : DesktopStyle.muted)
                             .background(
-                                isStop ? Color.red : (canSend ? Color(red: 0.43, green: 0.28, blue: 0.72) : Color(white: 0.28)),
-                                in: Circle()
+                                liveCoordinator.isSessionActive ? WisdTheme.success : DesktopStyle.hover,
+                                in: Capsule()
                             )
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .accessibilityLabel("Conversar ao vivo com WisdAI Live")
+                        .help("Abrir WisdAI Live e iniciar voz local (\(liveCoordinator.currentPersonality.name))")
+
+                        Button {
+                            if workspace.busy && !hasPromptText {
+                                workspace.interrupt()
+                            } else if canSend {
+                                send()
+                            }
+                        } label: {
+                            let isStop = workspace.busy && !hasPromptText
+                            Image(systemName: isStop ? "stop.fill" : "arrow.up")
+                                .font(.system(size: 14, weight: .bold))
+                                .frame(width: 32, height: 32)
+                                .foregroundStyle(Color.white)
+                                .background(
+                                    isStop ? Color.red : (canSend ? Color(red: 0.43, green: 0.28, blue: 0.72) : Color(white: 0.28)),
+                                    in: Circle()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .disabled(!canSend && !workspace.busy)
+                        .accessibilityLabel(workspace.busy && !hasPromptText ? "Parar geração" : "Enviar mensagem")
                     }
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                    .disabled(!canSend && !workspace.busy)
-                    .accessibilityLabel(workspace.busy && !hasPromptText ? "Parar geração" : "Enviar mensagem")
                 }
             }
             .padding(.horizontal, 14)
@@ -1344,30 +1222,6 @@ struct DesktopView: View {
     private func send() {
         guard canSend else { return }
         workspace.send()
-    }
-
-    private func startInlineDictation() {
-        let baseDraft = workspace.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        workspace.voice.startDictation(
-            onLiveUpdate: { _ in },
-            onFinalResult: { finalText in
-                appendDictatedDraftAndSend(finalText, existingBase: baseDraft, sendImmediately: false)
-            }
-        )
-    }
-
-    private func appendDictatedDraftAndSend(_ text: String, existingBase: String? = nil, sendImmediately: Bool) {
-        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
-        let current = existingBase ?? workspace.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if current.isEmpty {
-            workspace.prompt = clean
-        } else if !current.contains(clean) {
-            workspace.prompt = current + " " + clean
-        }
-        if sendImmediately {
-            workspace.send()
-        }
     }
 
     private var projectSelectorPopover: some View {
@@ -1480,7 +1334,7 @@ struct DesktopView: View {
                 }
             }
         }
-        .disabled(workspace.busy || workspace.recording)
+        .disabled(workspace.busy)
         .presentationBackground(.clear)
     }
 
@@ -1888,7 +1742,7 @@ struct DesktopView: View {
                 }
 
                 // Botão flutuante para voltar rapidamente à última interação quando o usuário rolar para cima
-                if !isScrolledToBottom && !workspace.messages.isEmpty && !workspace.voice.isVoiceModeActive {
+                if !isScrolledToBottom && !workspace.messages.isEmpty {
                     Button {
                         scrollToBottomSettling(proxy, animated: true)
                     } label: {
@@ -2017,44 +1871,6 @@ struct DesktopView: View {
             Button {
                 NSPasteboard.general.clearContents(); NSPasteboard.general.setString(message.text, forType: .string)
             } label: { Image(systemName: "doc.on.doc") }.accessibilityLabel("Copiar resposta")
-            Button {
-                if workspace.voice.isSpeaking {
-                    workspace.voice.stopSpeaking()
-                } else {
-                    workspace.speak(message.text)
-                }
-            } label: {
-                Image(systemName: workspace.voice.isSpeaking ? "speaker.slash.fill" : "speaker.wave.2")
-            }
-            .accessibilityLabel(workspace.voice.isSpeaking ? "Parar leitura" : "Ouvir resposta")
-
-            Button {
-                voicePopoverMessageID = (voicePopoverMessageID == message.id) ? nil : message.id
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: workspace.voice.voiceGender.iconName)
-                        .font(.system(size: 11))
-                    Text(workspace.voice.voiceGender.displayName)
-                        .font(.system(size: 11, weight: .medium))
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8.5, weight: .semibold))
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(DesktopStyle.hover.opacity(0.65), in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Escolher voz do agente")
-            .popover(
-                isPresented: Binding(
-                    get: { voicePopoverMessageID == message.id },
-                    set: { if !$0 && voicePopoverMessageID == message.id { voicePopoverMessageID = nil } }
-                ),
-                arrowEdge: .top
-            ) {
-                VoiceSelectorPopoverView(voice: workspace.voice)
-                    .presentationBackground(.clear)
-            }
         }.font(.system(size: 12)).foregroundStyle(DesktopStyle.muted).padding(.top, 2)
     }
 
@@ -2258,243 +2074,6 @@ struct DesktopView: View {
                     .font(.system(size: 13))
                     .foregroundStyle(WisdTheme.ink(colorScheme))
             }
-        }
-    }
-
-    // Barra inline reativa movida para InlineVoiceBarView (abaixo) para observar @Published de VoiceController.
-
-    private var voiceDialog: some View {
-        VStack(spacing: 16) {
-            // Header
-            HStack {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(workspace.voice.isListening ? Color.green : (workspace.voice.isSpeaking ? Color.blue : Color.orange))
-                        .frame(width: 8, height: 8)
-                    Text("Assistente de Voz no Chat")
-                        .font(.system(size: 14, weight: .semibold))
-                }
-                Spacer()
-                Button {
-                    workspace.voice.stopVoiceConversation()
-                    workspace.speakReplies = false
-                    showVoice = false
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(DesktopStyle.muted)
-                        .padding(6)
-                        .background(DesktopStyle.surface, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Fechar controle por voz")
-            }
-
-            Spacer(minLength: 8)
-
-            // Dynamic Audio Reactive Sphere
-            ZStack {
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: workspace.voice.isListening ?
-                                [Color.green.opacity(0.8), Color.blue, DesktopStyle.accent] :
-                                (workspace.voice.isSpeaking ?
-                                    [Color.cyan, Color.purple, Color.blue] :
-                                    [Color.blue.opacity(0.7), Color.indigo, DesktopStyle.accent]),
-                            center: .topLeading,
-                            startRadius: 8,
-                            endRadius: 160
-                        )
-                    )
-                    .frame(width: 140, height: 140)
-                    .scaleEffect(workspace.voice.isListening ? (1.0 + CGFloat(workspace.voice.audioLevel) * 0.45) : (workspace.voice.isSpeaking ? 1.08 : 1.0))
-                    .shadow(
-                        color: (workspace.voice.isListening ? Color.green : Color.blue).opacity(workspace.voice.isListening ? 0.6 : 0.35),
-                        radius: CGFloat(20.0 + workspace.voice.audioLevel * 30.0)
-                    )
-                    .animation(.spring(response: 0.25, dampingFraction: 0.6), value: workspace.voice.audioLevel)
-                    .animation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true), value: workspace.voice.isSpeaking)
-
-                Image(systemName: workspace.voice.isListening ? "waveform" : (workspace.voice.isSpeaking ? "speaker.wave.3.fill" : (workspace.busy ? "gearshape.arrow.triangle.2.circlepath" : "mic.fill")))
-                    .font(.system(size: 40, weight: .medium))
-                    .foregroundStyle(.white)
-                    .shadow(radius: 4)
-            }
-            .frame(height: 160)
-
-            // Status Title
-            VStack(spacing: 6) {
-                Text(
-                    workspace.voice.isSpeaking ? "WisdAI respondendo…" :
-                    (workspace.busy ? "Pensando na resposta…" :
-                    (workspace.voice.isListening ? "Ouvindo você…" : "Pronto para conversar"))
-                )
-                .font(.system(size: 22, weight: .bold))
-
-                Text(workspace.voice.voiceFeedbackStatus ?? "Converse naturalmente — suas falas e respostas aparecem direto no chat.")
-                    .font(.system(size: 13))
-                    .foregroundStyle(DesktopStyle.muted)
-                    .multilineTextAlignment(.center)
-            }
-
-            // Real-time speech transcription bubble
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Label("Conversa ao vivo:", systemImage: "quote.bubble")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(DesktopStyle.muted)
-                    Spacer()
-                }
-
-                Text(
-                    !workspace.voice.liveTranscribedText.isEmpty ?
-                        workspace.voice.liveTranscribedText :
-                        (workspace.prompt.isEmpty ? "Fale normalmente em português como se estivesse digitando no chat..." : workspace.prompt)
-                )
-                .font(.system(size: 13, weight: .regular))
-                .foregroundStyle(!workspace.voice.liveTranscribedText.isEmpty || !workspace.prompt.isEmpty ? Color.primary : DesktopStyle.muted.opacity(0.8))
-                .lineLimit(4)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
-                .background(DesktopStyle.surface, in: RoundedRectangle(cornerRadius: 12))
-            }
-            .padding(.horizontal, 8)
-
-            if let errorMsg = workspace.voice.voiceErrorMessage {
-                Text(errorMsg)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.red)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 10)
-            }
-
-            Spacer(minLength: 8)
-
-            // Settings toggles
-            VStack(spacing: 10) {
-                HStack(spacing: 8) {
-                    Text("Voz")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(DesktopStyle.muted)
-                    Spacer()
-                    ForEach(AgentVoiceGender.allCases) { gender in
-                        let selected = workspace.voice.voiceGender == gender
-                        Button {
-                            workspace.voice.selectedVoiceID = "auto"
-                            workspace.voice.voiceGender = gender
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: gender.iconName)
-                                    .font(.system(size: 11))
-                                Text(gender.displayName)
-                                    .font(.system(size: 11.5, weight: .semibold))
-                            }
-                            .foregroundStyle(selected ? Color.white : Color.primary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(
-                                Capsule().fill(selected ? WisdTheme.accent : DesktopStyle.surface)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    Button {
-                        workspace.voice.previewVoice()
-                    } label: {
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 10.5))
-                            .padding(6)
-                            .background(DesktopStyle.surface, in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Testar voz selecionada")
-                }
-
-                Toggle("Conversa contínua no chat", isOn: $workspace.voice.continuousConversation)
-                    .toggleStyle(.switch)
-                    .font(.system(size: 12))
-            }
-            .frame(width: 320)
-            .padding(.horizontal, 10)
-
-            // Main Action Button
-            HStack(spacing: 12) {
-                if workspace.busy {
-                    Button {
-                        workspace.interrupt()
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "stop.fill")
-                            Text("Interromper Resposta")
-                        }
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                } else if workspace.voice.isSpeaking {
-                    Button {
-                        workspace.voice.interruptAndListen()
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "speaker.slash.fill")
-                            Text("Pausar Áudio e Falar Novamente")
-                        }
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.blue)
-                } else if workspace.voice.isListening {
-                    Button {
-                        let spokenText = workspace.voice.stopListening()
-                        if !spokenText.isEmpty {
-                            workspace.prompt = spokenText
-                            send()
-                        }
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "arrow.up.circle.fill")
-                            Text("Enviar para o Chat")
-                        }
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
-                    .disabled(workspace.voice.liveTranscribedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                } else {
-                    Button {
-                        workspace.voice.startListening()
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "mic.fill")
-                            Text("Começar a Falar")
-                        }
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.blue)
-                }
-            }
-            .padding(.horizontal, 12)
-        }
-        .padding(24)
-        .frame(width: 480, height: 570)
-        .background(DesktopStyle.canvas)
-        .onAppear {
-            workspace.voice.isVoiceModeActive = true
-            workspace.voice.startListening()
-        }
-        .onDisappear {
-            workspace.voice.isVoiceModeActive = false
-            workspace.voice.stopListening()
         }
     }
 }
@@ -3479,486 +3058,6 @@ private struct MarkdownCodeBlock: View {
         }
         .background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(DesktopStyle.line.opacity(0.75), lineWidth: 1))
-    }
-}
-
-private struct InlineDictationBarView: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject var voice: VoiceController
-    let onSendNow: (String) -> Void
-    let onAcceptOnly: (String) -> Void
-
-    private var elapsedLabel: String {
-        let totalSecs = max(0, voice.recordingDurationMs / 1000)
-        return String(format: "%d:%02d", totalSecs / 60, totalSecs % 60)
-    }
-
-    var body: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 6) {
-                if voice.dictationPhase == .processing {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else {
-                    Circle()
-                        .fill(voice.dictationPhase == .recording ? Color.red : Color.orange)
-                        .frame(width: 7, height: 7)
-                }
-                Text(voice.dictationPhase == .processing ? "Transcrevendo…" : (voice.dictationPhase == .starting ? "Preparando…" : elapsedLabel))
-                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(voice.dictationPhase == .recording ? Color.red : DesktopStyle.muted)
-            }
-            .fixedSize()
-
-            VStack(alignment: .leading, spacing: 2) {
-                CodexWaveformCanvasView(
-                    mode: .scrolling,
-                    samples: voice.dictationWaveformHistory,
-                    levels: voice.orbLevels,
-                    isActive: voice.dictationPhase == .recording || voice.dictationPhase == .processing,
-                    isProcessing: voice.dictationPhase == .processing,
-                    isMuted: false,
-                    tint: voice.dictationPhase == .recording ? WisdTheme.iconAccent : DesktopStyle.muted
-                )
-                .frame(height: 18)
-
-                if !voice.liveTranscribedText.isEmpty {
-                    Text(voice.liveTranscribedText)
-                        .font(.system(size: 11))
-                        .foregroundStyle(DesktopStyle.muted)
-                        .lineLimit(1)
-                }
-            }
-
-            Button {
-                voice.stopDictation(cancel: true)
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(DesktopStyle.muted)
-                    .frame(width: 24, height: 24)
-                    .background(DesktopStyle.hover, in: Circle())
-            }
-            .buttonStyle(.plain)
-            .help("Cancelar ditado")
-
-            Button {
-                voice.stopDictation(cancel: false, onFinal: onAcceptOnly)
-            } label: {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(WisdTheme.ink(colorScheme))
-                    .frame(width: 26, height: 26)
-                    .background(WisdTheme.elevated(colorScheme), in: Circle())
-            }
-            .buttonStyle(.plain)
-            .disabled(voice.dictationPhase == .processing)
-            .help("Inserir transcrição na caixa de texto")
-
-            Button {
-                voice.stopDictation(cancel: false, onFinal: onSendNow)
-            } label: {
-                Image(systemName: "arrow.up")
-                    .font(.system(size: 11.5, weight: .bold))
-                    .foregroundStyle(Color.white)
-                    .frame(width: 26, height: 26)
-                    .background(WisdTheme.accent, in: Circle())
-            }
-            .buttonStyle(.plain)
-            .disabled(voice.dictationPhase == .processing)
-            .help("Parar ditado e enviar mensagem")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(DesktopStyle.surface.opacity(0.95), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(WisdTheme.accent.opacity(0.28), lineWidth: 1)
-        )
-        .padding(.horizontal, 10)
-        .padding(.top, 4)
-    }
-}
-
-private struct FloatingVoiceOrbOverlayView: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject var workspace: Workspace
-    @ObservedObject var voice: VoiceController
-    var coverBackground: Bool = true
-    @State private var hoverClose = false
-
-    private var hasPermissionBlock: Bool {
-        guard let err = voice.voiceErrorMessage else { return false }
-        return err.localizedCaseInsensitiveContains("Ajustes")
-            || err.localizedCaseInsensitiveContains("Permita")
-            || err.localizedCaseInsensitiveContains("Microfone")
-            || err.localizedCaseInsensitiveContains("Reconhecimento")
-    }
-
-    var body: some View {
-        if voice.orchestrator.showVoiceHUDWindow || voice.orchestrator.presentationMode != .floatingOverlay {
-            VoiceHUDModalView(workspace: workspace, orchestrator: voice.orchestrator)
-        } else {
-            ZStack(alignment: .bottom) {
-                if coverBackground {
-                    // Fundo overlay translúcido (60% de transparência) deixando o chat visível atrás
-                    ZStack {
-                        Rectangle()
-                            .fill(.ultraThinMaterial)
-                            .opacity(0.28)
-                        Color.black
-                            .opacity(colorScheme == .dark ? 0.60 : 0.42)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .allowsHitTesting(false)
-                }
-
-                VStack(spacing: 20) {
-                    // Animação circular WisdAI pura sem contorno ao redor, centralizada acima do campo de entrada
-                    Button {
-                        if voice.isSpeaking || voice.orchestrator.state == .assistantSpeaking {
-                            voice.interruptAndListen()
-                        }
-                    } label: {
-                        WisdBrandVoiceOrbView(
-                            size: 98,
-                            palette: voice.orchestrator.orbPalette,
-                            state: voice.orchestrator.isVoiceSessionActive ? voice.orchestrator.state : (voice.isSpeaking ? .assistantSpeaking : (voice.isProcessing ? .processing : .listening)),
-                            levels: voice.orchestrator.isVoiceSessionActive ? voice.orchestrator.audioEngine.liveLevels : voice.orbLevels
-                        )
-                        .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Assistente de voz WisdAI ativo")
-
-                    // Botão X exatos 20px abaixo, centralizado, como modal circular translúcido sem contorno
-                    Button {
-                        voice.stopVoiceConversation()
-                        workspace.speakReplies = false
-                    } label: {
-                        ZStack {
-                            Circle()
-                                .fill(.ultraThinMaterial)
-                                .opacity(0.60)
-                            Circle()
-                                .fill(hoverClose ? Color.red.opacity(0.62) : Color.black.opacity(0.42))
-                                .shadow(color: Color.black.opacity(0.28), radius: 12, y: 4)
-
-                            Image(systemName: "xmark")
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundStyle(Color.white.opacity(0.95))
-                        }
-                        .frame(width: 40, height: 40)
-                        .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { hoverClose = $0 }
-                    .accessibilityLabel("Encerrar assistente de voz")
-
-                    HStack(spacing: 8) {
-                        Button {
-                            voice.toggleMute()
-                        } label: {
-                            Image(systemName: voice.isMuted ? "mic.slash.fill" : "mic.fill")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(voice.isMuted ? Color.red : Color.white.opacity(0.92))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color.black.opacity(0.45), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            voice.orchestrator.openHUDWindow(expanded: true)
-                        } label: {
-                            Label(voice.orchestrator.state.displayTitle, systemImage: "arrow.up.left.and.arrow.down.right")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(Color.white.opacity(0.92))
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(Color.black.opacity(0.45), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    if let err = voice.voiceErrorMessage ?? voice.orchestrator.lastErrorSummary,
-                       !err.isEmpty,
-                       (voice.orchestrator.state == .error || voice.voiceErrorMessage != nil) {
-                        VStack(spacing: 8) {
-                            Text(err)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.white)
-                                .multilineTextAlignment(.center)
-                                .lineLimit(4)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(Color.red.opacity(0.82), in: RoundedRectangle(cornerRadius: 10))
-
-                            HStack(spacing: 8) {
-                                Button("Reiniciar Motor") {
-                                    Task {
-                                        await voice.orchestrator.restartVoiceEngine()
-                                    }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-
-                                Button("Diagnóstico") {
-                                    voice.orchestrator.openHUDWindow(expanded: true)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-
-                                if hasPermissionBlock {
-                                    Button("Ajustes…") {
-                                        voice.openPrivacySettings()
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                }
-                            }
-                        }
-                        .frame(maxWidth: 420)
-                    } else if hasPermissionBlock {
-                        Button("Autorizar microfone nos Ajustes…") {
-                            voice.openPrivacySettings()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-                .padding(.bottom, 22)
-            }
-            .frame(maxWidth: .infinity, maxHeight: coverBackground ? .infinity : nil, alignment: .bottom)
-            .sheet(isPresented: Binding(
-                get: { voice.orchestrator.showConsentDialog },
-                set: { voice.orchestrator.showConsentDialog = $0 }
-            )) {
-                VoiceConsentAndOptInSheet(orchestrator: voice.orchestrator)
-            }
-        }
-    }
-}
-
-private struct InlineVoiceBarView: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject var workspace: Workspace
-    @ObservedObject var voice: VoiceController
-    @State private var showVoiceConfig = false
-
-    private var statusTitle: String {
-        if voice.orchestrator.isVoiceSessionActive {
-            if voice.orchestrator.isMuted && voice.orchestrator.isOutputMuted { return "Áudio e microfone mudo" }
-            if voice.orchestrator.isMuted { return "Microfone silenciado" }
-            if voice.orchestrator.isOutputMuted { return "Áudio mudo · lendo legenda" }
-            return voice.orchestrator.state.displayTitle
-        }
-        switch voice.voicePhase {
-        case .starting:
-            return voice.orchestrator.state != .idle ? voice.orchestrator.state.displayTitle : "Inicializando motor local…"
-        case .stopping:
-            return "Encerrando…"
-        case .inactive, .active:
-            if voice.isMuted && voice.isOutputMuted { return "Áudio e microfone mudo" }
-            if voice.isMuted { return "Microfone silenciado" }
-            if voice.isOutputMuted { return "Áudio mudo · lendo legenda" }
-            if voice.voiceActivity == .speaking || voice.isSpeaking { return "WisdAI respondendo…" }
-            if voice.voiceActivity == .thinking || workspace.busy { return "Pensando no chat…" }
-            if voice.isListening || voice.realtimeSessionActive { return "Ouvindo você…" }
-            return voice.voiceFeedbackStatus ?? "Assistente pronto"
-        }
-    }
-
-    private var statusAccent: Color {
-        if voice.isMuted { return .gray }
-        switch voice.voiceActivity {
-        case .speaking: return WisdTheme.iconAccent
-        case .thinking: return .orange
-        case .listening: return .green
-        case .idle: return voice.voicePhase == .starting ? .orange : WisdTheme.iconAccent
-        }
-    }
-
-    private var endButtonTitle: String {
-        switch voice.voicePhase {
-        case .starting: return "Cancelar"
-        case .stopping: return "Encerrando…"
-        case .active, .inactive: return "Encerrar"
-        }
-    }
-
-    var body: some View {
-        HStack(spacing: 10) {
-            // 1:1 Orbe Horizon animada pelo áudio ao vivo
-            CodexHorizonOrbView(
-                phase: voice.voicePhase,
-                activity: voice.voiceActivity,
-                levels: voice.orbLevels,
-                palette: voice.orbPalette,
-                isMuted: voice.isMuted,
-                size: 30
-            )
-            .help(voice.activeVoiceSummary)
-
-            // Estado ao vivo, legenda automática quando som mudo (QVc9) e feedback de erro
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(statusTitle)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(statusAccent)
-
-                    Text("· \(voice.orchestrator.voiceIdentity.persona.displayName)")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(DesktopStyle.muted)
-                        .lineLimit(1)
-
-                    if let note = workspace.currentActivityNote, workspace.busy {
-                        Text("· \(note)")
-                            .font(.system(size: 11))
-                            .foregroundStyle(DesktopStyle.muted)
-                            .lineLimit(1)
-                    }
-                }
-
-                if let err = voice.voiceErrorMessage, !err.isEmpty {
-                    Text(err)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.red)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else if !voice.liveTranscribedText.isEmpty {
-                    Text("Você: «\(voice.liveTranscribedText)»")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(DesktopStyle.ink)
-                        .lineLimit(1)
-                } else if voice.isOutputMuted && !voice.liveAssistantTranscript.isEmpty {
-                    Text("WisdAI: \(voice.liveAssistantTranscript)")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(DesktopStyle.ink)
-                        .lineLimit(2)
-                } else if !voice.liveAssistantTranscript.isEmpty && (voice.isSpeaking || voice.voiceActivity == .speaking) {
-                    Text("WisdAI: \(voice.liveAssistantTranscript)")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(DesktopStyle.muted)
-                        .lineLimit(1)
-                }
-            }
-
-            Spacer(minLength: 8)
-
-            // Forma de onda compacta ao vivo no rodapé de voz (173367 / TDKe)
-            CodexWaveformCanvasView(
-                mode: .compact,
-                samples: voice.isSpeaking ? voice.speakerHistory : voice.micHistory,
-                levels: voice.orbLevels,
-                isActive: voice.voicePhase == .active,
-                isProcessing: voice.voiceActivity == .thinking,
-                isMuted: voice.isMuted && !voice.isSpeaking,
-                tint: statusAccent
-            )
-            .frame(width: 24, height: 18)
-
-            if let err = voice.voiceErrorMessage, !err.isEmpty {
-                Button("Tentar") {
-                    if voice.realtimeSessionActive {
-                        voice.interruptAndListen()
-                    } else {
-                        voice.startListening()
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                if err.localizedCaseInsensitiveContains("Ajustes") || err.localizedCaseInsensitiveContains("Permita") || err.localizedCaseInsensitiveContains("Microfone") || err.localizedCaseInsensitiveContains("Reconhecimento") {
-                    Button("Ajustes…") {
-                        voice.openPrivacySettings()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-            }
-
-            // Interromper fala e voltar a falar / Enviar turno no modo chat
-            if voice.isSpeaking {
-                Button("Falar") {
-                    voice.interruptAndListen()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Interromper resposta e falar agora")
-            } else if voice.isListening && !voice.realtimeSessionActive && !voice.liveTranscribedText.isEmpty {
-                Button("Enviar") {
-                    voice.finalizeSpeech()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-
-            // Botão Mudo / Ativar microfone (173367)
-            Button {
-                voice.toggleMute()
-            } label: {
-                Image(systemName: voice.isMuted ? "mic.slash.fill" : "mic.fill")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(voice.isMuted ? Color.red : DesktopStyle.ink)
-                    .frame(width: 28, height: 26)
-                    .background((voice.isMuted ? Color.red.opacity(0.16) : DesktopStyle.hover), in: Circle())
-            }
-            .buttonStyle(.plain)
-            .help(voice.isMuted ? "Ativar microfone" : "Silenciar microfone")
-
-            // Botão Silenciar saída de áudio do assistente (173367)
-            Button {
-                voice.toggleOutputMute()
-            } label: {
-                Image(systemName: voice.isOutputMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(voice.isOutputMuted ? Color.orange : DesktopStyle.ink)
-                    .frame(width: 28, height: 26)
-                    .background((voice.isOutputMuted ? Color.orange.opacity(0.16) : DesktopStyle.hover), in: Circle())
-            }
-            .buttonStyle(.plain)
-            .help(voice.isOutputMuted ? "Ativar som das respostas" : "Silenciar som e exibir legenda")
-
-            // Botão para selecionar voz Codex, gênero, orbe e ritmo
-            Button {
-                showVoiceConfig.toggle()
-            } label: {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(WisdTheme.softAccentText)
-                    .frame(width: 26, height: 26)
-                    .background(WisdTheme.accent.opacity(0.14), in: Circle())
-            }
-            .buttonStyle(.plain)
-            .help("Voz Codex, gênero, orbe e ritmo")
-            .popover(isPresented: $showVoiceConfig, arrowEdge: .top) {
-                VoiceSelectorPopoverView(voice: voice)
-                    .presentationBackground(.clear)
-            }
-
-            // Botão principal Encerrar / Cancelar estilo Codex (173367)
-            Button {
-                voice.stopVoiceConversation()
-                workspace.speakReplies = false
-            } label: {
-                Text(endButtonTitle)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, 11)
-                    .frame(height: 26)
-                    .background(Color.red.opacity(0.85), in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(voice.voicePhase == .stopping)
-            .help(endButtonTitle)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(WisdTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(statusAccent.opacity(0.30), lineWidth: 1))
-        .padding(.horizontal, 10)
-        .padding(.top, 4)
     }
 }
 

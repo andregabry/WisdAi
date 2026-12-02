@@ -5,6 +5,7 @@ struct DesktopSettings: View {
     @Environment(\.colorScheme) private var scheme
     @ObservedObject var workspace: Workspace
     @ObservedObject var local: DesktopLocalData
+    @ObservedObject var liveCoordinator: WisdLiveCoordinator
     @Binding var selection: String
     @Binding var page: DesktopPage
     @State private var search = ""
@@ -22,13 +23,13 @@ struct DesktopSettings: View {
 
     private let groups: [(String, [(String, String)])] = [
         ("Perfil", [
-            ("Perfil", "person.crop.circle"),
-            ("Voz", "waveform.and.mic")
+            ("Perfil", "person.crop.circle")
         ]),
         ("Acesso e IA", [
             ("Contas", "person.2.crop.square.stack"),
             ("Chaves de API", "key"),
-            ("Uso", "gauge.with.dots.needle.50percent")
+            ("Uso", "gauge.with.dots.needle.50percent"),
+            ("WisdAI Live", "waveform.circle")
         ]),
         ("App", [("Geral", "gearshape"), ("Notificações", "bell"), ("Teclado", "command")]),
         ("Dados e privacidade", [("Chats arquivados", "archivebox"), ("Armazenamento", "folder"), ("Controles de dados", "shield")]),
@@ -141,8 +142,6 @@ struct DesktopSettings: View {
         switch selection {
         case "Perfil", "Aparência", "Personalização":
             profilePanel
-        case "Voz":
-            VoiceSettingsSection(workspace: workspace, voice: workspace.voice, showTitle: false)
         case "Contas", "Conta", "Segurança e login":
             accountPanel
         case "Chaves de API":
@@ -165,6 +164,8 @@ struct DesktopSettings: View {
         case "Uso":
             settingsCard { UsageDetails(workspace: workspace) }
             Button("Ver detalhes de uso") { page = .usage }.buttonStyle(.bordered)
+        case "WisdAI Live":
+            wisdLiveSettingsPanel
         case "Plugins":
             Text("Conecte ferramentas e gerencie as habilidades disponíveis para o agente.").foregroundStyle(DesktopStyle.muted)
             Button("Abrir plugins") { page = .plugins }.buttonStyle(.bordered)
@@ -273,9 +274,6 @@ struct DesktopSettings: View {
                 Text("As instruções do projeto e as habilidades instaladas orientam o agente.").foregroundStyle(DesktopStyle.muted).font(.system(size: 13))
                 Button("Gerenciar habilidades", systemImage: "sparkles") { page = .skills }.buttonStyle(.bordered)
             }
-
-            // Voz e Áudio
-            VoiceSettingsSection(workspace: workspace, voice: workspace.voice, showTitle: true)
         }
     }
 
@@ -586,6 +584,177 @@ struct DesktopSettings: View {
         }
     }
 
+    private var wisdLiveSettingsPanel: some View {
+        let snap = liveCoordinator.hardwareSnapshot
+        return VStack(alignment: .leading, spacing: 20) {
+            settingsCard {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Personalidade & Voz")
+                        .font(.system(size: 15, weight: .semibold))
+                    Picker("Personalidade", selection: Binding(
+                        get: { liveCoordinator.selectedPersonalityID },
+                        set: { liveCoordinator.switchPersonality(to: $0) }
+                    )) {
+                        ForEach(WisdLivePersonalityProfile.allBuiltIn) { profile in
+                            Text("\(profile.name) — \(profile.subtitle)").tag(profile.id)
+                        }
+                    }
+                    .pickerStyle(.radioGroup)
+
+                    let voice = liveCoordinator.currentVoiceIdentity
+                    Divider().padding(.vertical, 4)
+                    settingsRow("Identidade vocal ativa", value: "\(voice.displayName) (F0 ~\(Int(voice.medianF0Hz.rounded())) Hz)")
+                    Text(voice.timbreNotes)
+                        .font(.system(size: 12))
+                        .foregroundStyle(DesktopStyle.muted)
+                }
+            }
+
+            settingsCard {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Motor Apple Silicon MLX & Idioma")
+                        .font(.system(size: 15, weight: .semibold))
+
+                    Picker("Motor MLX", selection: $liveCoordinator.selectedEngine) {
+                        ForEach(WisdLiveEngineKind.allCases.filter { $0.isImplemented || $0 == liveCoordinator.selectedEngine }) { eng in
+                            Text(eng.displayName).tag(eng)
+                        }
+                    }
+                    .pickerStyle(.menu)
+
+                    if let report = liveCoordinator.compatibilityReport(for: liveCoordinator.selectedEngine) {
+                        switch report.state {
+                        case .compatible:
+                            Label("Compatível com este Mac · \(report.engine.quantizationLabel) · licença \(report.engine.licenseSummary)", systemImage: "checkmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(WisdTheme.success)
+                        case .warning(let reason):
+                            Label(reason, systemImage: "exclamationmark.triangle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(WisdTheme.warning)
+                        case .incompatible(let reason, _):
+                            Label(reason, systemImage: "xmark.octagon.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(WisdTheme.danger)
+                        }
+                    }
+
+                    Divider().padding(.vertical, 4)
+
+                    settingsRow("Idioma de fala", value: "Português (Brasil)")
+                    if #available(macOS 26.0, *) {
+                        Toggle("Automático local · Apple e LFM3", isOn: Binding(
+                            get: { UserDefaults.standard.bool(forKey: WisdLiveCoordinator.automaticLocalModelKey) },
+                            set: { UserDefaults.standard.set($0, forKey: WisdLiveCoordinator.automaticLocalModelKey) }
+                        ))
+                        Text("Usa o modelo local da Apple para perguntas gerais quando disponível. Pode demorar mais no primeiro pedido. O LFM3 atende os demais pedidos e mantém reconhecimento e voz.")
+                            .font(.caption)
+                    }
+                }
+            }
+
+            settingsCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Privacidade Local-First")
+                        .font(.system(size: 15, weight: .semibold))
+                    Toggle("Salvar transcrições no chat ativo", isOn: $liveCoordinator.privacyPolicy.persistTranscripts)
+                        .toggleStyle(.switch)
+                    Toggle("Permitir fontes públicas da internet", isOn: Binding(
+                        get: { UserDefaults.standard.bool(forKey: WisdLivePublicSources.enabledKey) },
+                        set: { UserDefaults.standard.set($0, forKey: WisdLivePublicSources.enabledKey) }
+                    ))
+                    Link("Termos da fonte meteorológica MET Norway", destination: URL(string: "https://docs.api.met.no/doc/TermsOfService.html")!)
+                    Toggle("Li e aceito os termos da fonte meteorológica", isOn: Binding(
+                        get: { UserDefaults.standard.bool(forKey: WisdLivePublicSources.weatherTermsKey) },
+                        set: { UserDefaults.standard.set($0, forKey: WisdLivePublicSources.weatherTermsKey) }
+                    ))
+                    Text("A pesquisa envia a consulta à Wikipédia. A previsão envia a cidade à Apple para obter coordenadas e as coordenadas ao MET Norway.")
+                        .font(.caption)
+                    TextField("Cidade da previsão (inclua estado ou país)", text: Binding(
+                        get: { UserDefaults.standard.string(forKey: WisdLivePublicSources.weatherCityKey) ?? "" },
+                        set: { UserDefaults.standard.set($0, forKey: WisdLivePublicSources.weatherCityKey) }
+                    ))
+                    TextField("Coordenadas da previsão (latitude longitude)", text: Binding(
+                        get: { UserDefaults.standard.string(forKey: WisdLivePublicSources.coordinatesKey) ?? "" },
+                        set: { UserDefaults.standard.set($0, forKey: WisdLivePublicSources.coordinatesKey) }
+                    ))
+                    Toggle("Permitir consultas explícitas ao Codex", isOn: $liveCoordinator.privacyPolicy.allowCloudEscalation)
+                    Text("Ao dizer ‘consulte o Codex sobre’, só a pergunta é enviada à conta ChatGPT ativa, com o modelo do composer.")
+                        .font(.caption)
+                    settingsRow("Áudio", value: "Processado no Mac, sem gravação")
+                }
+            }
+
+            settingsCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("Telemetria do Hardware")
+                            .font(.system(size: 15, weight: .semibold))
+                        Spacer()
+                        Button("Atualizar") {
+                            liveCoordinator.refreshHardwareAndCompatibility()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    settingsRow("Chip / GPU", value: "\(snap.chipName) · \(snap.gpuName)")
+                    settingsRow("Núcleos CPU", value: "\(snap.cpuTotalCores) total (\(snap.cpuPerformanceCores)P / \(snap.cpuEfficiencyCores)E)")
+                    settingsRow("Memória física / Metal", value: String(format: "%.0f GB RAM · teto Metal %.2f GB (%@)", snap.physicalRAMGB, snap.metalRecommendedWorkingSetGB, snap.tier.rawValue))
+                    settingsRow("Memória disponível / Pressão", value: String(format: "%.0f MB livres · %@ · Térmico %@", snap.availableProcessMemoryMB, snap.memoryPressureLevel, snap.thermalLabel))
+                    settingsRow("Disco livre", value: String(format: "%.2f GB", snap.freeDiskGB))
+                    settingsRow("Motor", value: liveCoordinator.phase.rawValue)
+                    settingsRow("Pico Metal do motor", value: String(format: "%.0f MB", liveCoordinator.peakMetalMB))
+                    let liveAudio = liveCoordinator.audioEngine
+                    settingsRow("Microfone", value: liveAudio.activeInputDeviceName)
+                    settingsRow("Entrada física → PCM", value: "\(Int(liveAudio.inputDeviceSampleRate)) Hz → 16.000 Hz · \(liveAudio.captureFrames) amostras")
+                    settingsRow("PCM → saída física", value: "24.000 Hz → \(Int(liveAudio.outputDeviceSampleRate)) Hz · \(liveAudio.playbackFrames) amostras renderizadas")
+                    settingsRow("Processamento de voz do macOS", value: liveAudio.isVPIOActive ? "Ativo" : "Inativo")
+                    settingsRow("Turnos enviados / reconhecidos", value: "\(liveCoordinator.sentVoiceTurns) / \(liveCoordinator.recognizedVoiceTurns)")
+                    settingsRow("Blocos recebidos do motor", value: "\(liveCoordinator.receivedVoiceChunks)")
+                    if let elapsed = liveCoordinator.lastEndOfSpeechToRenderMs {
+                        settingsRow("Envio da fala → primeiro render", value: String(format: "%.0f ms", elapsed))
+                    }
+                    if let detail = liveCoordinator.statusBanner {
+                        settingsRow("Último diagnóstico", value: detail)
+                    }
+                    Divider()
+                    HStack {
+                        Button(liveCoordinator.isSessionPresented ? "Encerrar diagnóstico" : "Testar sessão de voz") {
+                            if liveCoordinator.isSessionPresented { liveCoordinator.dismissSession() }
+                            else { liveCoordinator.presentSession() }
+                        }
+                        Button("Testar saída de áudio") { liveCoordinator.testPipelinePlayback() }
+                            .disabled(liveCoordinator.phase != .listening || !liveAudio.playbackEnabled)
+                        Button("Copiar relatório") { liveCoordinator.copyPipelineReport() }
+                            .disabled(liveCoordinator.pipelineEvents.isEmpty)
+                    }
+                    .buttonStyle(.bordered)
+                    Divider()
+                    Picker("Caminho do microfone", selection: $liveCoordinator.microphoneTestMode) {
+                        Text("Com processamento de voz").tag("VPIO")
+                        Text("Sem processamento de voz").tag("Sem VPIO")
+                        Text("Tap direto, sem conversão").tag("Direto")
+                    }
+                    .disabled(liveCoordinator.microphoneTestState != nil)
+                    Button(liveCoordinator.microphoneTestState == nil ? "Iniciar teste de microfone" : "Encerrar teste de microfone") {
+                        liveCoordinator.toggleMicrophoneTest()
+                    }
+                    .disabled(liveCoordinator.isSessionPresented)
+                    if let state = liveCoordinator.microphoneTestState {
+                        settingsRow("Estado da captura", value: state)
+                        ProgressView("Nível de entrada", value: liveCoordinator.microphoneTestMeter)
+                        settingsRow("Nível do microfone", value: liveCoordinator.microphoneTestReading)
+                        settingsRow("Conversor", value: liveCoordinator.microphoneTestConverter)
+                    }
+                    ForEach(Array(liveCoordinator.pipelineEvents.suffix(10).enumerated()), id: \.offset) { _, event in
+                        Text(event)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+        }
+    }
+
     private func loadArchive() {
         guard workspace.ready else { return }
         archiveNotice = nil
@@ -664,462 +833,5 @@ struct AccountActionIcon: View {
             .renderingMode(.original)
             .frame(width: 32, height: 32)
             .contentShape(Rectangle())
-    }
-}
-
-// MARK: - Configuração de Voz Natural (Mulher / Homem)
-
-struct VoiceSettingsSection: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject var workspace: Workspace
-    @ObservedObject var voice: VoiceController
-    var showTitle: Bool = true
-    @State private var showVoiceCatalog = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            if showTitle {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Voz e Áudio")
-                        .font(.system(size: 17, weight: .medium))
-                    Text("Escolha entre voz feminina ou masculina com prosódia natural em português.")
-                        .font(.system(size: 13))
-                        .foregroundStyle(DesktopStyle.muted)
-                }
-            } else {
-                Text("Configure timbre natural (Mulher ou Homem), velocidade e motor de síntese das respostas faladas.")
-                    .font(.system(size: 13))
-                    .foregroundStyle(DesktopStyle.muted)
-            }
-
-            VStack(alignment: .leading, spacing: 14) {
-                Toggle("Ler respostas em voz alta", isOn: $workspace.speakReplies)
-                    .toggleStyle(.switch)
-
-                Rectangle()
-                    .fill(WisdTheme.divider(colorScheme))
-                    .frame(height: 1)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("Voz do agente")
-                            .font(.system(size: 13, weight: .semibold))
-                        Spacer()
-                        Text(voice.activeVoiceSummary)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(WisdTheme.muted(colorScheme))
-                            .lineLimit(1)
-                    }
-
-                    HStack(spacing: 10) {
-                        ForEach(AgentVoiceGender.allCases) { gender in
-                            VoiceGenderCard(
-                                gender: gender,
-                                selected: voice.voiceGender == gender
-                            ) {
-                                voice.selectedVoiceID = "auto"
-                                voice.voiceGender = gender
-                            }
-                        }
-                    }
-
-                    // Perfis de voz Codex do gênero selecionado
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(voice.availableCodexVoices.filter { $0.gender == voice.voiceGender }) { preset in
-                                let isCurrent = voice.selectedCodexVoiceID == preset.id
-                                Button {
-                                    voice.selectedVoiceID = "auto"
-                                    voice.selectedCodexVoiceID = preset.id
-                                } label: {
-                                    Text(preset.displayName)
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundStyle(isCurrent ? Color.white : WisdTheme.ink(colorScheme))
-                                        .padding(.horizontal, 11)
-                                        .padding(.vertical, 5)
-                                        .background(
-                                            Capsule().fill(isCurrent ? WisdTheme.accent : WisdTheme.elevated(colorScheme))
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                                .help(preset.subtitle)
-                            }
-                        }
-                    }
-                    .padding(.top, 2)
-                }
-
-                Rectangle()
-                    .fill(WisdTheme.divider(colorScheme))
-                    .frame(height: 1)
-
-                // Paleta Horizon Orb & preferências Codex
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Orbe Horizon & Experiência Codex")
-                        .font(.system(size: 13, weight: .semibold))
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(CodexOrbPalette.allCases) { palette in
-                                let selected = voice.orbPalette == palette
-                                Button {
-                                    voice.orbPalette = palette
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        CodexHorizonOrbView(
-                                            phase: .active,
-                                            activity: .listening,
-                                            levels: CodexOrbAudioLevels(overall: 0.3, low: 0.3, mid: 0.4, high: 0.25, micLevel: 0.35),
-                                            palette: palette,
-                                            isMuted: false,
-                                            size: 18
-                                        )
-                                        Text(palette.displayName)
-                                            .font(.system(size: 11.5, weight: .medium))
-                                            .foregroundStyle(selected ? Color.white : WisdTheme.ink(colorScheme))
-                                    }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        Capsule().fill(selected ? WisdTheme.accent : WisdTheme.elevated(colorScheme))
-                                    )
-                                    .overlay(
-                                        Capsule().stroke(selected ? WisdTheme.accent : WisdTheme.border(colorScheme), lineWidth: 1)
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    Toggle("Sinais sonoros do assistente e ditado", isOn: $voice.voiceSoundsEnabled)
-                        .toggleStyle(.switch)
-                    Toggle("Saudação automática ao iniciar conversa por voz", isOn: $voice.autoGreetingEnabled)
-                        .toggleStyle(.switch)
-                    Toggle("Memória contínua de voz (realtime-voice-continuity)", isOn: $voice.voiceContinuityEnabled)
-                        .toggleStyle(.switch)
-                }
-
-                Rectangle()
-                    .fill(WisdTheme.divider(colorScheme))
-                    .frame(height: 1)
-
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Voz ativa do assistente")
-                            .font(.system(size: 13, weight: .medium))
-                        Text(voice.activeVoiceSummary)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(WisdTheme.muted(colorScheme))
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    WisdSecondaryButton("Selecionar voz", icon: "chevron.up.chevron.down") {
-                        showVoiceCatalog.toggle()
-                    }
-                    .popover(isPresented: $showVoiceCatalog, arrowEdge: .top) {
-                        VoiceSelectorPopoverView(voice: voice)
-                            .presentationBackground(.clear)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Cadência da fala")
-                            .font(.system(size: 13, weight: .medium))
-                        Spacer()
-                        Text(String(format: "%.2f×", voice.speechSpeed))
-                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(WisdTheme.softAccentText)
-                    }
-                    HStack(spacing: 8) {
-                        ForEach([("Lenta", 0.90), ("Natural", 1.00), ("Fluida", 1.08), ("Ágil", 1.18)], id: \.0) { preset in
-                            let isCurrent = abs(voice.speechSpeed - preset.1) < 0.03
-                            Button(preset.0) {
-                                voice.speechSpeed = preset.1
-                            }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(isCurrent ? .white : WisdTheme.ink(colorScheme))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(
-                                Capsule()
-                                    .fill(isCurrent ? WisdTheme.accent : WisdTheme.elevated(colorScheme))
-                            )
-                        }
-                        Slider(value: $voice.speechSpeed, in: 0.80...1.25, step: 0.02)
-                            .tint(WisdTheme.accent)
-                    }
-                }
-
-                Toggle("Priorizar voz neural em nuvem (OpenAI HD quando disponível)", isOn: $voice.preferCloudNeuralTTS)
-                    .toggleStyle(.switch)
-
-                Rectangle()
-                    .fill(WisdTheme.divider(colorScheme))
-                    .frame(height: 1)
-
-                HStack(spacing: 10) {
-                    WisdPrimaryButton(
-                        voice.isSpeaking ? "Parar prévia" : "Testar voz (\(voice.voiceGender.displayName))",
-                        icon: voice.isSpeaking ? "stop.fill" : "play.fill"
-                    ) {
-                        if voice.isSpeaking {
-                            voice.stopSpeaking()
-                        } else {
-                            voice.previewVoice()
-                        }
-                    }
-
-                    WisdSecondaryButton("Vozes do macOS…", icon: "waveform.badge.plus") {
-                        openMacOSSpeechSettings()
-                    }
-                    Spacer()
-                }
-            }
-            .padding(20)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(DesktopStyle.surface.opacity(0.6), in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(DesktopStyle.line))
-
-            WisdEnterpriseVoiceSettingsCard(workspace: workspace, orchestrator: voice.orchestrator)
-        }
-    }
-}
-
-struct VoiceGenderCard: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let gender: AgentVoiceGender
-    let selected: Bool
-    let action: () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: gender.iconName)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(selected ? WisdTheme.softAccentText : WisdTheme.muted(colorScheme))
-                    .frame(width: 30, height: 30)
-                    .background(
-                        Circle()
-                            .fill(selected ? WisdTheme.accent.opacity(0.22) : WisdTheme.elevated(colorScheme))
-                    )
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(gender.displayName)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(WisdTheme.ink(colorScheme))
-                    Text(gender == .female ? "Feminina · Marin / Coral" : "Masculina · Cedar / Cove")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(WisdTheme.muted(colorScheme))
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 4)
-
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(selected ? WisdTheme.softAccentText : WisdTheme.muted(colorScheme).opacity(0.5))
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(selected ? WisdTheme.accent.opacity(0.15) : (hovered ? WisdTheme.elevated(colorScheme) : WisdTheme.elevated(colorScheme).opacity(0.65)))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(selected ? WisdTheme.accent.opacity(0.50) : WisdTheme.border(colorScheme), lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-    }
-}
-
-struct VoiceSelectorPopoverView: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject var voice: VoiceController
-
-    var body: some View {
-        WisdPopoverShell(
-            title: "Voz Natural do Agente",
-            subtitle: voice.activeVoiceSummary,
-            statusColor: voice.isSpeaking ? Color.blue : WisdTheme.iconAccent,
-            width: 360
-        ) {
-            VStack(alignment: .leading, spacing: 0) {
-                WisdPopoverSection("Escolher Gênero") {
-                    HStack(spacing: 8) {
-                        ForEach(AgentVoiceGender.allCases) { gender in
-                            VoiceGenderCard(
-                                gender: gender,
-                                selected: voice.voiceGender == gender
-                            ) {
-                                voice.selectedVoiceID = "auto"
-                                voice.voiceGender = gender
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 4)
-                }
-
-                Rectangle().fill(WisdTheme.divider(colorScheme)).frame(height: 1)
-
-                WisdPopoverSection("Ritmo da Fala") {
-                    VStack(spacing: 6) {
-                        HStack(spacing: 6) {
-                            ForEach([("Lenta", 0.90), ("Natural", 1.00), ("Fluida", 1.08), ("Ágil", 1.18)], id: \.0) { preset in
-                                let isCurrent = abs(voice.speechSpeed - preset.1) < 0.03
-                                Button(preset.0) {
-                                    voice.speechSpeed = preset.1
-                                }
-                                .buttonStyle(.plain)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(isCurrent ? .white : WisdTheme.ink(colorScheme))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .background(
-                                    Capsule().fill(isCurrent ? WisdTheme.accent : WisdTheme.elevated(colorScheme))
-                                )
-                            }
-                            Spacer()
-                            Text(String(format: "%.2f×", voice.speechSpeed))
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(WisdTheme.muted(colorScheme))
-                        }
-                        Slider(value: $voice.speechSpeed, in: 0.80...1.25, step: 0.02)
-                            .tint(WisdTheme.accent)
-                    }
-                    .padding(.horizontal, 14)
-                }
-
-                Rectangle().fill(WisdTheme.divider(colorScheme)).frame(height: 1)
-
-                WisdPopoverSection("Vozes do Assistente Codex") {
-                    ScrollView {
-                        VStack(spacing: 2) {
-                            ForEach(voice.availableCodexVoices) { preset in
-                                WisdSelectableRow(
-                                    icon: preset.gender.iconName,
-                                    iconColor: WisdTheme.softAccentText,
-                                    title: preset.displayName,
-                                    subtitle: "\(preset.gender.displayName) · \(preset.subtitle)",
-                                    selected: voice.selectedVoiceID == "auto" && voice.selectedCodexVoiceID == preset.id,
-                                    badge: preset.gender.displayName,
-                                    badgeColor: WisdTheme.accent
-                                ) {
-                                    voice.selectedVoiceID = "auto"
-                                    voice.selectedCodexVoiceID = preset.id
-                                }
-                            }
-
-                            if !voice.availablePortugueseVoices.isEmpty {
-                                Text("Vozes instaladas neste Mac")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(WisdTheme.muted(colorScheme))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 10)
-                                    .padding(.top, 8)
-                                    .padding(.bottom, 2)
-
-                                ForEach(voice.availablePortugueseVoices) { option in
-                                    WisdSelectableRow(
-                                        icon: option.gender.iconName,
-                                        iconColor: option.isEloquence ? WisdTheme.muted(colorScheme) : WisdTheme.softAccentText,
-                                        title: option.name,
-                                        subtitle: "\(option.gender.displayName) · \(option.language)",
-                                        selected: voice.selectedVoiceID == option.id,
-                                        badge: option.qualityBadge,
-                                        badgeColor: option.isEloquence ? Color.gray : WisdTheme.accent
-                                    ) {
-                                        voice.selectedVoiceID = option.id
-                                        voice.voiceGender = option.gender
-                                    }
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                    }
-                    .frame(maxHeight: 205)
-                }
-
-                Rectangle().fill(WisdTheme.divider(colorScheme)).frame(height: 1)
-
-                VStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Orbe Horizon")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(WisdTheme.muted(colorScheme))
-                        HStack(spacing: 6) {
-                            ForEach(CodexOrbPalette.allCases) { palette in
-                                let isSel = voice.orbPalette == palette
-                                Button {
-                                    voice.orbPalette = palette
-                                } label: {
-                                    CodexHorizonOrbView(
-                                        phase: .active,
-                                        activity: .listening,
-                                        levels: CodexOrbAudioLevels(overall: 0.3, low: 0.3, mid: 0.35, high: 0.25, micLevel: 0.3),
-                                        palette: palette,
-                                        isMuted: false,
-                                        size: 20
-                                    )
-                                    .padding(3)
-                                    .background(Circle().fill(isSel ? WisdTheme.accent.opacity(0.28) : Color.clear))
-                                    .overlay(Circle().stroke(isSel ? WisdTheme.accent : Color.clear, lineWidth: 1.5))
-                                }
-                                .buttonStyle(.plain)
-                                .help(palette.displayName)
-                            }
-                            Spacer()
-                        }
-                    }
-
-                    Toggle("Sinais sonoros de voz", isOn: $voice.voiceSoundsEnabled)
-                        .toggleStyle(.switch)
-                        .font(.system(size: 12))
-
-                    Toggle("Voz neural OpenAI HD (se chave conectada)", isOn: $voice.preferCloudNeuralTTS)
-                        .toggleStyle(.switch)
-                        .font(.system(size: 12))
-
-                    HStack(spacing: 8) {
-                        WisdSecondaryButton("Vozes macOS…", icon: "gear") {
-                            openMacOSSpeechSettings()
-                        }
-                        Spacer()
-                        WisdPrimaryButton(
-                            voice.isSpeaking ? "Parar" : "Testar voz",
-                            icon: voice.isSpeaking ? "stop.fill" : "play.fill"
-                        ) {
-                            if voice.isSpeaking {
-                                voice.stopSpeaking()
-                            } else {
-                                voice.previewVoice()
-                            }
-                        }
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-            }
-        }
-    }
-}
-
-private func openMacOSSpeechSettings() {
-    let urls = [
-        "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?SpokenContent",
-        "x-apple.systempreferences:com.apple.preference.universalaccess?Seeing_VoiceOver"
-    ]
-    for raw in urls {
-        if let url = URL(string: raw), NSWorkspace.shared.open(url) {
-            return
-        }
     }
 }

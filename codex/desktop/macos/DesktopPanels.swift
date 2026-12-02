@@ -1267,7 +1267,7 @@ struct DesktopPanels: View {
 
     private var settingsPanel: some View {
         VStack(alignment: .leading, spacing: 18) {
-            heading("Configurações", subtitle: "Conta, voz e preferências do WisdCode.")
+            heading("Configurações", subtitle: "Conta e preferências do WisdCode.")
             card {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(workspace.account).font(.headline)
@@ -1281,40 +1281,6 @@ struct DesktopPanels: View {
                     if workspace.accountBusy { Button("Cancelar login", action: workspace.cancelLogin) }
                     else { Button("Entrar com ChatGPT", action: workspace.login).disabled(!workspace.ready || workspace.busy) }
                     Button("Atualizar conta", action: workspace.refreshAccount).disabled(!workspace.ready)
-                }
-            }
-            card {
-                VStack(alignment: .leading, spacing: 10) {
-                    Toggle("Ler respostas em voz alta", isOn: $workspace.speakReplies)
-                    Divider()
-                    HStack {
-                        Text("Voz do agente")
-                        Spacer()
-                        Picker("Voz do agente", selection: Binding(
-                            get: { workspace.voice.voiceGender },
-                            set: { workspace.voice.voiceGender = $0 }
-                        )) {
-                            ForEach(AgentVoiceGender.allCases) { gender in
-                                Text(gender.displayName).tag(gender)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .frame(width: 190)
-                    }
-                    HStack {
-                        Text(workspace.voice.activeVoiceSummary)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button {
-                            workspace.voice.previewVoice()
-                        } label: {
-                            Label("Testar voz", systemImage: "play.fill")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
                 }
             }
             Button("Uso e faturamento", systemImage: DesktopPage.usage.icon) { page = .usage }

@@ -125,8 +125,18 @@ struct RecoveryLive {
         do {
         workspace.ready = true; workspace.mode = 1; workspace.automaticFallback = true
         workspace.project = root; workspace.selectedModel = models[0].id; workspace.selectedEffort = "low"
-        workspace.prompt = "In this disposable repository create only minutes.py defining minutes_to_hours(minutes) returning minutes / 60. Do not create tests yet. Use only this folder and no network. Finish after the function is written."
-        workspace.send()
+        let firstTask = "In this disposable repository create only minutes.py defining minutes_to_hours(minutes) returning minutes / 60. Do not create tests yet. Use only this folder and no network. Finish after the function is written."
+        if CommandLine.arguments.contains("--voice-bridge") {
+            let bridge = WisdLiveCoreBridge(workspace: workspace)
+            let dispatched = bridge.dispatchAgentTask(instruction: firstTask)
+            guard dispatched.state == .running || dispatched.state == .created else {
+                throw RecoveryFailure.message(dispatched.spokenSummary)
+            }
+            print("PASS: Live Core bridge accepted the disposable task")
+        } else {
+            workspace.prompt = firstTask
+            workspace.send()
+        }
         try await wait(workspace)
         guard let threadID = workspace.selected else { throw RecoveryFailure.message("First native task did not create a thread") }
         let sourceURL = root.appendingPathComponent("minutes.py")

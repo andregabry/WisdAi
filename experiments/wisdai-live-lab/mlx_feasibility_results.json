@@ -1,0 +1,130 @@
+{
+  "benchmarks": [
+    {
+      "name": "PersonaPlex_7B_Temporal_INT4",
+      "quant_bits": 4,
+      "sample_layers": 4,
+      "total_layers": 32,
+      "measured_sample_weights_mb": 490.1,
+      "estimated_full_backbone_weights_mb": 3921.0,
+      "estimated_kv_cache_2048_mb": 1024.0,
+      "peak_sample_metal_mb": 2120.1,
+      "measured_sample_prefill_ms": 3727.91,
+      "estimated_full_prefill_256_ms": 29823.31,
+      "measured_sample_step": {
+        "p50_ms": 9.8,
+        "p95_ms": 17.27,
+        "p99_ms": 28.93,
+        "mean_ms": 10.93
+      },
+      "estimated_full_step_p50_ms": 78.4,
+      "estimated_full_step_p95_ms": 138.16
+    },
+    {
+      "name": "PersonaPlex_7B_Temporal_INT8",
+      "quant_bits": 8,
+      "sample_layers": 4,
+      "total_layers": 32,
+      "measured_sample_weights_mb": 1490.1,
+      "estimated_full_backbone_weights_mb": 11921.0,
+      "estimated_kv_cache_2048_mb": 1024.0,
+      "peak_sample_metal_mb": 2514.1,
+      "measured_sample_prefill_ms": 240.13,
+      "estimated_full_prefill_256_ms": 1921.04,
+      "measured_sample_step": {
+        "p50_ms": 15.61,
+        "p95_ms": 42.55,
+        "p99_ms": 443.9,
+        "mean_ms": 36.99
+      },
+      "estimated_full_step_p50_ms": 124.88,
+      "estimated_full_step_p95_ms": 340.4
+    },
+    {
+      "name": "PersonaPlex_DepFormer_PerStep_INT8",
+      "quant_bits": 8,
+      "sample_layers": 6,
+      "total_layers": 6,
+      "measured_sample_weights_mb": 184.7,
+      "estimated_full_backbone_weights_mb": 184.7,
+      "estimated_kv_cache_2048_mb": 48.0,
+      "peak_sample_metal_mb": 2514.1,
+      "measured_sample_prefill_ms": 641.11,
+      "estimated_full_prefill_256_ms": 641.11,
+      "measured_sample_step": {
+        "p50_ms": 1.86,
+        "p95_ms": 3.32,
+        "p99_ms": 3.66,
+        "mean_ms": 2.08
+      },
+      "estimated_full_step_p50_ms": 1.86,
+      "estimated_full_step_p95_ms": 3.32
+    },
+    {
+      "name": "LFM3_Audio_2B_Backbone_INT4",
+      "quant_bits": 4,
+      "sample_layers": 8,
+      "total_layers": 24,
+      "measured_sample_weights_mb": 291.1,
+      "estimated_full_backbone_weights_mb": 873.4,
+      "estimated_kv_cache_2048_mb": 96.0,
+      "peak_sample_metal_mb": 2514.1,
+      "measured_sample_prefill_ms": 120.78,
+      "estimated_full_prefill_256_ms": 362.35,
+      "measured_sample_step": {
+        "p50_ms": 5.05,
+        "p95_ms": 5.74,
+        "p99_ms": 5.78,
+        "mean_ms": 5.0
+      },
+      "estimated_full_step_p50_ms": 15.15,
+      "estimated_full_step_p95_ms": 17.22
+    }
+  ],
+  "tokenizer_ptbr_audit": {
+    "tokenizer_file": "tokenizer_spm_32k_3.model",
+    "vocab_size": 32000,
+    "en_tokens_per_word": 1.2,
+    "ptbr_tokens_per_word": 2.16,
+    "ptbr_fragmentation_overhead_pct": 80.2,
+    "ptbr_sample_pieces": [
+      "\u2581J",
+      "AR",
+      "VIS",
+      ",",
+      "\u2581ver",
+      "ific",
+      "a",
+      "\u2581o",
+      "\u2581pro",
+      "je",
+      "to",
+      "\u2581Wi",
+      "s",
+      "d",
+      "F",
+      "in",
+      "\u2581e",
+      "\u2581",
+      "ped",
+      "e",
+      "\u2581a",
+      "o",
+      "\u2581Anti",
+      "grav",
+      "ity",
+      "\u2581para",
+      "\u2581cor",
+      "rig",
+      "ir",
+      "\u2581os",
+      "\u2581",
+      "er",
+      "ros",
+      "\u2581do",
+      "\u2581back",
+      "end",
+      "."
+    ]
+  }
+}

@@ -10,9 +10,8 @@
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleShortVersionString</key><string>0.7.1</string>
     <key>CFBundleVersion</key><string>9</string>
-    <key>NSMicrophoneUsageDescription</key><string>Gravar comandos de voz e áudio quando você aciona o microfone ou o controle por voz.</string>
-    <key>NSSpeechRecognitionUsageDescription</key><string>Reconhecer sua fala em tempo real para executar as tarefas pedidas no WisdAI.</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>O WisdAI Live utiliza o microfone apenas localmente via Apple Silicon MLX para conversas por voz em tempo real e comandos aos agentes.</string>
 </dict>
 </plist>
