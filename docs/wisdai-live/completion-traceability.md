@@ -135,7 +135,7 @@ A revisão `5254bc8f89d8e5b056144a3883067e8e8d384d15` foi instalada a partir do 
 
 ### Revisão de 2 de dezembro
 
-A execução longa de `5254bc8` terminou aprovada após 3.602,29 segundos e 757 turnos (incluindo os checkpoints de recuperação, além dos turnos de controle do teste). O log integral local foi preservado em `dist/WisdAI-Live-5254bc8-60min-aprovado.txt`. Embora a suíte tenha usado o caminho de processamento e renderização Core Audio, o dispositivo físico, um agente real concorrente e a reativação após suspensão não foram validados por ela.
+A execução longa de `5254bc8` terminou aprovada após 3.602,29 segundos e 757 turnos do laço, além dos turnos de controle e dos checkpoints de recuperação. O log integral local foi preservado em `dist/WisdAI-Live-5254bc8-60min-aprovado.txt`. Embora a suíte tenha usado o caminho de processamento e renderização Core Audio, o dispositivo físico, um agente real concorrente e a reativação após suspensão não foram validados por ela.
 
 | Requisito | Fluxo | Evidência e alcance |
 | --- | --- | --- |
@@ -145,3 +145,5 @@ A execução longa de `5254bc8` terminou aprovada após 3.602,29 segundos e 757 
 | Correção de idioma | `deliverGeneratedAnswer` e `force_local_reply` | Uma tentativa adicional no LFM3, sem ferramentas, quando o detector identifica resposta em outro idioma. A pronúncia brasileira ainda precisa de validação acústica. |
 | Leitura com fonte | `WisdLivePublicSources.lookup` | Busca a introdução textual do artigo da Wikipédia e seleciona até duas frases, com o link publicado no chat. Validação real do endpoint com Virtualização. Escopo limitado à Wikipédia e à introdução. [MediaWiki](https://www.mediawiki.org/wiki/API:REST_API) |
 | Previsão | `WisdLivePublicSources.lookup` | Usa precipitação e probabilidade horárias quando presentes, além de vento e temperatura, e usa a expiração do fornecedor para a cache. Dados reais do MET ainda dependem do aceite. |
+
+A revisão de produção `f0ff615ee546cd2c62806b8b25934a7268e21591` foi compilada, assinada e instalada em `/Applications/WisdAI.app`, com assinatura verificada recursivamente. O teste integrado curto passou com reinício do worker e troca de chat. A prova de produção da busca retornou conteúdo real da Wikipédia e o link. A prova simulada da previsão cobriu chuva, probabilidade, vento, expiração e cache. O volume tinha cerca de 398 MiB livres ao concluir a instalação, abaixo do espaço de trabalho esperado para empacotar o bundle de aproximadamente 650 MiB. O DMG desta revisão e a sessão física seguem pendentes.
