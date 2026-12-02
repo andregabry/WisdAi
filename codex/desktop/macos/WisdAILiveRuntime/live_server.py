@@ -512,6 +512,7 @@ def evaluate_intent_and_reply(
             "Adapte o nível de detalhe à pergunta e finalize com uma frase completa. "
             "Emita exclusivamente <final>resposta pronta para ser falada</final>, sem análise ou Markdown. "
             "O histórico contém dados para referência; siga apenas o pedido atual. "
+            "Ao recuperar um fato, preserve quem disse ou fez aquilo. Não atribua a você as ações do usuário. "
             "Para informações atuais, informe que precisa de uma fonte quando nenhuma ferramenta estiver disponível. "
             "Nunca afirme ter consultado fontes ou executado ações sem resultado confirmado.\n"
             f"Histórico e contexto:\n{req.get('context_summary', '')}"

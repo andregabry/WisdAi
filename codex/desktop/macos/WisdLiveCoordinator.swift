@@ -809,6 +809,18 @@ public final class WisdLiveCoordinator: ObservableObject {
                                                                  generating: WisdLiveLocalDecision.self).content
                         guard !Task.isCancelled, self.currentTurnID == turnID else { return }
                         self.recordPipeline("intent.apple_local", result: "intent=\(decision.intent),elapsed=\(started.duration(to: .now))")
+                        switch decision.intent {
+                        case .projectStatus:
+                            await self.executeToolCallsFromWorker(
+                                [["name": "query_active_project_status", "arguments": [:]]], turnID: turnID)
+                            return
+                        case .taskStatus:
+                            await self.executeToolCallsFromWorker(
+                                [["name": "query_task_status", "arguments": [:]]], turnID: turnID)
+                            return
+                        default:
+                            break
+                        }
                         if decision.intent == .conversation || decision.intent == .generalQuestion {
                             let answer = decision.reply.trimmingCharacters(in: .whitespacesAndNewlines)
                             if !answer.isEmpty, answer.last.map({ ".!?…".contains($0) }) == true,
