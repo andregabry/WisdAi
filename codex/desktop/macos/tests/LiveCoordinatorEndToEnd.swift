@@ -15,6 +15,20 @@ import Foundation
         workspace.selected = chat
         workspace.project = URL(fileURLWithPath: args[0]).deletingLastPathComponent()
 
+        let fileName = "notas.md"
+        let fileContent = "# Manutenção semanal"
+        workspace.attachments = [Attachment(
+            name: fileName, input: ["type": "text", "text": "Arquivo anexado: \(fileName)\n\n\(fileContent)"],
+            conversationID: chat, projectPath: workspace.resolvedProjectContext.absoluteDirectoryPath
+        )]
+        let bridge = WisdLiveCoreBridge(workspace: workspace)
+        let attached = bridge.readAttachedText(named: fileName)
+        precondition(attached.speech.contains(fileContent) && !attached.transcript.contains(fileContent))
+        precondition(!bridge.readAttachedText(named: "../notas.md").speech.contains(fileContent))
+        workspace.selected = "another-chat"
+        precondition(!bridge.readAttachedText(named: nil).speech.contains(fileContent))
+        workspace.selected = chat
+
         workspace.messages = db.loadMessages(for: chat)
         let live = WisdLiveCoordinator(workspace: workspace)
         live.privacyPolicy.persistTranscripts = true

@@ -472,6 +472,8 @@ struct Attachment: Identifiable {
     let id = UUID()
     let name: String
     let input: [String: Any]
+    let conversationID: String?
+    let projectPath: String?
 }
 
 struct AccountChoice: Identifiable {
@@ -1680,7 +1682,8 @@ final class Workspace: ObservableObject {
         } else {
             throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "Formato indisponível. Use imagem, áudio ou texto UTF-8 de até 64 KB."])
         }
-        attachments.append(Attachment(name: url.lastPathComponent, input: input))
+        attachments.append(Attachment(name: url.lastPathComponent, input: input, conversationID: selected,
+                                      projectPath: resolvedProjectContext.absoluteDirectoryPath))
     }
 
     func removeAttachment(_ attachment: Attachment) {

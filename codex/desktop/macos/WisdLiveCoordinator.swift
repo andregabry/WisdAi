@@ -758,6 +758,16 @@ public final class WisdLiveCoordinator: ObservableObject {
             }
             return
         }
+        let readPrefix = "leia o anexo"
+        let trimmedCommand = text.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines))
+        let command = trimmedCommand.lowercased()
+        if (command == readPrefix || command.hasPrefix(readPrefix + " ")), let bridge = coreBridge {
+            let filename = trimmedCommand.dropFirst(readPrefix.count).trimmingCharacters(in: .whitespacesAndNewlines)
+            let result = bridge.readAttachedText(named: command == readPrefix ? nil : filename)
+            appendTranscript(role: currentPersonality.name, text: result.transcript)
+            speakText(result.speech, turnID: turnID)
+            return
+        }
         let prefix = "consulte o codex sobre "
         if text.lowercased().hasPrefix(prefix) {
             askCodex(String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines), turnID: turnID)

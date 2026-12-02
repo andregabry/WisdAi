@@ -193,6 +193,10 @@ class LiveWorkerState:
         voice_anchor_wav: str | None,
         voice_anchor_text: str | None,
     ) -> None:
+        if engine_kind == "lfm3_plus_qwen3_jarvis_q4" and (
+            not voice_anchor_wav or not Path(voice_anchor_wav).is_file()
+        ):
+            raise RuntimeError("A voz personalizada requer a referência local autorizada do JARVIS.")
         from mlx_audio.sts import load_model
 
         self.engine_kind = engine_kind
@@ -252,6 +256,10 @@ class LiveWorkerState:
         voice_style: str = "",
     ) -> float | None:
         first_audio_ms: float | None = None
+        if self.engine_kind == "lfm3_plus_qwen3_jarvis_q4" and (
+            self.qwen_clone_tts is None or not reference_path or not Path(reference_path).is_file()
+        ):
+            raise RuntimeError("A referência da voz selecionada está indisponível. Escolha um motor compatível nos ajustes.")
         if self.qwen_clone_tts is not None and reference_path and Path(reference_path).is_file():
             lang_code = "portuguese" if language_name.lower().startswith("portug") else "english"
             text = " ".join(clauses).strip()
@@ -415,7 +423,11 @@ def direct_voice_intent(command: str, transcript: str, has_project: bool) -> tup
                    "qual e o dia de hoje", "que dia e hoje"}:
         return "tool", {"name": "local_date_time", "arguments": {}}
     if re.match(r"^(?:(?:qual|como) (?:e |esta )?(?:a )?(?:previsao do tempo|clima|tempo)|vai chover)\b", command):
-        return "tool", {"name": "weather_forecast", "arguments": {"tomorrow": "amanha" in command.split()}}
+        return "tool", {"name": "weather_forecast", "arguments": {
+            "tomorrow": "amanha" in command.split(),
+            "hourly": any(phrase in command for phrase in ("hora a hora", "por hora", "proximas horas")),
+            "next_days": "proximos dias" in command,
+        }}
     lookup = re.match(r"^(?:pesquise|procure|busque|consulte)\s+(?:na internet|na web|na wikipedia)\s+(?:sobre\s+)?(.{2,220})$", transcript.strip(), re.IGNORECASE)
     if lookup:
         return "tool", {"name": "web_reference", "arguments": {"query": lookup[1].strip(" ?.!")}}

@@ -117,19 +117,67 @@ enum WisdLivePublicSources {
                 let now = Date()
                 let day = calendar.date(byAdding: .day, value: tomorrow ? 1 : 0, to: now) ?? now
                 let iso = ISO8601DateFormatter()
-                let hours = readings.compactMap { reading -> ([String: Any], [String: Any])? in
+                let allHours = readings.compactMap { reading -> (Date, [String: Any], [String: Any], String?)? in
                     guard let stamp = reading["time"] as? String, let time = iso.date(from: stamp),
-                          time >= now, calendar.isDate(time, inSameDayAs: day),
-                          let data = reading["data"] as? [String: Any],
+                          time >= now, let data = reading["data"] as? [String: Any],
                           let instant = data["instant"] as? [String: Any],
                           let details = instant["details"] as? [String: Any] else { return nil }
                     let nextHour = data["next_1_hours"] as? [String: Any]
-                    return (details, nextHour?["details"] as? [String: Any] ?? [:])
+                    let nextPeriod = nextHour ?? data["next_6_hours"] as? [String: Any]
+                    let symbol = (nextPeriod?["summary"] as? [String: Any])?["symbol_code"] as? String
+                    return (time, details, nextHour?["details"] as? [String: Any] ?? [:], symbol)
                 }
-                let temperatures = hours.compactMap { $0.0["air_temperature"] as? Double }
-                let rain = hours.compactMap { $0.1["precipitation_amount"] as? Double }
+                let hours = allHours.filter { calendar.isDate($0.0, inSameDayAs: day) }
+                let source = URL(string: "https://api.met.no/weatherapi/locationforecast/2.0/documentation")
+                let label = forecastLabel.map { " em " + $0 } ?? ""
+                let timeBasis = forecastTimeZone == nil ? " no horário deste Mac" : " no horário local"
+                func condition(_ symbol: String?) -> String? {
+                    guard let symbol else { return nil }
+                    if symbol.contains("thunder") { return "trovoadas" }
+                    if symbol.contains("rain") { return "chuva" }
+                    if symbol.contains("sleet") { return "chuva e neve" }
+                    if symbol.contains("snow") { return "neve" }
+                    if symbol.contains("fog") { return "nevoeiro" }
+                    if symbol.hasPrefix("clearsky") { return "céu limpo" }
+                    if symbol.hasPrefix("fair") { return "poucas nuvens" }
+                    if symbol.contains("cloudy") { return "nuvens" }
+                    return nil
+                }
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: "pt_BR")
+                formatter.timeZone = calendar.timeZone
+                if arguments["hourly"] as? Bool == true {
+                    formatter.dateFormat = "HH:mm"
+                    let forecast = hours.prefix(4).compactMap { hour -> String? in
+                        guard let temperature = hour.1["air_temperature"] as? Double else { return nil }
+                        let sky = condition(hour.3).map { ", " + $0 } ?? ""
+                        return "Às \(formatter.string(from: hour.0)), \(Int(temperature.rounded())) graus\(sky)."
+                    }
+                    guard !forecast.isEmpty else { return reply("A fonte não retornou previsão horária para o período.") }
+                    return Answer(speech: "Segundo o Instituto Meteorológico da Noruega\(label)\(timeBasis): \(forecast.joined(separator: " "))", source: source)
+                }
+                if arguments["next_days"] as? Bool == true {
+                    formatter.dateFormat = "EEEE"
+                    let forecast = (1...3).compactMap { offset -> String? in
+                        guard let date = calendar.date(byAdding: .day, value: offset, to: now) else { return nil }
+                        let readings = allHours.filter { calendar.isDate($0.0, inSameDayAs: date) }
+                        let temperatures = readings.compactMap { $0.1["air_temperature"] as? Double }
+                        guard let low = temperatures.min(), let high = temperatures.max() else { return nil }
+                        let weather = readings.compactMap { condition($0.3) }
+                        let rain = weather.contains { $0 == "chuva" || $0 == "chuva e neve" || $0 == "trovoadas" }
+                        return "\(formatter.string(from: date)), de \(Int(low.rounded())) a \(Int(high.rounded())) graus" + (rain ? ", com previsão de chuva." : ".")
+                    }
+                    guard !forecast.isEmpty else { return reply("A fonte não retornou previsão para os próximos dias.") }
+                    return Answer(speech: "Segundo o Instituto Meteorológico da Noruega\(label)\(timeBasis): \(forecast.joined(separator: " "))", source: source)
+                }
+                let temperatures = hours.compactMap { $0.1["air_temperature"] as? Double }
+                let rain = hours.compactMap { $0.2["precipitation_amount"] as? Double }
                 let period = tomorrow ? "amanhã" : "o restante de hoje"
                 var summary: [String] = []
+                let skies = hours.compactMap { condition($0.3) }
+                var observed: Set<String> = []
+                let distinct = skies.filter { observed.insert($0).inserted }
+                if !distinct.isEmpty { summary.append("Condições previstas: \(distinct.prefix(3).joined(separator: ", ")).") }
                 if !rain.isEmpty {
                     let total = rain.reduce(0, +)
                     let amount = total.formatted(.number.locale(Locale(identifier: "pt_BR")).precision(.fractionLength(0...1)))
@@ -138,20 +186,18 @@ enum WisdLivePublicSources {
                 } else {
                     summary.append("A fonte não oferece dados horários de precipitação para esse período.")
                 }
-                if let probability = hours.compactMap({ $0.1["probability_of_precipitation"] as? Double }).max() {
+                if let probability = hours.compactMap({ $0.2["probability_of_precipitation"] as? Double }).max() {
                     summary.append("A maior probabilidade horária de precipitação é de \(Int(probability.rounded())) por cento.")
                 }
                 if let low = temperatures.min(), let high = temperatures.max() {
                     summary.append("A temperatura prevista varia de \(Int(low.rounded())) a \(Int(high.rounded())) graus Celsius.")
                 }
-                if let wind = hours.compactMap({ $0.0["wind_speed"] as? Double }).max() {
+                if let wind = hours.compactMap({ $0.1["wind_speed"] as? Double }).max() {
                     summary.append("O vento pode chegar a \(Int((wind * 3.6).rounded())) quilômetros por hora.")
                 }
                 guard !hours.isEmpty else { return reply("A fonte não retornou dados para o período solicitado.") }
-                let label = forecastLabel.map { " em " + $0 } ?? ""
-                let timeBasis = forecastTimeZone == nil ? " no horário deste Mac" : " no horário local"
                 return Answer(speech: "Segundo o Instituto Meteorológico da Noruega, para \(period)\(label)\(timeBasis): \(summary.joined(separator: " "))",
-                              source: URL(string: "https://api.met.no/weatherapi/locationforecast/2.0/documentation"))
+                              source: source)
             }
             guard let page = (object["pages"] as? [[String: Any]])?.first,
                   let key = page["key"] as? String else {
@@ -496,6 +542,29 @@ public final class WisdLiveCoreBridge {
             agentName: nil,
             details: names
         )
+    }
+
+    func readAttachedText(named filename: String?) -> (transcript: String, speech: String) {
+        let eligible = workspace.attachments.filter {
+            $0.conversationID == workspace.selected
+                && $0.projectPath == workspace.resolvedProjectContext.absoluteDirectoryPath
+                && $0.input["type"] as? String == "text"
+        }
+        let matches = eligible.filter { attachment in
+            filename.map { attachment.name.compare($0, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame } ?? true
+        }
+        guard matches.count == 1, let file = matches.first, let text = file.input["text"] as? String else {
+            let message = matches.isEmpty ? "Anexe um arquivo de texto neste chat para eu ler."
+                                         : "Qual dos arquivos anexados você quer que eu leia?"
+            return (message, message)
+        }
+        let header = "Arquivo anexado: \(file.name)\n\n"
+        guard text.hasPrefix(header) else {
+            return ("Anexo indisponível.", "Não consegui localizar o conteúdo do anexo.")
+        }
+        let excerpt = String(text.dropFirst(header.count).prefix(600)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !excerpt.isEmpty else { return ("Anexo vazio.", "O anexo está vazio.") }
+        return ("Leitura do início do anexo \(file.name).", "Trecho do anexo \(file.name). \(excerpt)")
     }
 
     func projectCandidates(in request: String) -> [String] {
