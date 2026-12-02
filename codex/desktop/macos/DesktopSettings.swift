@@ -642,6 +642,14 @@ struct DesktopSettings: View {
                     Divider().padding(.vertical, 4)
 
                     settingsRow("Idioma de fala", value: "Português (Brasil)")
+                    if #available(macOS 26.0, *) {
+                        Toggle("Automático local · Apple e LFM3", isOn: Binding(
+                            get: { UserDefaults.standard.bool(forKey: WisdLiveCoordinator.automaticLocalModelKey) },
+                            set: { UserDefaults.standard.set($0, forKey: WisdLiveCoordinator.automaticLocalModelKey) }
+                        ))
+                        Text("Usa o modelo local da Apple para perguntas gerais quando disponível. Pode demorar mais no primeiro pedido. O LFM3 atende os demais pedidos e mantém reconhecimento e voz.")
+                            .font(.caption)
+                    }
                 }
             }
 

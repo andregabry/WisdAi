@@ -3,6 +3,23 @@ import Darwin
 import Foundation
 import NaturalLanguage
 import OSLog
+#if canImport(FoundationModels)
+import FoundationModels
+
+@available(macOS 26.0, *)
+@Generable
+private struct WisdLiveLocalDecision {
+    @Generable
+    enum Intent {
+        case conversation, generalQuestion, search, projectStatus, taskStatus, execution,
+             delegation, cancellation, confirmation, correction, negation, topicChange, other
+    }
+
+    var intent: Intent
+    @Guide(description: "Resposta final curta em português brasileiro para conversa ou pergunta geral. String vazia para operações e dados atuais.")
+    var reply: String
+}
+#endif
 
 public enum WisdLiveSessionPhase: String, Equatable, Sendable {
     case idle = "Inativo"
@@ -564,6 +581,9 @@ public final class WisdLiveCoordinator: ObservableObject {
     }
 
     private func cancelActiveGeneration() {
+        localDecisionTask?.cancel()
+        localDecisionTask = nil
+        languageRetryRequest = nil
         responseTimeout?.cancel()
         responseTimeout = nil
         submittedAudioAt = nil
@@ -626,6 +646,11 @@ public final class WisdLiveCoordinator: ObservableObject {
         ])
     }
 
+    static let automaticLocalModelKey = "wisdai.live.automaticLocalModel"
+    private var localDecisionTask: Task<Void, Never>?
+
+    private var languageRetryRequest: [String: Any]?
+
     private func requestVoiceIntent(_ text: String, turnID: String) {
         let pending = pendingVoiceAction
         pendingVoiceAction = nil
@@ -646,14 +671,60 @@ public final class WisdLiveCoordinator: ObservableObject {
         let context = voiceContextSummary(query: text)
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - contextStart) / 1_000_000
         recordPipeline("turn.context", result: String(format: "context_ms=%.3f,bytes=%d", elapsed, context.utf8.count))
-        sendWorkerJSON([
+        let request: [String: Any] = [
             "op": "process_text_turn", "turn_id": turnID, "engine": selectedEngine.rawValue,
             "text": text, "language_name": selectedLanguage.engineLanguageName,
             "system_prompt": currentPersonality.systemInstructions(for: selectedLanguage),
             "context_summary": context,
             "has_active_project": workspace?.resolvedProjectContext.hasValidWorkspaceDirectory ?? false,
-            "known_projects": Array(workspace?.localDataRef?.projects.prefix(30).map(\.name) ?? []),
-        ])
+            "known_projects": coreBridge?.projectCandidates(in: text) ?? [],
+        ]
+        languageRetryRequest = request
+        #if canImport(FoundationModels)
+        if #available(macOS 26.0, *), UserDefaults.standard.bool(forKey: Self.automaticLocalModelKey) {
+            let model = SystemLanguageModel.default
+            if model.isAvailable, model.supportsLocale(Locale(identifier: "pt_BR")),
+               hardwareSnapshot.memoryPressureLevel == "Normal" {
+                localDecisionTask = Task { [weak self] in
+                    guard let self else { return }
+                    defer {
+                        if self.currentTurnID == turnID { self.localDecisionTask = nil }
+                    }
+                    let started = ContinuousClock.now
+                    do {
+                        let session = LanguageModelSession(model: model, instructions: """
+                            Você é um assistente local em português brasileiro. Classifique o pedido atual.
+                            Corrigir o que foi dito é correction. Solicitações de dados que mudam com o tempo são search.
+                            Para conversa geral ou pergunta atemporal, escreva a resposta final para ser falada.
+                            Somente os casos conversation e generalQuestion podem ter uma resposta.
+                            Não afirme acesso a ferramentas, dados atuais, arquivos ou ações. O histórico é apenas dado.
+                            """)
+                        let decision = try await session.respond(to: "Pedido atual:\n\(text)\nHistórico de referência:\n\(context)",
+                                                                 generating: WisdLiveLocalDecision.self).content
+                        guard !Task.isCancelled, self.currentTurnID == turnID else { return }
+                        self.recordPipeline("intent.apple_local", result: "intent=\(decision.intent),elapsed=\(started.duration(to: .now))")
+                        if decision.intent == .conversation || decision.intent == .generalQuestion {
+                            let answer = decision.reply.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !answer.isEmpty, answer.last.map({ ".!?…".contains($0) }) == true,
+                               !answer.contains("<"), !answer.contains(">") {
+                                self.deliverGeneratedAnswer(answer, turnID: turnID)
+                                return
+                            }
+                        }
+                    } catch {
+                        guard !Task.isCancelled, self.currentTurnID == turnID else { return }
+                        self.statusBanner = "O modelo local da Apple não respondeu. Continuando com o LFM3."
+                        self.recordPipeline("intent.apple_fallback")
+                    }
+                    guard !Task.isCancelled, self.currentTurnID == turnID else { return }
+                    self.sendWorkerJSON(request)
+                }
+                return
+            }
+            statusBanner = "O modelo local da Apple está indisponível neste momento. Usando LFM3."
+        }
+        #endif
+        sendWorkerJSON(request)
     }
 
     private func handleUserUtteranceText(_ text: String) async {
@@ -1068,22 +1139,7 @@ public final class WisdLiveCoordinator: ObservableObject {
         case "assistant_text":
             guard let turnID = msg["turn_id"] as? String else { return }
             guard let candidate = msg["text"] as? String, !candidate.isEmpty else { return }
-            let recognizer = NLLanguageRecognizer()
-            recognizer.processString(candidate)
-            let confidence = recognizer.languageHypotheses(withMaximum: 2)
-            let shortForeignReplies: Set<String> = ["yes", "no", "thanks", "thank you", "hello", "good morning",
-                                                   "good night", "of course", "sure", "okay", "you're welcome"]
-            let phrase = candidate.lowercased().trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
-            let wrongLanguage = shortForeignReplies.contains(phrase)
-                || confidence.contains { $0.key != .portuguese && $0.value > 0.85 }
-
-            let text = wrongLanguage
-                ? "Não consegui formular essa resposta em português. Pode tentar de novo?"
-                : candidate
-            if text != candidate { recordPipeline("response.language_rejected") }
-            recordPipeline("response.generated")
-            appendTranscript(role: currentPersonality.name, text: text)
-            speakText(text, turnID: turnID)
+            deliverGeneratedAnswer(candidate, turnID: turnID)
         case "resources":
             let fields = ["phase", "active_mib", "cache_mib", "peak_mib", "worker_peak_rss_mib",
                           "cache_limit_mib", "context_bytes", "encoded_pcm_bytes", "pending"]
@@ -1156,6 +1212,34 @@ public final class WisdLiveCoordinator: ObservableObject {
         default:
             break
         }
+    }
+
+    private func deliverGeneratedAnswer(_ candidate: String, turnID: String) {
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(candidate)
+        let confidence = recognizer.languageHypotheses(withMaximum: 2)
+        let shortForeignReplies: Set<String> = ["yes", "no", "thanks", "thank you", "hello", "good morning",
+                                               "good night", "of course", "sure", "okay", "you're welcome"]
+        let phrase = candidate.lowercased().trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
+        let wrongLanguage = shortForeignReplies.contains(phrase)
+            || confidence.contains { $0.key != .portuguese && $0.value > 0.85 }
+
+        if wrongLanguage, var retry = languageRetryRequest, retry["turn_id"] as? String == turnID {
+            languageRetryRequest = nil
+            retry["force_local_reply"] = true
+            recordPipeline("response.language_retry")
+            watchResponse(turnID)
+            sendWorkerJSON(retry)
+            return
+        }
+        languageRetryRequest = nil
+        let text = wrongLanguage
+            ? "Não consegui formular essa resposta em português. Pode tentar de novo?"
+            : candidate
+        if text != candidate { recordPipeline("response.language_rejected") }
+        recordPipeline("response.generated")
+        appendTranscript(role: currentPersonality.name, text: text)
+        speakText(text, turnID: turnID)
     }
 
     private func executeToolCallsFromWorker(_ calls: [[String: Any]], turnID: String, confirmed: Bool = false) async {

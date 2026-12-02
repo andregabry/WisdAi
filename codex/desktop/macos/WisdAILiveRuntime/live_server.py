@@ -482,7 +482,8 @@ def evaluate_intent_and_reply(
     decision_started = time.perf_counter()
     generation_ms = validation_ms = 0.0
     attempts = 0
-    direct = direct_voice_intent(command, transcript, bool(req.get("has_active_project")))
+    correction = bool(req.get("force_local_reply"))
+    direct = None if correction else direct_voice_intent(command, transcript, bool(req.get("has_active_project")))
     calls = []
     reply_text = None
     if direct:
@@ -491,7 +492,7 @@ def evaluate_intent_and_reply(
         else:
             reply_text = direct[1]
     else:
-        permitted = eligible_tools(command)
+        permitted = set() if correction else eligible_tools(command)
         available_tools = [tool for tool in WISDAI_TOOLS_SCHEMA if tool["function"]["name"] in permitted]
         system = (
             f"{req.get('system_prompt', '')}\n"
@@ -508,7 +509,9 @@ def evaluate_intent_and_reply(
                 req["known_projects"], ensure_ascii=False
             )
             system += "\nOmita project_name quando o pedido se refere ao projeto ativo."
-        for attempt in range(2):
+        if correction:
+            system += "\nA tentativa anterior falhou na validação de idioma. Gere uma resposta nova, inteiramente em português brasileiro."
+        for attempt in range(1 if correction else 2):
             if state.is_cancelled(turn_id):
                 emit({"op": "turn_done", "turn_id": turn_id, "cancelled": True})
                 return
@@ -520,7 +523,7 @@ def evaluate_intent_and_reply(
             output = state.sts_model.generate(
                 messages=[{"role": "system", "content": prompt}, {"role": "user", "content": transcript}],
                 tools=available_tools if not attempt and available_tools else None,
-                task="chat", max_new_tokens=280, temperature=0.15 if not attempt else 0.0,
+                task="chat", max_new_tokens=280, temperature=0.15 if not attempt and not correction else 0.0,
             )
             validated_at = time.perf_counter()
             generation_ms += (validated_at - generated_at) * 1000

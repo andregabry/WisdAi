@@ -1,4 +1,5 @@
 import Foundation
+import NaturalLanguage
 
 @MainActor
 enum WisdLivePublicSources {
@@ -67,8 +68,10 @@ enum WisdLivePublicSources {
                     formatter.locale = Locale(identifier: "en_US_POSIX")
                     formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
                     let expires = http.value(forHTTPHeaderField: "Expires").flatMap(formatter.date(from:))
-                    let until = max(expires ?? .distantPast, Date().addingTimeInterval(3 * 3600))
-                    weatherCache = (url, until, object)
+                    let control = http.value(forHTTPHeaderField: "Cache-Control")?.lowercased() ?? ""
+                    if let expires, expires > Date(), !control.contains("no-cache"), !control.contains("no-store") {
+                        weatherCache = (url, expires, object)
+                    }
                 }
             }
             if weather {
@@ -81,26 +84,65 @@ enum WisdLivePublicSources {
                 let now = Date()
                 let day = calendar.date(byAdding: .day, value: tomorrow ? 1 : 0, to: now) ?? now
                 let iso = ISO8601DateFormatter()
-                let temperatures = readings.compactMap { reading -> Double? in
+                let hours = readings.compactMap { reading -> ([String: Any], [String: Any])? in
                     guard let stamp = reading["time"] as? String, let time = iso.date(from: stamp),
                           time >= now, calendar.isDate(time, inSameDayAs: day),
-                          let data = reading["data"] as? [String: Any], let instant = data["instant"] as? [String: Any],
+                          let data = reading["data"] as? [String: Any],
+                          let instant = data["instant"] as? [String: Any],
                           let details = instant["details"] as? [String: Any] else { return nil }
-                    return details["air_temperature"] as? Double
+                    let nextHour = data["next_1_hours"] as? [String: Any]
+                    return (details, nextHour?["details"] as? [String: Any] ?? [:])
                 }
-                guard let low = temperatures.min(), let high = temperatures.max() else {
-                    return reply("A fonte não retornou temperaturas para o período solicitado.")
-                }
+                let temperatures = hours.compactMap { $0.0["air_temperature"] as? Double }
+                let rain = hours.compactMap { $0.1["precipitation_amount"] as? Double }
                 let period = tomorrow ? "amanhã" : "o restante de hoje"
-                return Answer(speech: "Segundo o Instituto Meteorológico da Noruega, na região configurada, a previsão para \(period) varia de \(Int(low.rounded())) a \(Int(high.rounded())) graus Celsius, no horário deste Mac.",
+                var summary: [String] = []
+                if !rain.isEmpty {
+                    let total = rain.reduce(0, +)
+                    let amount = total.formatted(.number.locale(Locale(identifier: "pt_BR")).precision(.fractionLength(0...1)))
+                    summary.append(total > 0 ? "Há previsão de precipitação de \(amount) milímetros nos horários cobertos."
+                                           : "Os horários cobertos não indicam precipitação.")
+                } else {
+                    summary.append("A fonte não oferece dados horários de precipitação para esse período.")
+                }
+                if let probability = hours.compactMap({ $0.1["probability_of_precipitation"] as? Double }).max() {
+                    summary.append("A maior probabilidade horária de precipitação é de \(Int(probability.rounded())) por cento.")
+                }
+                if let low = temperatures.min(), let high = temperatures.max() {
+                    summary.append("A temperatura prevista varia de \(Int(low.rounded())) a \(Int(high.rounded())) graus Celsius.")
+                }
+                if let wind = hours.compactMap({ $0.0["wind_speed"] as? Double }).max() {
+                    summary.append("O vento pode chegar a \(Int((wind * 3.6).rounded())) quilômetros por hora.")
+                }
+                guard !hours.isEmpty else { return reply("A fonte não retornou dados para o período solicitado.") }
+                return Answer(speech: "Segundo o Instituto Meteorológico da Noruega, para \(period) no horário deste Mac: \(summary.joined(separator: " "))",
                               source: URL(string: "https://api.met.no/weatherapi/locationforecast/2.0/documentation"))
             }
             guard let page = (object["pages"] as? [[String: Any]])?.first,
-                  let title = page["title"] as? String, let key = page["key"] as? String else {
+                  let key = page["key"] as? String else {
                 return reply("Não encontrei um artigo correspondente na Wikipédia em português.")
             }
             let source = URL(string: "https://pt.wikipedia.org")?.appendingPathComponent("wiki").appendingPathComponent(key)
-            return Answer(speech: "Encontrei na Wikipédia em português o artigo \(title.prefix(160)). O link está no chat se o histórico de voz estiver ativado.", source: source)
+            guard let endpoint = URL(string: "https://pt.wikipedia.org/api/rest_v1/page/summary")?.appendingPathComponent(key) else {
+                return reply("Não consegui montar a consulta do artigo.")
+            }
+            var contentRequest = URLRequest(url: endpoint, timeoutInterval: 8)
+            contentRequest.setValue(request.value(forHTTPHeaderField: "User-Agent"), forHTTPHeaderField: "User-Agent")
+            let (article, articleResponse) = try await URLSession.shared.data(for: contentRequest)
+            guard let articleHTTP = articleResponse as? HTTPURLResponse, articleHTTP.statusCode == 200,
+                  articleHTTP.url?.host == "pt.wikipedia.org",
+                  let content = try JSONSerialization.jsonObject(with: article) as? [String: Any],
+                  let extract = content["extract"] as? String, !extract.isEmpty else {
+                return Answer(speech: "Encontrei o artigo, mas a Wikipédia não disponibilizou um resumo utilizável.", source: source)
+            }
+            let tokenizer = NLTokenizer(unit: .sentence)
+            tokenizer.string = extract
+            let introduction = tokenizer.tokens(for: extract.startIndex..<extract.endIndex)
+                .prefix(2).map { String(extract[$0]) }.joined(separator: " ")
+            guard !introduction.isEmpty, introduction.count <= 650 else {
+                return Answer(speech: "O artigo está disponível no link. O resumo é longo demais para leitura rápida.", source: source)
+            }
+            return Answer(speech: "Segundo a introdução do artigo na Wikipédia em português: \(introduction)", source: source)
         } catch {
             return reply("Não consegui acessar a fonte. Tente novamente mais tarde.")
         }
@@ -334,6 +376,13 @@ public final class WisdLiveCoreBridge {
         return lines.joined(separator: "\n")
     }
 
+    private static let sentenceEmbedding = NLEmbedding.sentenceEmbedding(for: .portuguese)
+    private static let sentenceVectors: NSCache<NSString, NSArray> = {
+        let cache = NSCache<NSString, NSArray>()
+        cache.countLimit = 384
+        return cache
+    }()
+
     static func relevantPriorUserMessages(_ messages: [Message], query: String) -> [Message] {
         let stopWords: Set<String> = ["qual", "quais", "quando", "como", "onde", "disse", "falei", "lembra",
                                       "antes", "sobre", "para", "voce", "preciso", "quero", "tinha", "mesmo"]
@@ -349,19 +398,45 @@ public final class WisdLiveCoreBridge {
         }
         let requested = terms(query)
         guard !requested.isEmpty else { return [] }
-        // ponytail: bounded literal retrieval from the open chat. Add indexed or semantic retrieval when paraphrase or longer-history cases justify it.
-        return messages.suffix(2_000).enumerated().compactMap { index, message -> (Message, Int, Int)? in
+        let facts = messages.suffix(2_000).enumerated().compactMap { index, message -> (Message, String, Int, Int)? in
             guard message.author == "Você" else { return nil }
             let text = String(message.text.prefix(500)).trimmingCharacters(in: .whitespacesAndNewlines)
             let folded = text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "pt_BR"))
-            // Repeated recall questions are not facts and otherwise outrank the original answer by recency.
             let questionPrefixes = ["qual ", "quais ", "quem ", "onde ", "quando ", "como ", "quanto ",
                                     "voce lembra ", "voce se lembra ", "me lembra ", "lembra "]
             guard !text.hasSuffix("?"), !questionPrefixes.contains(where: folded.hasPrefix) else { return nil }
-            let score = requested.intersection(terms(text)).count
-            return score > 0 ? (message, score, index) : nil
-        }.sorted { $0.1 == $1.1 ? $0.2 > $1.2 : $0.1 > $1.1 }
-         .prefix(3).map { $0.0 }
+            return (message, text, requested.intersection(terms(text)).count, index)
+        }
+        let lexical = facts.filter { $0.2 > 0 }
+            .sorted { $0.2 == $1.2 ? $0.3 > $1.3 : $0.2 > $1.2 }
+        // Search the current chat only. Bound the work on a cold index after restart.
+        guard let embedding = sentenceEmbedding, let queryVector = embedding.vector(for: query) else {
+            return lexical.prefix(3).map { $0.0 }
+        }
+        let semantic = facts.suffix(128).compactMap { fact -> (Message, Double)? in
+            let key = fact.1 as NSString
+            let vector: [Double]
+            if let cached = sentenceVectors.object(forKey: key) as? [Double] {
+                vector = cached
+            } else {
+                guard let computed = embedding.vector(for: fact.1) else { return nil }
+                sentenceVectors.setObject(computed as NSArray, forKey: key)
+                vector = computed
+            }
+            let dot = zip(queryVector, vector).reduce(0.0) { $0 + $1.0 * $1.1 }
+            let scale = sqrt(queryVector.reduce(0.0) { $0 + $1 * $1 } * vector.reduce(0.0) { $0 + $1 * $1 })
+            let distance = 1 - dot / scale
+            return distance.isFinite && distance < 0.78 ? (fact.0, distance) : nil
+        }.sorted { $0.1 < $1.1 }
+        var result = lexical.prefix(2).map { $0.0 }
+        for (message, _) in semantic where !result.contains(where: { $0.text == message.text }) {
+            result.append(message)
+            if result.count == 3 { break }
+        }
+        if result.count < 3, lexical.count > 2, !result.contains(where: { $0.text == lexical[2].0.text }) {
+            result.append(lexical[2].0)
+        }
+        return result
     }
 
     public func listProjectsSummary() -> WisdLiveCoreToolResult {
@@ -386,6 +461,20 @@ public final class WisdLiveCoreBridge {
             agentName: nil,
             details: names
         )
+    }
+
+    func projectCandidates(in request: String) -> [String] {
+        let locale = Locale(identifier: "pt_BR")
+        func key(_ value: String) -> String {
+            String(value.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: locale)
+                .filter { $0.isLetter || $0.isNumber })
+        }
+        let query = key(request)
+        let candidates = (workspace.localDataRef?.projects ?? []).map(\.name).filter { name in
+            let candidate = key(name)
+            return candidate.count >= 4 && query.contains(candidate)
+        }
+        return Array(Set(candidates).sorted().prefix(12))
     }
 
     func registeredProjectName(matching query: String) -> String? {
