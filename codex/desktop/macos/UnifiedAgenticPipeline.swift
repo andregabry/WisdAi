@@ -581,7 +581,9 @@ public final class ExecutionEventBus: ObservableObject {
                let idx = snap.commandsRun.lastIndex(where: { !$0.finished && $0.commandLine == cmd }) {
                 snap.commandsRun[idx].finished = true
                 snap.commandsRun[idx].exitCode = event.exitCode
-            } else if let idx = snap.commandsRun.indices.last {
+            } else if event.commandLine == nil,
+                      snap.commandsRun.filter({ !$0.finished }).count == 1,
+                      let idx = snap.commandsRun.lastIndex(where: { !$0.finished }) {
                 snap.commandsRun[idx].finished = true
                 snap.commandsRun[idx].exitCode = event.exitCode
             }
@@ -589,7 +591,12 @@ public final class ExecutionEventBus: ObservableObject {
             let suite = event.commandLine ?? event.detail ?? event.title
             snap.testsRun.append(TestExecutionRecord(commandOrSuite: suite, passed: nil, finished: false, timestamp: event.timestamp))
         case .testCompleted:
-            if let idx = snap.testsRun.indices.last {
+            let suite = event.commandLine ?? event.detail
+            let pending = snap.testsRun.indices.filter { !snap.testsRun[$0].finished }
+            let match = suite.flatMap { name in
+                pending.last(where: { snap.testsRun[$0].commandOrSuite == name })
+            }
+            if let idx = match ?? (suite == nil && pending.count == 1 ? pending.first : nil) {
                 snap.testsRun[idx].finished = true
                 snap.testsRun[idx].passed = event.succeeded
             }
