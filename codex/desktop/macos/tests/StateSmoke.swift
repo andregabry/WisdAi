@@ -236,6 +236,40 @@ struct StateSmoke {
         bus.registerTaskMetadata(meta, prompt: "Teste Core")
         precondition(bus.snapshot(for: "c1")?.status == "running")
 
+        precondition(bus.snapshot(for: "unknown") == nil)
+        precondition(bus.snapshot(for: nil)?.conversationID == "c1")
+        let foreignDirectory = folder.deletingLastPathComponent().path
+        let wrongProject = ProjectContextResolver.resolve(projectID: project.id, projectName: project.name,
+            directoryPath: foreignDirectory, configuredProjects: [project], inspectGit: false)
+        precondition(!wrongProject.hasValidWorkspaceDirectory && wrongProject.directoryValidationError != nil)
+
+        func emit(_ kind: ExecutionEventKind, _ label: String?, conversation: String = "c1") {
+            bus.publish(ExecutionEvent(conversationID: conversation, turnID: "turn-" + conversation,
+                agentName: "Codex", modelID: "gpt-5", kind: kind, title: kind.rawValue, commandLine: label,
+                exitCode: 0, succeeded: true))
+        }
+        emit(.taskStarted, nil, conversation: "c2")
+        precondition(bus.snapshot(for: nil) == nil)
+        emit(.commandStarted, "swift test")
+        emit(.commandStarted, "cargo test")
+        emit(.testStarted, "swift test")
+        emit(.testStarted, "cargo test")
+        emit(.commandCompleted, "npm test")
+        emit(.testCompleted, "npm test")
+        emit(.commandCompleted, nil)
+        emit(.testCompleted, nil)
+        precondition(bus.snapshot(for: "c1")?.commandsRun.allSatisfy { !$0.finished } == true)
+        precondition(bus.snapshot(for: "c1")?.testsRun.allSatisfy { !$0.finished } == true)
+        emit(.commandCompleted, "swift test")
+        emit(.testCompleted, "swift test")
+        precondition(bus.snapshot(for: "c1")?.commandsRun.map(\.finished) == [true, false])
+        precondition(bus.snapshot(for: "c1")?.testsRun.map(\.finished) == [true, false])
+
+        if CommandLine.arguments.contains("--agent-core-only") {
+            print("PASS: Agent Core account, model, quota, project, recovery and execution-state regressions")
+            return
+        }
+
         // WisdAI Live: normalizador PT-BR, hardware Apple Silicon, ring buffer, VAD/barge-in, segurança e Core Bridge
         precondition(WisdLivePortugueseSpeechNormalizer.spellInteger(0) == "zero")
         precondition(WisdLivePortugueseSpeechNormalizer.spellInteger(14) == "quatorze")

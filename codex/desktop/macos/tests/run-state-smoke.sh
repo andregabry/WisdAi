@@ -14,4 +14,4 @@ for path in source.glob('*.swift'):
     (target / path.name).write_text(text)
 PY
 swiftc -swift-version 5 -parse-as-library "$work"/*.swift "$source_dir/tests/StateSmoke.swift" -o "$work/WisdAIStateSmoke"
-"$work/WisdAIStateSmoke"
+"$work/WisdAIStateSmoke" "$@"

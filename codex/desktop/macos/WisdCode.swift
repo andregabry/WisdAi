@@ -513,7 +513,7 @@ final class Workspace: ObservableObject {
     @Published var resolvedProjectContext: ResolvedProjectContext = .empty
     let executionEventBus = ExecutionEventBus()
     private var activeTurnMetadataByThread: [String: UnifiedMessageMetadata] = [:]
-    private var queuedFollowUpInstructionsByThread: [String: [(task: String, source: MessageInputSource, specialistProvider: AIProvider?)]] = [:]
+    private var queuedFollowUpInstructionsByThread: [String: [(task: String, source: MessageInputSource, specialistProvider: AIProvider?, readOnly: Bool)]] = [:]
     @Published var selected: String?
     @Published var prompt = ""
     @Published var temporaryChat = false
@@ -2151,20 +2151,17 @@ final class Workspace: ObservableObject {
     }
 
     private func drainQueuedFollowUpIfAny(for threadId: String) {
-        guard var queue = queuedFollowUpInstructionsByThread[threadId], !queue.isEmpty else { return }
-        let next = queue.removeFirst()
-        if queue.isEmpty {
-            queuedFollowUpInstructionsByThread.removeValue(forKey: threadId)
-        } else {
-            queuedFollowUpInstructionsByThread[threadId] = queue
-        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            guard let self else { return }
+            guard let self, self.selected == threadId, !self.busy, !self.accountBusy,
+                  self.activeTasks[threadId] == nil,
+                  var queue = self.queuedFollowUpInstructionsByThread[threadId], !queue.isEmpty else { return }
+            let next = queue.removeFirst()
+            self.queuedFollowUpInstructionsByThread[threadId] = queue.isEmpty ? nil : queue
             _ = self.submitUnifiedMessage(
                 next.task,
                 source: next.source,
                 specialistProvider: next.specialistProvider,
-                forceReadOnly: false,
+                forceReadOnly: next.readOnly,
                 enqueueIfBusy: false,
                 skipAddingUserMessage: true
             )
@@ -2221,7 +2218,10 @@ final class Workspace: ObservableObject {
         refreshResolvedProjectContext(inspectGit: false)
 
         // Roteamento explícito para provedor/agente escolhido quando informado
-        if let targetProvider = specialistProvider, let local = localDataRef {
+        if let targetProvider = specialistProvider {
+            guard let local = localDataRef else {
+                return .unavailable(reason: "Nenhuma conta do agente solicitado está disponível.")
+            }
             if let matched = local.aiAccounts.first(where: { $0.provider == targetProvider && $0.supportsExecution }) {
                 if selectedAccount?.id != matched.id {
                     local.setActiveAccount(id: matched.id)
@@ -2258,7 +2258,7 @@ final class Workspace: ObservableObject {
             if let best = quotaStore.selectBestRoute(
                 preferredAccount: currentAccount,
                 preferredModel: chosenModel,
-                allAccounts: local.aiAccounts,
+                allAccounts: local.aiAccounts.filter { specialistProvider == nil || $0.provider == specialistProvider },
                 canExecuteAccount: { [weak self] acc in self?.isAccountExecutableNow(acc) ?? acc.supportsExecution },
                 isBlocked: { [weak self] acc, mod in self?.isRouteBlockedInRecovery(account: acc, model: mod) ?? false }
             ) {
@@ -2330,7 +2330,7 @@ final class Workspace: ObservableObject {
         if busy || (selected != nil && activeTasks[selected!] != nil) {
             if enqueueIfBusy {
                 var q = queuedFollowUpInstructionsByThread[targetThreadId] ?? []
-                q.append((task: task, source: source, specialistProvider: specialistProvider))
+                q.append((task: task, source: source, specialistProvider: specialistProvider, readOnly: forceReadOnly || mode == 0))
                 queuedFollowUpInstructionsByThread[targetThreadId] = q
                 messages.append(Message(author: "Você", text: task))
                 persistCurrentMessages()
@@ -2342,6 +2342,9 @@ final class Workspace: ObservableObject {
                     detail: task
                 )
                 return .queued(metadata: metadata, position: q.count)
+            }
+            guard !forceReadOnly, mode != 0 else {
+                return .unavailable(reason: "Aguarde a tarefa atual para iniciar uma consulta somente leitura.")
             }
             sendIntervention(task)
             return .started(metadata: metadata)
@@ -2645,34 +2648,40 @@ final class Workspace: ObservableObject {
         retryDepth: Int = 0
     ) -> Bool {
         guard retryDepth < 3, let local = localDataRef else { return false }
-        let currentAcc = selectedAccount ?? local.activeAccount
+        let origin = activeTurnMetadataByThread[threadId] ?? executionEventBus.metadata(for: threadId)
+        let originAccountID = activeTasks[threadId]?.accountId ?? origin?.accountID
+        let currentAcc = originAccountID.flatMap { id in local.aiAccounts.first { $0.id == id } }
+            ?? (selected == threadId ? selectedAccount ?? local.activeAccount : nil)
+        guard let currentAcc else { return false }
+        let cid = currentAcc.id
         let blockedUntil = until ?? Date().addingTimeInterval(limitKind == .account ? 900 : 300)
-        let modelToMark = failedModel ?? currentAcc?.currentModel ?? selectedModel
+        let modelToMark = failedModel ?? currentAcc.currentModel
 
-        if let cid = currentAcc?.id {
-            if limitKind == .model, !modelToMark.isEmpty && modelToMark != "auto" {
-                quotaStore.markModelLimited(
-                    accountID: cid,
-                    modelID: modelToMark,
-                    until: blockedUntil,
-                    reason: reason ?? "Limite do modelo atingido"
-                )
-                if let idx = local.aiAccounts.firstIndex(where: { $0.id == cid }),
-                   let mIdx = local.aiAccounts[idx].models.firstIndex(of: modelToMark) {
-                    local.markModelExhausted(accountID: cid, modelIndex: mIdx)
-                }
-            } else {
-                quotaStore.markAccountLimited(
-                    accountID: cid,
-                    models: currentAcc?.models ?? [],
-                    until: blockedUntil,
-                    reason: reason ?? "Limite da conta atingido"
-                )
-                local.markAccountExhausted(accountID: cid)
+        if limitKind == .model, !modelToMark.isEmpty && modelToMark != "auto" {
+            quotaStore.markModelLimited(
+                accountID: cid,
+                modelID: modelToMark,
+                until: blockedUntil,
+                reason: reason ?? "Limite do modelo atingido"
+            )
+            if let idx = local.aiAccounts.firstIndex(where: { $0.id == cid }),
+               let mIdx = local.aiAccounts[idx].models.firstIndex(of: modelToMark) {
+                local.markModelExhausted(accountID: cid, modelIndex: mIdx)
             }
+        } else {
+            quotaStore.markAccountLimited(
+                accountID: cid,
+                models: currentAcc.models,
+                until: blockedUntil,
+                reason: reason ?? "Limite da conta atingido"
+            )
+            local.markAccountExhausted(accountID: cid)
         }
 
-        let refreshedPref = currentAcc.flatMap { old in local.aiAccounts.first(where: { $0.id == old.id }) }
+
+        // The composer and its permissions belong to the selected conversation.
+        guard selected == threadId else { return false }
+        let refreshedPref = local.aiAccounts.first(where: { $0.id == currentAcc.id })
         guard let next = quotaStore.selectBestRoute(
             preferredAccount: refreshedPref,
             preferredModel: modelToMark,
@@ -2683,7 +2692,7 @@ final class Workspace: ObservableObject {
             return false
         }
 
-        let previousLabel = currentAcc?.name ?? "Conta atual"
+        let previousLabel = currentAcc.name
         local.setActiveAccount(id: next.account.id)
         if let idx = local.aiAccounts.firstIndex(where: { $0.id == next.account.id }),
            let mIdx = local.aiAccounts[idx].models.firstIndex(of: next.model) {
@@ -2694,7 +2703,7 @@ final class Workspace: ObservableObject {
 
         let modelDisplay = AIProvider.modelDisplayName(for: next.model)
         let remSuffix = quotaStore.remainingPercent(accountID: next.account.id, modelID: next.model).map { " (\($0)% livre)" } ?? ""
-        let notice = next.account.id == currentAcc?.id
+        let notice = next.account.id == currentAcc.id
             ? "⚠️ Limite atingido no modelo \(AIProvider.modelDisplayName(for: modelToMark)). Alternando para \(modelDisplay)\(remSuffix)."
             : "⚠️ Limite atingido em \(previousLabel). Alternando automaticamente para \(next.account.name) · \(modelDisplay)\(remSuffix)."
         messages.append(Message(author: "Sistema", text: notice))
@@ -2707,7 +2716,8 @@ final class Workspace: ObservableObject {
             account: selectedAccount,
             model: next.model,
             skipAddingUserMessage: skipAddingUserMessage,
-            retryDepth: retryDepth
+            retryDepth: retryDepth,
+            forceReadOnly: origin?.permissionsMode == 0
         )
         return true
     }
@@ -4040,24 +4050,31 @@ final class Workspace: ObservableObject {
         }
         let eventThreadId = parameters["threadId"] as? String
         let busThreadId = eventThreadId ?? selected ?? ""
+        let eventTurnID = parameters["turnId"] as? String
+            ?? (parameters["turn"] as? JSON)?["id"] as? String
+            ?? (eventThreadId == nil || eventThreadId == selected ? turnID : nil)
+            ?? ""
+        if let thread = eventThreadId, let active = activeTasks[thread]?.turnId,
+           !eventTurnID.isEmpty, active != eventTurnID,
+           method == "item/started" || method == "item/completed" { return }
         switch method {
         case "turn/started":
             recordActivity(threadId: eventThreadId, note: "Pensando…", detail: nil, kind: .thinking)
             if !busThreadId.isEmpty {
-                publishExecutionEvent(threadId: busThreadId, turnId: turnID ?? "", kind: .agentConnected, title: "Agente conectado")
+                publishExecutionEvent(threadId: busThreadId, turnId: eventTurnID, kind: .agentConnected, title: "Agente conectado")
             }
         case "item/started":
-            if let item = parameters["item"] as? JSON, (eventThreadId == nil || eventThreadId == selected) {
-                upsert(item)
+            if let item = parameters["item"] as? JSON {
+                if eventThreadId == nil || eventThreadId == selected { upsert(item) }
                 let itemType = item["type"] as? String ?? ""
                 switch itemType {
                 case "commandExecution":
                     let cmd = item["command"] as? String
                     recordActivity(threadId: eventThreadId, note: "Executando comando…", detail: cmd, kind: .command)
                     if !busThreadId.isEmpty {
-                        publishExecutionEvent(threadId: busThreadId, turnId: turnID ?? "", kind: .commandStarted, title: "Executando comando", detail: cmd, commandLine: cmd)
+                        publishExecutionEvent(threadId: busThreadId, turnId: eventTurnID, kind: .commandStarted, title: "Executando comando", detail: cmd, commandLine: cmd)
                         if let cmd, Self.commandLooksLikeTestRun(cmd) {
-                            publishExecutionEvent(threadId: busThreadId, turnId: turnID ?? "", kind: .testStarted, title: "Executando testes", detail: cmd, commandLine: cmd)
+                            publishExecutionEvent(threadId: busThreadId, turnId: eventTurnID, kind: .testStarted, title: "Executando testes", detail: cmd, commandLine: cmd)
                         }
                     }
                 case "fileChange":
@@ -4066,7 +4083,7 @@ final class Workspace: ObservableObject {
                     let paths = changes.compactMap { ($0["path"] as? String).map { URL(fileURLWithPath: $0).lastPathComponent } }.joined(separator: ", ")
                     recordActivity(threadId: eventThreadId, note: paths.isEmpty ? "Editando arquivos…" : "Editando \(paths)…", detail: paths.isEmpty ? nil : paths, kind: .fileChange)
                     if !busThreadId.isEmpty {
-                        publishExecutionEvent(threadId: busThreadId, turnId: turnID ?? "", kind: .toolStarted, title: "Editando \(paths.isEmpty ? "arquivos" : paths)", detail: paths, filePath: firstPath)
+                        publishExecutionEvent(threadId: busThreadId, turnId: eventTurnID, kind: .toolStarted, title: "Editando \(paths.isEmpty ? "arquivos" : paths)", detail: paths, filePath: firstPath)
                     }
                 case "mcpToolCall":
                     let tool = item["tool"] as? String ?? "ferramenta"
@@ -4074,7 +4091,7 @@ final class Workspace: ObservableObject {
                     let desc = server != nil ? "\(server!) · \(tool)" : tool
                     recordActivity(threadId: eventThreadId, note: "Executando \(desc)…", detail: desc, kind: .tool)
                     if !busThreadId.isEmpty {
-                        publishExecutionEvent(threadId: busThreadId, turnId: turnID ?? "", kind: .toolStarted, title: desc, detail: desc)
+                        publishExecutionEvent(threadId: busThreadId, turnId: eventTurnID, kind: .toolStarted, title: desc, detail: desc)
                     }
                 case "webSearch":
                     let query = item["query"] as? String
@@ -4090,10 +4107,12 @@ final class Workspace: ObservableObject {
                 }
             }
         case "item/completed":
-            if let item = parameters["item"] as? JSON, (eventThreadId == nil || eventThreadId == selected) {
-                upsert(item)
-                completeActivityStep(threadId: eventThreadId)
-                persistCurrentMessages()
+            if let item = parameters["item"] as? JSON {
+                if eventThreadId == nil || eventThreadId == selected {
+                    upsert(item)
+                    completeActivityStep(threadId: eventThreadId)
+                    persistCurrentMessages()
+                }
                 if !busThreadId.isEmpty {
                     let itemType = item["type"] as? String ?? ""
                     let exitCode = item["exitCode"] as? Int
@@ -4101,20 +4120,20 @@ final class Workspace: ObservableObject {
                     switch itemType {
                     case "commandExecution":
                         let cmd = item["command"] as? String
-                        publishExecutionEvent(threadId: busThreadId, turnId: turnID ?? "", kind: .commandCompleted, title: "Comando concluído", detail: cmd, commandLine: cmd, exitCode: exitCode, succeeded: ok)
+                        publishExecutionEvent(threadId: busThreadId, turnId: eventTurnID, kind: .commandCompleted, title: "Comando concluído", detail: cmd, commandLine: cmd, exitCode: exitCode, succeeded: ok)
                         if let cmd, Self.commandLooksLikeTestRun(cmd) {
-                            publishExecutionEvent(threadId: busThreadId, turnId: turnID ?? "", kind: .testCompleted, title: "Testes concluídos", detail: cmd, commandLine: cmd, exitCode: exitCode, succeeded: ok)
+                            publishExecutionEvent(threadId: busThreadId, turnId: eventTurnID, kind: .testCompleted, title: "Testes concluídos", detail: cmd, commandLine: cmd, exitCode: exitCode, succeeded: ok)
                         }
                     case "fileChange":
                         let changes = item["changes"] as? [JSON] ?? []
                         for ch in changes {
                             if let p = ch["path"] as? String {
-                                publishExecutionEvent(threadId: busThreadId, turnId: turnID ?? "", kind: .fileModified, title: "Arquivo modificado: \(URL(fileURLWithPath: p).lastPathComponent)", filePath: p, succeeded: ok)
+                                publishExecutionEvent(threadId: busThreadId, turnId: eventTurnID, kind: .fileModified, title: "Arquivo modificado: \(URL(fileURLWithPath: p).lastPathComponent)", filePath: p, succeeded: ok)
                             }
                         }
                     case "mcpToolCall":
                         let tool = item["tool"] as? String ?? "ferramenta"
-                        publishExecutionEvent(threadId: busThreadId, turnId: turnID ?? "", kind: .toolCompleted, title: "Ferramenta concluída: \(tool)", succeeded: ok)
+                        publishExecutionEvent(threadId: busThreadId, turnId: eventTurnID, kind: .toolCompleted, title: "Ferramenta concluída: \(tool)", succeeded: ok)
                     default:
                         break
                     }
@@ -4191,7 +4210,7 @@ final class Workspace: ObservableObject {
                     let delay = UsageQuotaStore.parseRetryDelaySeconds(from: failureMessage ?? "") ?? (kind == .account ? 900 : 300)
                     activeTasks.removeValue(forKey: tid)
                     recovery.finished(tid)
-                    if !taskToRun.isEmpty && autoFallbackToNextAccount(
+                    if selected == tid, !taskToRun.isEmpty && autoFallbackToNextAccount(
                         forTask: taskToRun,
                         onThread: tid,
                         failedModel: failedModelName,
