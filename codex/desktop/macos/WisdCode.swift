@@ -497,6 +497,7 @@ struct Approval: Identifiable {
     let isFileChange: Bool
     let command: String?
     let reason: String?
+    var backend: UUID? = nil
 }
 
 @MainActor
@@ -742,6 +743,8 @@ final class Workspace: ObservableObject {
             cliProc.terminate()
         }
         activeCLIProcess = nil
+        for backend in backgroundBackends.values where backend.process.isRunning { backend.process.terminate() }
+        backgroundBackends.removeAll()
         if let appProc = process, appProc.isRunning {
             appProc.terminate()
         }
@@ -766,6 +769,88 @@ final class Workspace: ObservableObject {
     private var loadedHistories = Set<String>()
     private var scheduledThreads: [String: (Bool, String?, String?) -> Void] = [:]
     private var streamedItems: [String: UUID] = [:]
+
+    private struct BackgroundBackend {
+        let process: Process
+        let input: FileHandle
+        let profile: String?
+        var threads: Set<String>
+    }
+    private var backgroundBackends: [UUID: BackgroundBackend] = [:]
+    private var backgroundItems: [String: Set<String>] = [:]
+
+    private func isBackgroundThread(_ id: String) -> Bool {
+        backgroundBackends.values.contains { $0.threads.contains(id) }
+    }
+
+    func canSelectAccount(_ account: AIAccount) -> Bool {
+        guard !accountBusy, !scheduledBusy, !recovery.isRecovering else { return false }
+        if !busy && activeTasks.keys.allSatisfy({ isBackgroundThread($0) }) { return true }
+        return account.provider == .openai && account.profileDirectory != backendProfile
+            && canParkCurrentBackend
+    }
+
+    private var canParkCurrentBackend: Bool {
+        guard !temporaryChat, activeCLIProcess == nil, !scheduledBusy, process != nil, input != nil,
+              pendingApprovals.isEmpty, let selected,
+              !isBackgroundThread(selected), let task = activeTasks[selected],
+              task.turnId != nil else { return false }
+        return activeTasks.values.filter { !isBackgroundThread($0.threadId) }.allSatisfy { $0.turnId != nil }
+    }
+
+    private func receiveBackground(_ line: Data, generation: UUID) {
+        guard let backend = backgroundBackends[generation],
+              let message = (try? JSONSerialization.jsonObject(with: line)) as? JSON,
+              let method = message["method"] as? String,
+              let params = message["params"] as? JSON else { return }
+        if let id = message["id"] {
+            if !handleApproval(method, params, id, backend: generation) {
+                try? writeDirect(["id": id, "error": ["code": -32601, "message": "Interação indisponível neste cliente."]],
+                                 to: backend.input)
+            }
+            return
+        }
+        guard let thread = params["threadId"] as? String, backend.threads.contains(thread),
+              let task = activeTasks[thread], let expected = task.turnId else { return }
+        let store = ChatStorage.shared
+        if method == "item/completed", params["turnId"] as? String == expected,
+           let item = params["item"] as? JSON, let id = item["id"] as? String,
+           let entry = historyMessage(item, turnId: expected, skipExitedReview: false) {
+            guard backgroundItems[thread, default: []].insert(id).inserted else { return }
+            var saved = store.loadMessages(for: thread)
+            if entry.author == "WisdAI", entry.kind == .text,
+               let index = saved.lastIndex(where: { $0.turnId == expected && $0.author == entry.author && $0.kind == .text }) {
+                saved[index] = entry
+            } else {
+                saved.append(entry)
+            }
+            store.saveMessages(saved, for: thread)
+            if selected == thread { messages = saved }
+            return
+        }
+        guard method == "turn/completed", let turn = params["turn"] as? JSON,
+              turn["id"] as? String == expected else { return }
+        let status = turn["status"] as? String
+        let kind: ExecutionEventKind = status == "completed" ? .taskCompleted : (status == "interrupted" ? .taskCancelled : .taskFailed)
+        let failure = (turn["error"] as? JSON)?["message"] as? String
+        let final = store.loadMessages(for: thread).last(where: { $0.turnId == expected && $0.author == "WisdAI" && $0.kind == .text })?.text
+        publishExecutionEvent(threadId: thread, turnId: expected, kind: kind,
+                              title: status == "completed" ? "Execução concluída" : "Execução encerrada",
+                              detail: failure ?? final, succeeded: status == "completed")
+        if let id = task.accountId {
+            quotaStore.recordTokenUsage(accountID: id, modelID: task.modelName, tokens: 0, incrementRequest: true)
+        }
+        recovery.finished(thread)
+        activeTasks.removeValue(forKey: thread)
+        backgroundItems.removeValue(forKey: thread)
+        if selected == thread { busy = false; resetActivityState() }
+        else { unseenCompletedThreads.insert(thread) }
+        backgroundBackends[generation]?.threads.remove(thread)
+        if backgroundBackends[generation]?.threads.isEmpty == true {
+            let retired = backgroundBackends.removeValue(forKey: generation)
+            if generation != backendGeneration, let retired, retired.process.isRunning { retired.process.terminate() }
+        }
+    }
 
     private var backendProfile: String?
     private var backendGeneration = UUID()
@@ -795,19 +880,40 @@ final class Workspace: ObservableObject {
         return home
     }
 
-    private func connectProfile(_ profile: String?, completion: @escaping (Bool) -> Void) {
+    private func connectProfile(_ profile: String?, parkCurrent: Bool = false, completion: @escaping (Bool) -> Void) {
+        if parkCurrent, let process, let input {
+            persistCurrentMessages()
+            let owned = Set(activeTasks.keys.filter { !isBackgroundThread($0) })
+                .union(backgroundBackends[backendGeneration]?.threads ?? [])
+            backgroundBackends[backendGeneration] = BackgroundBackend(process: process, input: input,
+                                                                        profile: backendProfile, threads: owned)
+            busy = false
+            turnID = nil
+            resetActivityState()
+            newConversation()
+        }
+        let keepPrevious = backgroundBackends[backendGeneration] != nil
         backendGeneration = UUID()
         let previous = process
         process = nil
         input = nil
         pending.removeAll()
-        if let previous, previous.isRunning { previous.terminate() }
+        if !keepPrevious, let previous, previous.isRunning { previous.terminate() }
         ready = false
         resumed = nil
         accountChoices = []
         accountIdentity = nil
         backendProfile = profile
-        connect(completion: completion)
+        if let entry = backgroundBackends.first(where: { $0.value.profile == profile && $0.value.process.isRunning }) {
+            backendGeneration = entry.key
+            process = entry.value.process
+            input = entry.value.input
+            // Keep the existing turns on their original channel, including when that channel is selected again.
+            ready = true
+            completion(true)
+        } else {
+            connect(completion: completion)
+        }
     }
 
     func connect(completion: ((Bool) -> Void)? = nil) {
@@ -858,7 +964,18 @@ final class Workspace: ObservableObject {
         child.standardError = FileHandle.nullDevice
         child.terminationHandler = { [weak self] _ in
             DispatchQueue.main.async {
-                guard let self, self.backendGeneration == generation else { return }
+                guard let self else { return }
+                if let lost = self.backgroundBackends.removeValue(forKey: generation) {
+                    self.pendingApprovals.removeAll { $0.backend == generation }
+                    for thread in lost.threads {
+                        self.publishExecutionEvent(threadId: thread, turnId: self.activeTasks[thread]?.turnId ?? "",
+                                                   kind: .taskFailed, title: "Conexão do perfil de origem encerrada", succeeded: false)
+                        self.activeTasks.removeValue(forKey: thread)
+                        self.backgroundItems.removeValue(forKey: thread)
+                        if self.selected == thread { self.busy = false }
+                    }
+                }
+                guard self.backendGeneration == generation else { return }
                 self.process = nil
                 self.input = nil
                 self.disconnected()
@@ -885,8 +1002,18 @@ final class Workspace: ObservableObject {
                     let line = Data(buffer[..<newline])
                     buffer.removeSubrange(...newline)
                     DispatchQueue.main.async {
-                        guard let self, self.backendGeneration == generation else { return }
-                        self.receive(line)
+                        guard let self else { return }
+                        if let backend = self.backgroundBackends[generation] {
+                            let event = (try? JSONSerialization.jsonObject(with: line)) as? JSON
+                            let thread = (event?["params"] as? JSON)?["threadId"] as? String
+                            if thread.map(backend.threads.contains) == true || self.backendGeneration != generation {
+                                self.receiveBackground(line, generation: generation)
+                            } else {
+                                self.receive(line)
+                            }
+                        } else if self.backendGeneration == generation {
+                            self.receive(line)
+                        }
                     }
                 }
             }
@@ -1439,16 +1566,16 @@ final class Workspace: ObservableObject {
         ReasoningEffortLevel.from(value: value).title
     }
 
-    private func handleApproval(_ method: String, _ parameters: JSON, _ requestID: Any) -> Bool {
+    private func handleApproval(_ method: String, _ parameters: JSON, _ requestID: Any, backend: UUID? = nil) -> Bool {
         guard method == "item/commandExecution/requestApproval" || method == "item/fileChange/requestApproval" else { return false }
         let approval = Approval(requestID: requestID,
                                 isFileChange: method == "item/fileChange/requestApproval",
                                 command: parameters["command"] as? String,
-                                reason: parameters["reason"] as? String)
+                                reason: parameters["reason"] as? String, backend: backend)
         pendingApprovals.append(approval)
         publishExecutionEvent(
-            threadId: selected ?? activeTasks.keys.first ?? "approval",
-            turnId: turnID ?? "",
+            threadId: parameters["threadId"] as? String ?? selected ?? "approval",
+            turnId: parameters["turnId"] as? String ?? turnID ?? "",
             kind: .approvalRequired,
             title: approval.isFileChange ? "Aprovação de edição necessária" : "Aprovação de comando necessária",
             detail: approval.command ?? approval.reason ?? "Confirme na tela para prosseguir"
@@ -1458,7 +1585,13 @@ final class Workspace: ObservableObject {
 
     func respondApproval(_ approval: Approval, decision: String) {
         pendingApprovals.removeAll { $0.id == approval.id }
-        write(["id": approval.requestID, "result": ["decision": decision]])
+        let response: JSON = ["id": approval.requestID, "result": ["decision": decision]]
+        if let backend = approval.backend {
+            guard let input = backgroundBackends[backend]?.input else { return }
+            try? writeDirect(response, to: input)
+        } else {
+            write(response)
+        }
     }
 
     private func statusLabel(_ raw: String?) -> String? {
@@ -1874,6 +2007,7 @@ final class Workspace: ObservableObject {
         streamedItems = [:]
         error = nil
         busy = (activeTasks[id] != nil)
+        if isBackgroundThread(id) { return }
         request("thread/read", ["threadId": id, "includeTurns": true]) { [weak self] response in
             guard let self, self.selected == id,
                   let thread = self.accept(response)?["thread"] as? JSON else { return }
@@ -2305,6 +2439,9 @@ final class Workspace: ObservableObject {
             return .unavailable(reason: "Workspace ocupado no momento ou instrução vazia.")
         }
 
+        if let selected, isBackgroundThread(selected) {
+            return .unavailable(reason: "Esta tarefa continua no perfil de origem. Abra outro chat para enviar uma nova solicitação.")
+        }
         // Valida imediatamente diretório de projeto associado (nunca dissimular nem usar $HOME quando o diretório não existe!)
         let associatedPath = project?.path ?? conversations.first(where: { $0.id == selected })?.cwd ?? ""
         if !associatedPath.isEmpty {
@@ -2929,6 +3066,13 @@ final class Workspace: ObservableObject {
     }
 
     func interrupt() {
+        if let selected, let parked = backgroundBackends.values.first(where: { $0.threads.contains(selected) }),
+           let turn = activeTasks[selected]?.turnId {
+            counter += 1
+            try? writeDirect(["id": counter, "method": "turn/interrupt",
+                              "params": ["threadId": selected, "turnId": turn]], to: parked.input)
+            return
+        }
         let tid = selected ?? activeTasks.keys.first
         if let tid {
             queuedFollowUpInstructionsByThread.removeValue(forKey: tid)
@@ -4028,16 +4172,17 @@ final class Workspace: ObservableObject {
 
     func activateAccount(_ account: AIAccount, force: Bool = false) {
         if !force {
-            guard activeTasks.isEmpty, !busy, !accountBusy, !recovery.isRecovering else {
+            guard canSelectAccount(account) else {
                 error = "Aguarde as tarefas em execução antes de trocar a sessão do motor."
                 return
             }
         }
         if account.provider == .openai, account.profileDirectory != backendProfile {
-            guard activeTasks.isEmpty, !busy, !scheduledBusy, !accountBusy, !recovery.isRecovering else { return }
+            guard !busy || canParkCurrentBackend, !scheduledBusy, !accountBusy, !recovery.isRecovering else { return }
+            let park = canParkCurrentBackend
             accountBusy = true
             let previous = backendProfile
-            connectProfile(account.profileDirectory) { [weak self] ready in
+            connectProfile(account.profileDirectory, parkCurrent: park) { [weak self] ready in
                 guard let self else { return }
                 guard ready else {
                     self.connectProfile(previous) { [weak self] _ in self?.accountBusy = false; self?.refreshAccount() }
@@ -4138,11 +4283,15 @@ final class Workspace: ObservableObject {
         write(["id": counter, "method": method, "params": parameters])
     }
 
+    private func writeDirect(_ value: JSON, to input: FileHandle) throws {
+        let data = try JSONSerialization.data(withJSONObject: value)
+        try input.write(contentsOf: data + Data([10]))
+    }
+
     private func write(_ value: JSON) {
         do {
             guard let input else { throw CocoaError(.fileWriteUnknown) }
-            let data = try JSONSerialization.data(withJSONObject: value)
-            try input.write(contentsOf: data + Data([10]))
+            try writeDirect(value, to: input)
         } catch {
             disconnected()
         }

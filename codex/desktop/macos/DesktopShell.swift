@@ -1524,7 +1524,7 @@ struct DesktopView: View {
                                     selected: isSelected,
                                     badge: statusBadge.0,
                                     badgeColor: statusBadge.1,
-                                    disabled: !workspace.activeTasks.isEmpty || workspace.accountBusy || !canRun
+                                    disabled: !workspace.canSelectAccount(acc) || !canRun
                                 ) {
                                     workspace.activateAccount(acc)
                                 }
