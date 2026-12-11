@@ -4237,6 +4237,23 @@ final class Workspace: ObservableObject {
                     unseenCompletedThreads.insert(tid)
                 }
             }
+            if let tid = eventThreadId, selected != tid, let turn = parameters["turn"] as? JSON {
+                let completedID = turn["id"] as? String ?? ""
+                switch turn["status"] as? String {
+                case "completed":
+                    let final = (turn["items"] as? [JSON])?.last(where: { $0["type"] as? String == "agentMessage" })?["text"] as? String
+                    publishExecutionEvent(threadId: tid, turnId: completedID, kind: .taskCompleted,
+                                          title: "Execução concluída", detail: final, succeeded: true)
+                case "failed":
+                    publishExecutionEvent(threadId: tid, turnId: completedID, kind: .taskFailed,
+                                          title: "Falha na execução", detail: failureMessage, succeeded: false)
+                case "interrupted":
+                    publishExecutionEvent(threadId: tid, turnId: completedID, kind: .taskCancelled,
+                                          title: "Execução interrompida", succeeded: false)
+                default:
+                    break
+                }
+            }
             if selected == eventThreadId || eventThreadId == nil {
                 resetActivityState()
                 sentAttachments = []
