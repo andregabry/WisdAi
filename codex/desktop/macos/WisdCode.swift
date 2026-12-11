@@ -1121,21 +1121,28 @@ final class Workspace: ObservableObject {
         if !updates.isEmpty { quota = updates }
     }
 
-    func login() {
+    private var sessionsBeforeAdditionalLogin: Set<String>?
+
+    func login() { login(additionalAccount: false) }
+
+    func login(additionalAccount: Bool) {
         if accountBusy, loginID != nil {
             cancelLogin()
         }
         guard activeTasks.isEmpty, !scheduledBusy, ready, !busy else { return }
         accountBusy = true
+        sessionsBeforeAdditionalLogin = additionalAccount ? Set(accountChoices.map(\.id)) : nil
         request("account/login/start", ["type": "chatgpt"]) { [weak self] response in
             guard let self else { return }
             guard let result = self.accept(response),
                   let address = result["authUrl"] as? String, let url = URL(string: address),
-                  url.scheme == "https" else {
+                  url.scheme == "https",
+                  let loginID = result["loginId"] as? String else {
+                self.sessionsBeforeAdditionalLogin = nil
                 self.accountBusy = false
                 return
             }
-            self.loginID = result["loginId"] as? String
+            self.loginID = loginID
             DispatchQueue.main.async {
                 if !NSWorkspace.shared.open(url) {
                     self.cancelLogin()
@@ -4019,8 +4026,22 @@ final class Workspace: ObservableObject {
             guard let loginID, parameters["loginId"] as? String == loginID else { return }
             self.loginID = nil
             accountBusy = false
+            let previous = sessionsBeforeAdditionalLogin
+            sessionsBeforeAdditionalLogin = nil
             if parameters["success"] as? Bool == true {
                 accountChanged()
+                if let previous {
+                    request("accountSession/list", [:]) { [weak self] response in
+                        guard let sessions = (response["result"] as? JSON)?["sessions"] as? [JSON] else {
+                            self?.error = "O login terminou, mas não foi possível verificar a nova sessão."
+                            return
+                        }
+                        let ids = Set(sessions.compactMap { $0["sessionId"] as? String })
+                        if ids.subtracting(previous).isEmpty {
+                            self?.error = "O login reutilizou uma sessão existente. Escolha outra conta na página do ChatGPT."
+                        }
+                    }
+                }
             } else {
                 error = parameters["error"] as? String ?? "O login não foi concluído."
             }

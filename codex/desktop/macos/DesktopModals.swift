@@ -404,7 +404,7 @@ struct AddAccountModalView: View {
     var body: some View {
         WisdModalShell(
             title: existingAccount == nil ? "Adicionar Conta de Agente CLI" : "Editar Conta de Agente CLI",
-            subtitle: authSuccess ? "Conta conectada ao agente CLI" : "Autenticação local e sincronização de cotas",
+            subtitle: provider == .openai ? "Sessões oficiais do ChatGPT" : (authSuccess ? "Conta conectada ao agente CLI" : "Autenticação local e sincronização de cotas"),
             statusColor: authSuccess ? WisdTheme.success : WisdTheme.iconAccent,
             width: 540,
             maxHeight: 470,
@@ -416,12 +416,20 @@ struct AddAccountModalView: View {
 
                     Spacer()
 
+                    if provider == .openai {
+                        WisdPrimaryButton("Conectar pelo ChatGPT", icon: "person.crop.circle.badge.plus",
+                                          disabled: !workspace.ready || workspace.busy || workspace.accountBusy) {
+                            workspace.login(additionalAccount: true)
+                            onCancel()
+                        }
+                    } else {
                     WisdPrimaryButton(
                         existingAccount == nil ? "Salvar Conta" : "Salvar Alterações",
                         icon: "checkmark",
                         disabled: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || connecting
                     ) {
                         save()
+                    }
                     }
                 }
             }
@@ -478,6 +486,10 @@ struct AddAccountModalView: View {
                     }
                 }
 
+                if provider == .openai {
+                    Text("Escolha a conta na página oficial do ChatGPT. Ela aparecerá no seletor depois que o login terminar e o Codex confirmar a sessão.")
+                        .font(.system(size: 13))
+                } else {
                 // 2. Status do Agente CLI no Sistema
                 HStack(spacing: 8) {
                     let cliPath = AgentCLIAuthenticator.locateCLI(for: provider)
@@ -582,6 +594,7 @@ struct AddAccountModalView: View {
                     .background(WisdTheme.elevated(scheme), in: RoundedRectangle(cornerRadius: 12))
                     .overlay(RoundedRectangle(cornerRadius: 12).stroke(WisdTheme.border(scheme), lineWidth: 1))
                 }
+                }
             }
         }
         .onAppear {
@@ -593,7 +606,7 @@ struct AddAccountModalView: View {
                 catalog = account.models
                 catalogChecked = !account.models.isEmpty
                 authSuccess = !account.models.isEmpty
-                if let pass = AccountKeychain.readAccountPassword(accountID: account.id) {
+                if account.provider != .openai, let pass = AccountKeychain.readAccountPassword(accountID: account.id) {
                     password = pass
                 }
             } else {
