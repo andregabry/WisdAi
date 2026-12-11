@@ -607,10 +607,15 @@ public final class ExecutionEventBus: ObservableObject {
     }
 
     public func snapshot(for conversationID: String?) -> ActiveTaskExecutionSnapshot? {
-        if let cid = conversationID, let s = snapshotsByConversation[cid] {
-            return s
+        // An explicit conversation must never fall back to another project's execution.
+        if let cid = conversationID {
+            return snapshotsByConversation[cid]
         }
-        return snapshotsByConversation.values.first(where: { $0.status == "running" || $0.status == "waiting_approval" })
+        let active = snapshotsByConversation.values.filter {
+            $0.status == "running" || $0.status == "waiting_approval"
+        }
+        // Without an explicit conversation, only an unambiguous active task is safe.
+        return active.count == 1 ? active.first : nil
     }
 
     /// Generates an evidence-backed, non-fabricated verbal answer about live execution state.
