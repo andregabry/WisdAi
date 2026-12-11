@@ -4182,32 +4182,51 @@ final class Workspace: ObservableObject {
             let park = canParkCurrentBackend
             accountBusy = true
             let previous = backendProfile
-            connectProfile(account.profileDirectory, parkCurrent: park) { [weak self] ready in
-                guard let self else { return }
-                guard ready else {
-                    self.connectProfile(previous) { [weak self] _ in self?.accountBusy = false; self?.refreshAccount() }
+            let profiles = (try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                         appropriateFor: nil, create: false))
+                .map { $0.appendingPathComponent("WisdAI/CodexProfiles", isDirectory: true) }
+                .flatMap { try? FileManager.default.contentsOfDirectory(atPath: $0.path) } ?? []
+            let candidates: [String?] = [account.profileDirectory] + profiles
+                .filter { UUID(uuidString: $0) != nil && $0 != account.profileDirectory && $0 != previous }
+                .sorted().map(Optional.some)
+            func verify(_ index: Int) {
+                guard candidates.indices.contains(index) else {
+                    connectProfile(previous) { [weak self] _ in
+                        self?.accountBusy = false
+                        self?.refreshAccount()
+                        self?.error = "Nenhum perfil confirmou a conta escolhida. Nenhum pedido foi enviado."
+                    }
                     return
                 }
-                self.request("accountSession/list", [:]) { [weak self] response in
+                let candidate = candidates[index]
+                connectProfile(candidate, parkCurrent: index == 0 && park) { [weak self] ready in
                     guard let self else { return }
-                    let result = response["result"] as? JSON
-                    let sessions = (result?["sessions"] as? [JSON]) ?? []
-                    guard let active = sessions.first(where: { $0["isActive"] as? Bool == true }),
-                          active["sessionId"] as? String == account.sessionID,
-                          active["selectedWorkspaceAccountId"] as? String == account.workspaceID else {
-                        self.connectProfile(previous) { [weak self] _ in
-                            self?.accountBusy = false
-                            self?.refreshAccount()
-                            self?.error = "O perfil escolhido não confirmou a conta. Nenhum pedido foi enviado."
+                    guard ready else { verify(index + 1); return }
+                    self.request("accountSession/list", [:]) { [weak self] response in
+                        guard let self else { return }
+                        let sessions = ((response["result"] as? JSON)?["sessions"] as? [JSON]) ?? []
+                        guard let active = sessions.first(where: { $0["isActive"] as? Bool == true }),
+                              let sessionID = active["sessionId"] as? String,
+                              let workspaceID = active["selectedWorkspaceAccountId"] as? String,
+                              workspaceID == account.workspaceID,
+                              let email = active["email"] as? String, email.contains("@"),
+                              email.caseInsensitiveCompare(account.emailOrIdentity) == .orderedSame else {
+                            verify(index + 1)
+                            return
                         }
-                        return
+                        var confirmed = account
+                        confirmed.profileDirectory = candidate
+                        confirmed.sessionID = sessionID
+                        self.localDataRef?.addAccount(confirmed)
+                        self.accountChoices = [AccountChoice(id: sessionID, label: email, active: true, workspaceID: workspaceID)]
+                        self.accountBusy = false
+                        self.activateAccount(confirmed, force: true)
+                        self.refreshAccount()
+                        self.refresh()
                     }
-                    self.accountBusy = false
-                    self.activateAccount(account, force: true)
-                    self.refreshAccount()
-                    self.refresh()
                 }
             }
+            verify(0)
             return
         }
         localDataRef?.setActiveAccount(id: account.id)
