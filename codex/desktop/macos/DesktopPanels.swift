@@ -178,10 +178,21 @@ final class DesktopLocalData: ObservableObject {
         aiAccounts[index].catalogSource = source
     }
 
-    func syncSessions(_ sessions: [AccountChoice]) {
+    var visibleAccounts: [AIAccount] {
+        let official = aiAccounts.filter { $0.provider == .openai && $0.sessionID != nil }
+        return aiAccounts.filter { candidate in
+            guard candidate.provider == .openai, candidate.sessionID == nil else { return true }
+            let email = candidate.emailOrIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+            return email.isEmpty || !official.contains {
+                $0.emailOrIdentity.caseInsensitiveCompare(email) == .orderedSame
+            }
+        }
+    }
+
+    func syncSessions(_ sessions: [AccountChoice], profile: String? = nil) {
         let hasActiveNonOpenAI = aiAccounts.contains { $0.isActive && $0.provider != .openai && $0.supportsExecution }
         for choice in sessions {
-            if let index = aiAccounts.firstIndex(where: { $0.provider == .openai && $0.sessionID == choice.id }) {
+            if let index = aiAccounts.firstIndex(where: { $0.provider == .openai && $0.profileDirectory == profile && $0.sessionID == choice.id }) {
                 if aiAccounts[index].workspaceID != choice.workspaceID {
                     aiAccounts[index].models = []; aiAccounts[index].modelsUpdatedAt = nil
                 }
@@ -193,13 +204,19 @@ final class DesktopLocalData: ObservableObject {
                 }
             } else {
                 var account = AIAccount(name: choice.label, provider: .openai, emailOrIdentity: choice.label, isActive: !hasActiveNonOpenAI && choice.active)
+                account.profileDirectory = profile
                 account.sessionID = choice.id
                 account.workspaceID = choice.workspaceID
                 aiAccounts.append(account)
             }
         }
+        if sessions.contains(where: \.active), !hasActiveNonOpenAI {
+            for index in aiAccounts.indices where aiAccounts[index].provider == .openai && aiAccounts[index].profileDirectory != profile {
+                aiAccounts[index].isActive = false
+            }
+        }
         // Revoked sessions must never remain executable based on cached metadata.
-        for index in aiAccounts.indices where aiAccounts[index].provider == .openai {
+        for index in aiAccounts.indices where aiAccounts[index].provider == .openai && aiAccounts[index].profileDirectory == profile {
             if let id = aiAccounts[index].sessionID, !sessions.contains(where: { $0.id == id }) {
                 aiAccounts[index].sessionID = nil
                 aiAccounts[index].models = []
@@ -432,7 +449,7 @@ struct UsageDetails: View {
             if let local = workspace.localDataRef, !local.aiAccounts.isEmpty {
                 Divider()
                 Text("Monitoramento em memória por conta e modelo").font(.subheadline).fontWeight(.semibold)
-                ForEach(local.aiAccounts) { acc in
+                ForEach(local.visibleAccounts) { acc in
                     let snap = workspace.quotaStore.accountSnapshot(for: acc.id)
                     let accAvail = snap?.availability ?? (acc.hasAvailableModels ? .unknown : .exhausted)
                     let metrics = workspace.quotaStore.allMetrics(for: acc.id)

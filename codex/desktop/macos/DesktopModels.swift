@@ -298,7 +298,7 @@ public struct AIAccount: Identifiable, Codable, Equatable {
         return cliInstalled || cliPath != nil || modelsUpdatedAt != nil
     }
     public var connectionLabel: String {
-        if provider == .openai && sessionID != nil { return "Sessão oficial conectada" }
+        if provider == .openai { return sessionID != nil ? "Sessão oficial conectada" : "Cadastro sem sessão oficial" }
         if provider == .gemini && (cliInstalled || cliPath != nil) { return "CLI Antigravity conectado" }
         if cliInstalled || cliPath != nil { return "CLI \(provider.displayName) conectado" }
         if modelsUpdatedAt != nil { return "Conta ativa · modelos carregados" }

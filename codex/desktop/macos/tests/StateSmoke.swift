@@ -28,6 +28,22 @@ struct StateSmoke {
         local.syncSessions(Array(sessions.dropFirst()))
         precondition(local.aiAccounts.first { $0.id == active.id }!.supportsExecution == false)
         precondition(local.aiAccounts.first { $0.id == active.id }!.models.isEmpty)
+        let legacyChoice = AccountChoice(id: "legacy-session", label: "first@example.invalid", active: true, workspaceID: "legacy-workspace")
+        let secondSession = AccountChoice(id: "isolated-session", label: "second@example.invalid", active: true, workspaceID: "isolated-workspace")
+        let profileID = UUID().uuidString
+        local.syncSessions([legacyChoice])
+        local.syncSessions([secondSession], profile: profileID)
+        precondition(local.aiAccounts.contains { $0.sessionID == legacyChoice.id && $0.profileDirectory == nil })
+        precondition(local.aiAccounts.contains { $0.sessionID == secondSession.id && $0.profileDirectory == profileID && $0.isActive })
+        let duplicate = AIAccount(name: "Cadastro antigo", provider: .openai, emailOrIdentity: "FIRST@example.invalid")
+        local.addAccount(duplicate)
+        precondition(local.aiAccounts.contains { $0.id == duplicate.id })
+        precondition(!local.visibleAccounts.contains { $0.id == duplicate.id })
+        local.syncSessions([], profile: profileID)
+        precondition(local.aiAccounts.contains { $0.sessionID == legacyChoice.id })
+        precondition(!local.aiAccounts.contains { $0.sessionID == secondSession.id })
+        local.deleteAccount(duplicate)
+
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }

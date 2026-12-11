@@ -767,12 +767,61 @@ final class Workspace: ObservableObject {
     private var scheduledThreads: [String: (Bool, String?, String?) -> Void] = [:]
     private var streamedItems: [String: UUID] = [:]
 
-    func connect() {
-        guard process == nil else { return }
+    private var backendProfile: String?
+    private var backendGeneration = UUID()
+    private var backendStarted = false
+    private var loginReturnProfile: String?
+
+    private func profileHome(_ profile: String, environment: [String: String]) throws -> URL {
+        guard UUID(uuidString: profile) != nil else {
+            throw RecoveryFailure.message("Identificador de perfil Codex inválido.")
+        }
+        let files = FileManager.default
+        let support = try files.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                    appropriateFor: nil, create: true)
+        let home = support.appendingPathComponent("WisdAI/CodexProfiles", isDirectory: true)
+            .appendingPathComponent(profile, isDirectory: true)
+        try files.createDirectory(at: home, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let base = environment["CODEX_HOME"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? files.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
+        for name in ["config.toml", "rules", "AGENTS.md", "AGENTS.override.md"] {
+            let item = base.appendingPathComponent(name)
+            let link = home.appendingPathComponent(name)
+            if files.fileExists(atPath: item.path), !files.fileExists(atPath: link.path),
+               (try? files.destinationOfSymbolicLink(atPath: link.path)) == nil {
+                try files.createSymbolicLink(at: link, withDestinationURL: item)
+            }
+        }
+        return home
+    }
+
+    private func connectProfile(_ profile: String?, completion: @escaping (Bool) -> Void) {
+        backendGeneration = UUID()
+        let previous = process
+        process = nil
+        input = nil
+        pending.removeAll()
+        if let previous, previous.isRunning { previous.terminate() }
+        ready = false
+        resumed = nil
+        accountChoices = []
+        accountIdentity = nil
+        backendProfile = profile
+        connect(completion: completion)
+    }
+
+    func connect(completion: ((Bool) -> Void)? = nil) {
+        guard process == nil else { completion?(ready); return }
+        if !backendStarted {
+            backendStarted = true
+            backendProfile = localDataRef?.activeAccount?.profileDirectory
+        }
+        let generation = backendGeneration
         guard let binary = Bundle.main.url(forAuxiliaryExecutable: "codex") ?? Bundle.main.url(forAuxiliaryExecutable: "WisdAI-engine") else {
             error = "Motor WisdAI ausente no aplicativo."
             ready = true
             loadModels()
+            completion?(false)
             return
         }
         let child = Process()
@@ -781,7 +830,17 @@ final class Workspace: ObservableObject {
         child.executableURL = binary
         child.arguments = ["app-server"]
         var env = ProcessInfo.processInfo.environment
-        if (env["OPENAI_API_KEY"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        if let backendProfile {
+            do {
+                env["CODEX_HOME"] = try profileHome(backendProfile, environment: env).path
+            } catch {
+                self.error = error.localizedDescription
+                completion?(false)
+                return
+            }
+            for key in ["OPENAI_API_KEY", "CODEX_AUTH_JSON", "OPENAI_ACCESS_TOKEN"] { env.removeValue(forKey: key) }
+            child.arguments = ["-c", #"cli_auth_credentials_store="keyring""#, "app-server"]
+        } else if (env["OPENAI_API_KEY"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            let keychainOpenAIKey = AccountKeychain.readProviderKey(provider: .openai)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !keychainOpenAIKey.isEmpty {
             env["OPENAI_API_KEY"] = keychainOpenAIKey
@@ -791,13 +850,19 @@ final class Workspace: ObservableObject {
             error = "O componente codex-code-mode-host está ausente. Use a compilação completa do aplicativo para executar tarefas locais."
             ready = true
             loadModels()
+            completion?(false)
             return
         }
         child.standardInput = outgoing
         child.standardOutput = incoming
         child.standardError = FileHandle.nullDevice
         child.terminationHandler = { [weak self] _ in
-            DispatchQueue.main.async { self?.disconnected() }
+            DispatchQueue.main.async {
+                guard let self, self.backendGeneration == generation else { return }
+                self.process = nil
+                self.input = nil
+                self.disconnected()
+            }
         }
         do {
             try child.run()
@@ -805,6 +870,7 @@ final class Workspace: ObservableObject {
             input = outgoing.fileHandleForWriting
         } catch {
             self.error = error.localizedDescription
+            completion?(false)
             return
         }
 
@@ -818,17 +884,21 @@ final class Workspace: ObservableObject {
                 while let newline = buffer.firstIndex(of: 10) {
                     let line = Data(buffer[..<newline])
                     buffer.removeSubrange(...newline)
-                    DispatchQueue.main.async { self?.receive(line) }
+                    DispatchQueue.main.async {
+                        guard let self, self.backendGeneration == generation else { return }
+                        self.receive(line)
+                    }
                 }
             }
         }
 
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.1"
         request("initialize", ["clientInfo": ["name": "wisdcode-desktop", "version": appVersion], "capabilities": ["experimentalApi": true]]) { [weak self] result in
-            guard let self, self.accept(result) != nil else { return }
+            guard let self, self.accept(result) != nil else { completion?(false); return }
             self.write(["method": "initialized"])
             self.error = nil
             self.ready = true
+            if let completion { completion(true); return }
             self.recovery.restore()
             self.refresh()
             self.refreshAccount()
@@ -947,7 +1017,7 @@ final class Workspace: ObservableObject {
                 return AccountChoice(id: id, label: session["email"] as? String ?? "ChatGPT",
                                      active: session["isActive"] as? Bool ?? false, workspaceID: workspace)
             }
-            self.localDataRef?.syncSessions(self.accountChoices)
+            self.localDataRef?.syncSessions(self.accountChoices, profile: self.backendProfile)
             if let preferredActive = self.localDataRef?.activeAccount {
                 self.selectedAccount = preferredActive
             } else if let openAIActive = self.localDataRef?.aiAccounts.first(where: { $0.provider == .openai && $0.isActive && $0.sessionID != nil }) {
@@ -1126,20 +1196,50 @@ final class Workspace: ObservableObject {
     func login() { login(additionalAccount: false) }
 
     func login(additionalAccount: Bool) {
-        if accountBusy, loginID != nil {
-            cancelLogin()
+        guard activeTasks.isEmpty, !scheduledBusy, ready, !busy, !accountBusy, !recovery.isRecovering else { return }
+        if additionalAccount {
+            accountBusy = true
+            let previous = backendProfile
+            loginReturnProfile = previous
+            sessionsBeforeAdditionalLogin = Set(localDataRef?.aiAccounts.compactMap(\.sessionID) ?? [])
+            connectProfile(UUID().uuidString) { [weak self] ready in
+                guard let self else { return }
+                if ready { self.beginChatGPTLogin() }
+                else { self.restoreProfileAfterLoginFailure("Não foi possível iniciar o perfil separado.") }
+            }
+        } else {
+            accountBusy = true
+            beginChatGPTLogin()
         }
-        guard activeTasks.isEmpty, !scheduledBusy, ready, !busy else { return }
-        accountBusy = true
-        sessionsBeforeAdditionalLogin = additionalAccount ? Set(accountChoices.map(\.id)) : nil
+    }
+
+    private func restoreProfileAfterLoginFailure(_ message: String?) {
+        let previous = loginReturnProfile
+        let wasAdding = sessionsBeforeAdditionalLogin != nil
+        loginReturnProfile = nil
+        sessionsBeforeAdditionalLogin = nil
+        loginID = nil
+        if wasAdding {
+            connectProfile(previous) { [weak self] _ in
+                guard let self else { return }
+                self.accountBusy = false
+                self.refreshAccount()
+                self.error = message
+            }
+        } else {
+            accountBusy = false
+            if let message { error = message }
+        }
+    }
+
+    private func beginChatGPTLogin() {
         request("account/login/start", ["type": "chatgpt"]) { [weak self] response in
             guard let self else { return }
             guard let result = self.accept(response),
                   let address = result["authUrl"] as? String, let url = URL(string: address),
                   url.scheme == "https",
                   let loginID = result["loginId"] as? String else {
-                self.sessionsBeforeAdditionalLogin = nil
-                self.accountBusy = false
+                self.restoreProfileAfterLoginFailure(self.error ?? "Não foi possível iniciar o login oficial.")
                 return
             }
             self.loginID = loginID
@@ -1171,8 +1271,7 @@ final class Workspace: ObservableObject {
         request("account/login/cancel", ["loginId": loginID]) { [weak self] response in
             guard let self else { return }
             if self.accept(response) != nil {
-                self.accountBusy = false
-                self.loginID = nil
+                self.restoreProfileAfterLoginFailure(nil)
             }
         }
     }
@@ -1874,6 +1973,10 @@ final class Workspace: ObservableObject {
         return recovery.journal.blocked(route) || recovery.journal.blocked("\(route):\(model)")
     }
 
+    private func isAccountRoutable(_ account: AIAccount) -> Bool {
+        isAccountExecutableNow(account) && (account.provider != .openai || account.profileDirectory == backendProfile)
+    }
+
     func isAccountExecutableNow(_ account: AIAccount) -> Bool {
         switch account.provider {
         case .openai:
@@ -1991,7 +2094,7 @@ final class Workspace: ObservableObject {
                 preferredAccount: currentAccount,
                 preferredModel: chosenModel,
                 allAccounts: local.aiAccounts,
-                canExecuteAccount: { [weak self] acc in self?.isAccountExecutableNow(acc) ?? acc.supportsExecution },
+                canExecuteAccount: { [weak self] acc in self?.isAccountRoutable(acc) ?? acc.supportsExecution },
                 isBlocked: { [weak self] acc, mod in self?.isRouteBlockedInRecovery(account: acc, model: mod) ?? false }
             ) {
                 currentAccount = best.account
@@ -2266,7 +2369,7 @@ final class Workspace: ObservableObject {
                 preferredAccount: currentAccount,
                 preferredModel: chosenModel,
                 allAccounts: local.aiAccounts.filter { specialistProvider == nil || $0.provider == specialistProvider },
-                canExecuteAccount: { [weak self] acc in self?.isAccountExecutableNow(acc) ?? acc.supportsExecution },
+                canExecuteAccount: { [weak self] acc in self?.isAccountRoutable(acc) ?? acc.supportsExecution },
                 isBlocked: { [weak self] acc, mod in self?.isRouteBlockedInRecovery(account: acc, model: mod) ?? false }
             ) {
                 let accountChangedRoute = (best.account.id != currentAccount?.id)
@@ -2437,6 +2540,22 @@ final class Workspace: ObservableObject {
         retryDepth: Int,
         forceReadOnly: Bool = false
     ) {
+        if let account, account.provider == .openai {
+            guard account.profileDirectory == backendProfile else {
+                error = "Selecione e confirme o perfil ChatGPT desta conta antes do envio."
+                busy = false
+                return
+            }
+            if backendProfile != nil {
+                guard accountChoices.contains(where: {
+                    $0.active && $0.id == account.sessionID && $0.workspaceID == account.workspaceID
+                }) else {
+                    error = "O motor ainda não confirmou a sessão selecionada. Nenhum pedido foi enviado."
+                    busy = false
+                    return
+                }
+            }
+        }
         let activeCwd = project?.path ?? FileManager.default.homeDirectoryForCurrentUser.path
         let isGemini = (account?.provider == .gemini) || (account == nil && model.lowercased().contains("gemini"))
         let isClaude = (account?.provider == .claude) || (account == nil && model.lowercased().contains("claude"))
@@ -2693,7 +2812,7 @@ final class Workspace: ObservableObject {
             preferredAccount: refreshedPref,
             preferredModel: modelToMark,
             allAccounts: local.aiAccounts,
-            canExecuteAccount: { [weak self] acc in self?.isAccountExecutableNow(acc) ?? acc.supportsExecution },
+            canExecuteAccount: { [weak self] acc in self?.isAccountRoutable(acc) ?? acc.supportsExecution },
             isBlocked: { [weak self] acc, mod in self?.isRouteBlockedInRecovery(account: acc, model: mod) ?? false }
         ) else {
             return false
@@ -2786,7 +2905,7 @@ final class Workspace: ObservableObject {
                preferredAccount: routedAccount,
                preferredModel: routedModel,
                allAccounts: local.aiAccounts,
-               canExecuteAccount: { [weak self] acc in self?.isAccountExecutableNow(acc) ?? acc.supportsExecution },
+               canExecuteAccount: { [weak self] acc in self?.isAccountRoutable(acc) ?? acc.supportsExecution },
                isBlocked: { [weak self] acc, mod in self?.isRouteBlockedInRecovery(account: acc, model: mod) ?? false }
            ) {
             routedAccount = best.account
@@ -3914,6 +4033,38 @@ final class Workspace: ObservableObject {
                 return
             }
         }
+        if account.provider == .openai, account.profileDirectory != backendProfile {
+            guard activeTasks.isEmpty, !busy, !scheduledBusy, !accountBusy, !recovery.isRecovering else { return }
+            accountBusy = true
+            let previous = backendProfile
+            connectProfile(account.profileDirectory) { [weak self] ready in
+                guard let self else { return }
+                guard ready else {
+                    self.connectProfile(previous) { [weak self] _ in self?.accountBusy = false; self?.refreshAccount() }
+                    return
+                }
+                self.request("accountSession/list", [:]) { [weak self] response in
+                    guard let self else { return }
+                    let result = response["result"] as? JSON
+                    let sessions = (result?["sessions"] as? [JSON]) ?? []
+                    guard let active = sessions.first(where: { $0["isActive"] as? Bool == true }),
+                          active["sessionId"] as? String == account.sessionID,
+                          active["selectedWorkspaceAccountId"] as? String == account.workspaceID else {
+                        self.connectProfile(previous) { [weak self] _ in
+                            self?.accountBusy = false
+                            self?.refreshAccount()
+                            self?.error = "O perfil escolhido não confirmou a conta. Nenhum pedido foi enviado."
+                        }
+                        return
+                    }
+                    self.accountBusy = false
+                    self.activateAccount(account, force: true)
+                    self.refreshAccount()
+                    self.refresh()
+                }
+            }
+            return
+        }
         localDataRef?.setActiveAccount(id: account.id)
         selectedAccount = account
         let validModel = UsageQuotaStore.isModelCompatible(account.currentModel, with: account) && account.currentModel != "auto"
@@ -3960,7 +4111,7 @@ final class Workspace: ObservableObject {
             guard let id = raw["sessionId"] as? String, let route = raw["selectedWorkspaceAccountId"] as? String else { return nil }
             return AccountChoice(id: id, label: raw["email"] as? String ?? "ChatGPT", active: raw["isActive"] as? Bool ?? false, workspaceID: route)
         }
-        localDataRef?.syncSessions(accountChoices)
+        localDataRef?.syncSessions(accountChoices, profile: backendProfile)
         selectedAccount = localDataRef?.aiAccounts.first { $0.isActive && $0.supportsExecution }
         self.models = models; modelsLoading = false
         selectedModel = models.first(where: \.isDefault)?.id ?? models.first?.id ?? "auto"
@@ -4020,30 +4171,38 @@ final class Workspace: ObservableObject {
         }
         switch method {
         case "account/updated":
-            accountChanged()
+            if sessionsBeforeAdditionalLogin == nil { accountChanged() }
             return
         case "account/login/completed":
             guard let loginID, parameters["loginId"] as? String == loginID else { return }
             self.loginID = nil
-            accountBusy = false
-            let previous = sessionsBeforeAdditionalLogin
-            sessionsBeforeAdditionalLogin = nil
-            if parameters["success"] as? Bool == true {
-                accountChanged()
-                if let previous {
-                    request("accountSession/list", [:]) { [weak self] response in
-                        guard let sessions = (response["result"] as? JSON)?["sessions"] as? [JSON] else {
-                            self?.error = "O login terminou, mas não foi possível verificar a nova sessão."
-                            return
-                        }
-                        let ids = Set(sessions.compactMap { $0["sessionId"] as? String })
-                        if ids.subtracting(previous).isEmpty {
-                            self?.error = "O login reutilizou uma sessão existente. Escolha outra conta na página do ChatGPT."
-                        }
+            guard parameters["success"] as? Bool == true else {
+                restoreProfileAfterLoginFailure(parameters["error"] as? String ?? "O login não foi concluído.")
+                return
+            }
+            if let previous = sessionsBeforeAdditionalLogin {
+                request("accountSession/list", [:]) { [weak self] response in
+                    guard let self else { return }
+                    let data = response["result"] as? JSON ?? [:]
+                    guard let sessions = data["sessions"] as? [JSON],
+                          let active = sessions.first(where: { $0["isActive"] as? Bool == true }),
+                          let id = active["sessionId"] as? String, !previous.contains(id),
+                          let email = active["email"] as? String, !email.isEmpty,
+                          !(self.localDataRef?.aiAccounts.contains {
+                              $0.provider == .openai && $0.sessionID != nil &&
+                              $0.emailOrIdentity.caseInsensitiveCompare(email) == .orderedSame
+                          } ?? false) else {
+                        self.restoreProfileAfterLoginFailure("Nenhuma conta distinta foi confirmada. Escolha a outra conta no ChatGPT.")
+                        return
                     }
+                    self.sessionsBeforeAdditionalLogin = nil
+                    self.loginReturnProfile = nil
+                    self.accountBusy = false
+                    self.accountChanged()
                 }
             } else {
-                error = parameters["error"] as? String ?? "O login não foi concluído."
+                accountBusy = false
+                accountChanged()
             }
             return
         case "account/rateLimits/updated":

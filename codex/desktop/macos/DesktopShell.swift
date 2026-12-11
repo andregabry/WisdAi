@@ -1493,7 +1493,7 @@ struct DesktopView: View {
                 WisdPopoverSection("Conta Conectada") {
                     ScrollView {
                         VStack(spacing: 4) {
-                            ForEach(local.aiAccounts) { acc in
+                            ForEach(local.visibleAccounts) { acc in
                                 let snap = workspace.quotaStore.accountSnapshot(for: acc.id)
                                 let canRun = workspace.isAccountExecutableNow(acc)
                                 let accAvail = snap?.availability ?? ((acc.models.isEmpty || acc.hasAvailableModels) ? .unknown : .exhausted)

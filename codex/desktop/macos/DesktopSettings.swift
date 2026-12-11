@@ -307,7 +307,7 @@ struct DesktopSettings: View {
 
             ForEach(AIProvider.allCases.filter { provider in local.aiAccounts.contains { $0.provider == provider } }) { provider in
                 Text(provider.displayName).font(.system(size: 13, weight: .semibold)).foregroundStyle(DesktopStyle.muted)
-                ForEach(local.aiAccounts.filter { $0.provider == provider }) { account in
+                ForEach(local.visibleAccounts.filter { $0.provider == provider }) { account in
                     let snap = workspace.quotaStore.accountSnapshot(for: account.id)
                     let avail = snap?.availability ?? (account.hasAvailableModels ? .unknown : .exhausted)
                     settingsCard {
