@@ -1626,9 +1626,9 @@ struct DesktopView: View {
                     }
                     .frame(maxHeight: 200)
                 }
+                .disabled(workspace.busy || workspace.accountBusy)
             }
         }
-        .disabled(workspace.busy)
         .presentationBackground(.clear)
     }
 
