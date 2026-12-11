@@ -201,6 +201,23 @@ public enum ProjectContextResolver {
         }()
         let mergedExtra = additionalPaths.isEmpty ? (matchedItem?.additionalPaths ?? []) : additionalPaths
 
+        // A registered project ID must not be paired with another working directory.
+        if let projectID, !configuredProjects.isEmpty {
+            let registered = configuredProjects.first(where: { $0.id == projectID })
+            let canonical: (String) -> String = {
+                URL(fileURLWithPath: $0).standardizedFileURL.resolvingSymlinksInPath().path
+            }
+            if registered == nil || resolvedDir == nil ||
+                canonical(registered?.path ?? "") != canonical(resolvedDir ?? "") {
+                var blocked = ResolvedProjectContext.empty
+                blocked.projectID = projectID
+                blocked.projectName = resolvedName
+                blocked.absoluteDirectoryPath = resolvedDir
+                blocked.directoryValidationError = "O diretório não corresponde ao projeto registrado."
+                return blocked
+            }
+        }
+
         let validation = validateDirectorySync(path: resolvedDir)
 
         guard let validPath = resolvedDir, validation.exists && validation.accessible else {
