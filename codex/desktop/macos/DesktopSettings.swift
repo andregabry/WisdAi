@@ -19,6 +19,7 @@ struct DesktopSettings: View {
     @State private var apiKeys: [String: String] = [:]
     @State private var savedKeyStatus: [String: Bool] = [:]
     @State private var testingProvider: String? = nil
+    @State private var nvidiaCatalog: [String] = []
     @State private var testResults: [String: (success: Bool, message: String)] = [:]
 
     private let groups: [(String, [(String, String)])] = [
@@ -468,7 +469,7 @@ struct DesktopSettings: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(provider.displayName)
                                     .font(.system(size: 14, weight: .semibold))
-                                Text("CLI oficial: \(provider.cliName)")
+                                Text(provider == .nvidia ? "Catálogo oficial NVIDIA NIM" : "CLI oficial: \(provider.cliName)")
                                     .font(.system(size: 11))
                                     .foregroundStyle(DesktopStyle.muted)
                             }
@@ -496,16 +497,21 @@ struct DesktopSettings: View {
                             Button("Salvar") {
                                 let keyToSave = keyBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
                                 guard !keyToSave.isEmpty else { return }
+                                if provider == .nvidia && !keyToSave.hasPrefix("nvapi-") {
+                                    testResults[providerKey] = (false, "Informe uma chave de API NVIDIA que comece com nvapi-.")
+                                    return
+                                }
                                 do {
                                     try AccountKeychain.saveProviderKey(keyToSave, provider: provider)
                                     savedKeyStatus[providerKey] = true
-                                    testResults[providerKey] = (true, "Chave de \(provider.displayName) salva com sucesso no macOS Keychain!")
+                                    if provider == .nvidia { testKey(provider: provider) }
+                                    else { testResults[providerKey] = (true, "Chave salva no Chaves do macOS.") }
                                 } catch {
                                     testResults[providerKey] = (false, "Erro ao salvar: \(error.localizedDescription)")
                                 }
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(keyBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(testingProvider != nil || keyBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                             Button {
                                 testKey(provider: provider)
@@ -513,11 +519,11 @@ struct DesktopSettings: View {
                                 if isTesting {
                                     ProgressView().controlSize(.small)
                                 } else {
-                                    Text("Testar")
+                                    Text(provider == .nvidia ? "Carregar modelos" : "Testar")
                                 }
                             }
                             .buttonStyle(.bordered)
-                            .disabled(isTesting || (keyBinding.wrappedValue.isEmpty && !hasKey))
+                            .disabled(testingProvider != nil || (provider != .nvidia && keyBinding.wrappedValue.isEmpty && !hasKey))
 
                             if hasKey {
                                 Button(role: .destructive) {
@@ -525,12 +531,14 @@ struct DesktopSettings: View {
                                     savedKeyStatus[providerKey] = false
                                     apiKeys[providerKey] = ""
                                     testResults[providerKey] = nil
+                                    if provider == .nvidia { nvidiaCatalog = [] }
                                 } label: {
                                     Image(systemName: "trash")
                                         .foregroundStyle(.red)
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("Remover chave")
+                                .disabled(isTesting)
                             }
                         }
 
@@ -543,6 +551,13 @@ struct DesktopSettings: View {
                                     .foregroundStyle(result.success ? .green : .red)
                             }
                             .padding(.top, 4)
+                        }
+                        if provider == .nvidia && !nvidiaCatalog.isEmpty {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 205), alignment: .leading)], spacing: 8) {
+                                ForEach(nvidiaCatalog, id: \.self) { model in
+                                    Text(model).font(.system(size: 11)).textSelection(.enabled)
+                                }
+                            }
                         }
                     }
                 }
@@ -567,9 +582,15 @@ struct DesktopSettings: View {
             ? apiKeys[providerKey]!
             : (AccountKeychain.readProviderKey(provider: provider) ?? "")
 
-        guard !keyToTest.isEmpty else {
+        guard provider == .nvidia || !keyToTest.isEmpty else {
             testingProvider = nil
             testResults[providerKey] = (false, "Informe a chave de API para testar.")
+            return
+        }
+
+        if provider == .nvidia && !keyToTest.isEmpty && !keyToTest.hasPrefix("nvapi-") {
+            testingProvider = nil
+            testResults[providerKey] = (false, "Informe uma chave de API NVIDIA que comece com nvapi-.")
             return
         }
 
@@ -577,9 +598,15 @@ struct DesktopSettings: View {
             defer { testingProvider = nil }
             do {
                 let models = try await ProviderCatalogClient().models(provider: provider, key: keyToTest)
-                testResults[providerKey] = (true, "✓ Chave válida de verdade! \(models.count) modelos retornados pelo provedor.")
+                if provider == .nvidia {
+                    nvidiaCatalog = models
+                    testResults[providerKey] = (true, "\(models.count) modelos no catálogo oficial da NVIDIA.")
+                } else {
+                    testResults[providerKey] = (true, "\(models.count) modelos retornados pelo provedor.")
+                }
             } catch {
-                testResults[providerKey] = (false, "Falha na validação oficial: \(error.localizedDescription)")
+                if provider == .nvidia { nvidiaCatalog = [] }
+                testResults[providerKey] = (false, error.localizedDescription)
             }
         }
     }

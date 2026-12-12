@@ -72,6 +72,10 @@ struct StateSmoke {
         catch CatalogError.invalid { }
         let endpoint = try ProviderCatalogClient.endpoint(for: .nvidia)
         precondition(endpoint.host == "integrate.api.nvidia.com")
+        var nvidia = AIAccount(name: "Catálogo", provider: .nvidia, models: ["nvidia/nemotron"])
+        nvidia.modelsUpdatedAt = Date()
+        nvidia.catalogSource = "Catálogo NVIDIA NIM"
+        precondition(!nvidia.supportsExecution && nvidia.connectionLabel == "Catálogo carregado")
         do { _ = try ProviderCatalogClient.endpoint(for: .claude); preconditionFailure("Unsupported endpoint allowed") }
         catch CatalogError.unsupported { }
         let credentialID = UUID()

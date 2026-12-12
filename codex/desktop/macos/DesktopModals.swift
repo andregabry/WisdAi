@@ -398,13 +398,31 @@ struct AddAccountModalView: View {
     @State private var isError = false
     @State private var catalog: [String] = []
     @State private var catalogChecked = false
+    @State private var launchingClaudeLogin = false
     @State private var authSuccess = false
     @State private var showProviderPopover = false
 
+    init(workspace: Workspace, existingAccount: AIAccount? = nil,
+         onAdd: @escaping (AIAccount) -> Void, onCancel: @escaping () -> Void) {
+        self.workspace = workspace
+        self.existingAccount = existingAccount
+        self.onAdd = onAdd
+        self.onCancel = onCancel
+        guard let account = existingAccount else { return }
+        _provider = State(initialValue: account.provider)
+        _name = State(initialValue: account.name)
+        _emailOrIdentity = State(initialValue: account.emailOrIdentity)
+        _accountID = State(initialValue: account.id)
+        let isSavedCatalog = account.provider != .nvidia || account.catalogSource == "Catálogo NVIDIA NIM"
+        _catalog = State(initialValue: isSavedCatalog ? account.models : [])
+        _catalogChecked = State(initialValue: isSavedCatalog && !account.models.isEmpty)
+        _authSuccess = State(initialValue: account.provider != .claude && account.provider != .nvidia && !account.models.isEmpty)
+    }
+
     var body: some View {
         WisdModalShell(
-            title: existingAccount == nil ? "Adicionar Conta de Agente CLI" : "Editar Conta de Agente CLI",
-            subtitle: provider == .openai ? "Sessões oficiais do ChatGPT" : (authSuccess ? "Conta conectada ao agente CLI" : "Autenticação local e sincronização de cotas"),
+            title: existingAccount == nil ? "Adicionar conta de IA" : "Editar conta de IA",
+            subtitle: provider == .openai ? "Sessões oficiais do ChatGPT" : provider.displayName,
             statusColor: authSuccess ? WisdTheme.success : WisdTheme.iconAccent,
             width: 540,
             maxHeight: 470,
@@ -428,7 +446,11 @@ struct AddAccountModalView: View {
                         icon: "checkmark",
                         disabled: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || connecting
                     ) {
-                        save()
+                        if provider == .nvidia && !catalogChecked {
+                            loadNVIDIACatalog(saveAfterLoading: true)
+                        } else {
+                            save()
+                        }
                     }
                     }
                 }
@@ -444,7 +466,7 @@ struct AddAccountModalView: View {
                     WisdDropdownTrigger(
                         icon: provider.iconName,
                         title: provider.displayName,
-                        subtitle: "Agente CLI: \(provider.cliName)",
+                        subtitle: provider == .nvidia ? "Catálogo por API" : "Agente CLI: \(provider.cliName)",
                         isPresented: showProviderPopover
                     ) {
                         showProviderPopover.toggle()
@@ -463,7 +485,7 @@ struct AddAccountModalView: View {
                                         WisdSelectableRow(
                                             icon: p.iconName,
                                             title: p.displayName,
-                                            subtitle: "Agente CLI: \(p.cliName)",
+                                            subtitle: p == .nvidia ? "Catálogo por API" : "Agente CLI: \(p.cliName)",
                                             selected: provider == p
                                         ) {
                                             provider = p
@@ -490,7 +512,7 @@ struct AddAccountModalView: View {
                     Text("Escolha a conta na página oficial do ChatGPT. Ela aparecerá no seletor depois que o login terminar e o Codex confirmar a sessão.")
                         .font(.system(size: 13))
                 } else {
-                // 2. Status do Agente CLI no Sistema
+                if provider != .nvidia {
                 HStack(spacing: 8) {
                     let cliPath = AgentCLIAuthenticator.locateCLI(for: provider)
                     if let path = cliPath {
@@ -509,6 +531,8 @@ struct AddAccountModalView: View {
                 .background(WisdTheme.elevated(scheme), in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(WisdTheme.border(scheme), lineWidth: 1))
 
+                }
+
                 // 3. Credenciais da Conta
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Dados de Acesso da Conta")
@@ -524,9 +548,23 @@ struct AddAccountModalView: View {
                     }
 
                     if provider == .claude {
-                        Text("Conclua o login oficial no Terminal com ~/.local/bin/claude auth login --claudeai e depois verifique a sessão.")
+                        Text("O Claude Code abre a página oficial da Anthropic. Digite seus dados nessa página. Se o navegador não abrir, use o link que a CLI mostra no Terminal.")
                             .font(.system(size: 12))
                             .foregroundStyle(WisdTheme.muted(scheme))
+
+                        Button("Entrar no Claude pelo navegador", action: openClaudeLogin)
+                            .disabled(launchingClaudeLogin || AgentCLIAuthenticator.locateCLI(for: .claude) == nil)
+                    } else if provider == .nvidia {
+                        Text("Use uma chave de API NVIDIA NIM para a conta. O catálogo público também pode ser consultado sem chave.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(WisdTheme.muted(scheme))
+                        SecureField("Chave de API NVIDIA NIM", text: $password)
+                            .wisdFieldSurface()
+                            .disabled(connecting)
+                            .onChange(of: password) {
+                                catalogChecked = false
+                                authSuccess = false
+                            }
                     } else {
                     VStack(alignment: .leading, spacing: 5) {
                         Text("Usuário ou E-mail da Conta")
@@ -546,15 +584,16 @@ struct AddAccountModalView: View {
                     }
 
                     Button {
-                        authenticateReal()
+                        if provider == .nvidia { loadNVIDIACatalog() }
+                        else { authenticateReal() }
                     } label: {
                         HStack(spacing: 8) {
                             if connecting {
                                 ProgressView().controlSize(.small)
-                                Text("Autenticando conta no CLI…")
+                                Text(provider == .nvidia ? "Consultando catálogo…" : "Verificando sessão…")
                             } else {
                                 Image(systemName: authSuccess ? "checkmark.seal.fill" : "lock.shield")
-                                Text(provider == .claude ? "Verificar sessão oficial" : (authSuccess ? "Conta Autenticada de Verdade" : "Autenticar Conta no Agente CLI"))
+                                Text(provider == .nvidia ? "Carregar modelos" : (provider == .claude ? "Verificar sessão oficial" : (authSuccess ? "Conta Autenticada de Verdade" : "Autenticar Conta no Agente CLI")))
                             }
                         }
                         .font(.system(size: 13, weight: .semibold))
@@ -564,7 +603,7 @@ struct AddAccountModalView: View {
                         .foregroundStyle(Color.white)
                     }
                     .buttonStyle(.plain)
-                    .disabled(connecting || (provider != .claude && emailOrIdentity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                    .disabled(connecting || (provider != .claude && provider != .nvidia && emailOrIdentity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
 
                     if let notice {
                         Text(notice)
@@ -603,23 +642,16 @@ struct AddAccountModalView: View {
                 }
             }
         }
-        .onAppear {
+        .task {
             if let account = existingAccount {
-                provider = account.provider
-                name = account.name
-                emailOrIdentity = account.emailOrIdentity
-                accountID = account.id
-                catalog = account.models
-                catalogChecked = !account.models.isEmpty
-                authSuccess = account.provider != .claude && !account.models.isEmpty
-                if account.provider != .openai, account.provider != .claude,
-                   let pass = AccountKeychain.readAccountPassword(accountID: account.id) {
+                if account.provider == .nvidia {
+                    loadNVIDIACatalog()
+                } else if account.provider != .openai, account.provider != .claude,
+                          let pass = AccountKeychain.readAccountPassword(accountID: account.id) {
                     password = pass
                 }
-            } else {
-                if name.isEmpty { name = "\(provider.displayName) - Conta" }
-                catalog = []
-                catalogChecked = false
+            } else if name.isEmpty {
+                name = "\(provider.displayName) - Conta"
             }
         }
         .onChange(of: provider) {
@@ -631,6 +663,51 @@ struct AddAccountModalView: View {
                 isError = false
                 authSuccess = false
                 catalogChecked = false
+            }
+        }
+    }
+
+    private func openClaudeLogin() {
+        launchingClaudeLogin = true
+        notice = nil
+        isError = false
+        Task { @MainActor in
+            defer { launchingClaudeLogin = false }
+            do {
+                try await AgentCLIAuthenticator.openClaudeLogin()
+                guard provider == .claude else { return }
+                notice = "Conclua a entrada no navegador e volte para verificar a sessão."
+            } catch {
+                guard provider == .claude else { return }
+                isError = true
+                notice = error.localizedDescription
+            }
+        }
+    }
+
+    private func loadNVIDIACatalog(saveAfterLoading: Bool = false) {
+        guard !connecting else { return }
+        let enteredKey = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = enteredKey.isEmpty ? AgentCLIAuthenticator.nvidiaKey(accountID: accountID) ?? "" : enteredKey
+        if !key.isEmpty && !key.hasPrefix("nvapi-") {
+            isError = true
+            notice = "Informe uma chave de API NVIDIA que comece com nvapi-."
+            return
+        }
+        connecting = true
+        notice = nil
+        isError = false
+        Task { @MainActor in
+            defer { connecting = false }
+            do {
+                catalog = try await ProviderCatalogClient().models(provider: .nvidia, key: key)
+                catalogChecked = true
+                notice = "\(catalog.count) modelos retornados pelo catálogo oficial da NVIDIA."
+                if saveAfterLoading { save() }
+            } catch {
+                catalogChecked = false
+                isError = true
+                notice = error.localizedDescription
             }
         }
     }
@@ -657,7 +734,8 @@ struct AddAccountModalView: View {
                 catalogChecked = true
                 authSuccess = true
                 isError = false
-                notice = "✓ Autenticado com sucesso de verdade! \(result.sessionLabel)"
+                notice = result.sessionLabel
+                if targetProvider == .claude { await workspace.refreshAllQuotasNow(force: true) }
             } catch {
                 authSuccess = false
                 isError = true
@@ -668,7 +746,10 @@ struct AddAccountModalView: View {
 
     private func save() {
         do {
-            if provider != .claude && !password.isEmpty {
+            let enteredKey = password.trimmingCharacters(in: .whitespacesAndNewlines)
+            if provider == .nvidia && !enteredKey.isEmpty {
+                try AccountKeychain.save(enteredKey, accountID: accountID)
+            } else if provider != .claude && provider != .nvidia && !password.isEmpty {
                 try AccountKeychain.saveAccountPassword(password, accountID: accountID)
             }
             var account = existingAccount ?? AIAccount(name: name, provider: provider, cliInstalled: false)
@@ -680,10 +761,11 @@ struct AddAccountModalView: View {
             account.apiKeyOrToken = nil
             account.cliPath = AgentCLIAuthenticator.locateCLI(for: provider)
             account.cliInstalled = account.cliPath != nil
+            let previousModel = account.currentModel
             account.models = !catalog.isEmpty ? catalog : provider.defaultModels
-            account.activeModelIndex = 0
+            account.activeModelIndex = account.models.firstIndex(of: previousModel) ?? 0
             account.modelsUpdatedAt = Date()
-            account.catalogSource = "Conta de Agente CLI (\(account.emailOrIdentity))"
+            account.catalogSource = provider == .nvidia ? "Catálogo NVIDIA NIM" : "Conta de Agente CLI (\(account.emailOrIdentity))"
 
             onAdd(account)
         } catch {

@@ -295,10 +295,11 @@ public struct AIAccount: Identifiable, Codable, Equatable {
         if provider == .openai {
             return sessionID != nil
         }
-        return cliInstalled || cliPath != nil || modelsUpdatedAt != nil
+        return provider != .nvidia && (cliInstalled || cliPath != nil || modelsUpdatedAt != nil)
     }
     public var connectionLabel: String {
         if provider == .openai { return sessionID != nil ? "Sessão oficial conectada" : "Cadastro sem sessão oficial" }
+        if provider == .nvidia { return catalogSource == "Catálogo NVIDIA NIM" ? "Catálogo carregado" : "Catálogo disponível para consulta" }
         if provider == .gemini && (cliInstalled || cliPath != nil) { return "CLI Antigravity conectado" }
         if cliInstalled || cliPath != nil { return "CLI \(provider.displayName) conectado" }
         if modelsUpdatedAt != nil { return "Conta ativa · modelos carregados" }

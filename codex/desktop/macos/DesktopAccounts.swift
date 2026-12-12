@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import LocalAuthentication
 import Security
@@ -188,11 +189,12 @@ final class ProviderCatalogClient: NSObject, URLSessionTaskDelegate, @unchecked 
         guard let response = try? JSONDecoder().decode(Response.self, from: data) else { throw CatalogError.invalid }
         return Array(Set(response.data.map(\.id).filter { !$0.isEmpty })).sorted()
     }
-    func models(provider: AIProvider, key: String) async throws -> [String] {
-        guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw CatalogError.missingKey }
+    func models(provider: AIProvider, key: String = "") async throws -> [String] {
+        let token = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard provider == .nvidia || !token.isEmpty else { throw CatalogError.missingKey }
         var request = URLRequest(url: try Self.endpoint(for: provider))
         request.httpMethod = "GET"
-        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        if !token.isEmpty { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
         request.timeoutInterval = 25
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
@@ -204,7 +206,9 @@ final class ProviderCatalogClient: NSObject, URLSessionTaskDelegate, @unchecked 
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw CatalogError.response((response as? HTTPURLResponse)?.statusCode ?? 0)
         }
-        return try Self.parse(data)
+        let models = try Self.parse(data)
+        guard !models.isEmpty else { throw CatalogError.invalid }
+        return models
     }
 
     /// Consulta leve e somente leitura para capturar cabeçalhos de taxa/limite em tempo real sem executar inferência.
@@ -275,15 +279,54 @@ public enum AgentAuthError: LocalizedError {
 }
 
 public enum AgentCLIAuthenticator {
+    private static let claudeEnvironmentOverrides = [
+        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_PROFILE",
+        "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CONFIG_DIR"
+    ]
+
     static func claudeEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
-        for key in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
-                    "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_PROFILE",
-                    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
-                    "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CONFIG_DIR"] {
-            env.removeValue(forKey: key)
-        }
+        for key in claudeEnvironmentOverrides { env.removeValue(forKey: key) }
         return env
+    }
+
+    @MainActor
+    static func openClaudeLogin() async throws {
+        guard let cli = locateCLI(for: .claude) else { throw AgentAuthError.cliNotFound("Claude Code") }
+        let workspace = NSWorkspace.shared
+        guard let terminal = workspace.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else {
+            throw AgentAuthError.cliExecutionFailed("O Terminal do macOS não foi encontrado.")
+        }
+        let command = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WisdAI-Claude-\(UUID().uuidString).command")
+        let escapedPath = cli.replacingOccurrences(of: "'", with: "'\\''")
+        let unset = claudeEnvironmentOverrides.joined(separator: " ")
+        let script = """
+        #!/bin/sh
+        /bin/rm -f -- "$0"
+        cd "$HOME" || exit 1
+        unset \(unset) BROWSER
+        exec '\(escapedPath)' --setting-sources "" auth login --claudeai
+        """
+        try Data(script.utf8).write(to: command, options: .withoutOverwriting)
+        do {
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: command.path)
+            _ = try await workspace.open([command], withApplicationAt: terminal, configuration: NSWorkspace.OpenConfiguration())
+        } catch {
+            try? FileManager.default.removeItem(at: command)
+            throw error
+        }
+    }
+
+    static func nvidiaKey(accountID: UUID) -> String? {
+        if let key = try? AccountKeychain.read(accountID: accountID) { return key }
+        if let legacyKey = AccountKeychain.readAccountPassword(accountID: accountID)?
+            .trimmingCharacters(in: .whitespacesAndNewlines), legacyKey.hasPrefix("nvapi-") {
+            return legacyKey
+        }
+        return AccountKeychain.readProviderKey(provider: .nvidia)
     }
 
     static func hasClaudeSubscriptionSession(at path: String) async -> Bool {
@@ -335,7 +378,7 @@ public enum AgentCLIAuthenticator {
         if provider == .claude {
             guard let cli = locateCLI(for: .claude) else { throw AgentAuthError.cliNotFound("Claude Code") }
             guard await hasClaudeSubscriptionSession(at: cli) else {
-                throw AgentAuthError.cliExecutionFailed("Conclua o login oficial com ~/.local/bin/claude auth login --claudeai.")
+                throw AgentAuthError.cliExecutionFailed("Conclua o login na página oficial aberta pelo Claude Code e verifique a sessão novamente.")
             }
             return AgentAuthResult(models: AIProvider.claude.defaultModels, cliPath: cli, sessionLabel: "Sessão oficial do Claude Code confirmada")
         }

@@ -2281,6 +2281,8 @@ final class Workspace: ObservableObject {
             return account.sessionID != nil
         case .claude:
             return verifiedClaudeCLI != nil && account.id == localDataRef?.aiAccounts.first(where: { $0.provider == .claude })?.id
+        case .nvidia:
+            return false
         case .gemini:
             if ProcessInfo.processInfo.processName.contains("Smoke") { return account.supportsExecution }
             let cli = account.cliPath ?? AgentCLIAuthenticator.locateCLI(for: account.provider)

@@ -99,6 +99,7 @@ struct DesktopView: View {
     @State private var showProjectModal = false
     @State private var editingProject: ProjectItem? = nil
     @State private var showAddAccountModal = false
+    @State private var accountToConfigure: AIAccount?
     @State private var deletion: DesktopDeletion?
     @State private var showSettings = false
     @State private var settingsDestination: DesktopPage = .settings
@@ -292,12 +293,15 @@ struct DesktopView: View {
             .presentationBackground(.clear)
         }
         .sheet(isPresented: $showAddAccountModal) {
-            AddAccountModalView(workspace: workspace) { newAccount in
+            AddAccountModalView(workspace: workspace, existingAccount: accountToConfigure) { newAccount in
                 local.addAccount(newAccount)
                 showAddAccountModal = false
+                accountToConfigure = nil
             } onCancel: {
                 showAddAccountModal = false
+                accountToConfigure = nil
             }
+            .id(accountToConfigure?.id.uuidString ?? "new-agent-account")
             .presentationBackground(.clear)
         }
         .sheet(item: $workspace.limitAlertAccount) { exhaustedAccount in
@@ -1522,19 +1526,33 @@ struct DesktopView: View {
                                     }
                                 }()
 
-                                WisdSelectableRow(
-                                    icon: acc.provider.iconName,
-                                    iconColor: !canRun ? WisdTheme.warning : (accAvail == .exhausted ? WisdTheme.danger : WisdTheme.iconAccent),
-                                    title: acc.name,
-                                    subtitle: workspace.busy && workspace.canSelectAccount(acc) ? "Abrir outro chat e manter a tarefa ativa"
-                                        : (acc.provider == .claude && !canRun ? "Claude Code · Login oficial necessário"
-                                           : "\(acc.provider.displayName) · \(acc.connectionLabel)"),
-                                    selected: isSelected,
-                                    badge: statusBadge.0,
-                                    badgeColor: statusBadge.1,
-                                    disabled: !workspace.canSelectAccount(acc) || !canRun
-                                ) {
-                                    workspace.activateAccount(acc)
+                                let opensAccountSettings = acc.provider == .nvidia || (acc.provider == .claude && !canRun)
+                                if opensAccountSettings {
+                                    WisdSelectableRow(
+                                        icon: acc.provider.iconName,
+                                        title: acc.name,
+                                        subtitle: acc.provider == .nvidia ? "Consultar catálogo NVIDIA NIM" : "Conectar pelo Claude Code",
+                                        selected: false,
+                                        badge: acc.provider == .nvidia ? "Catálogo" : "Sem sessão"
+                                    ) {
+                                        showModels = false
+                                        accountToConfigure = acc
+                                        showAddAccountModal = true
+                                    }
+                                } else {
+                                    WisdSelectableRow(
+                                        icon: acc.provider.iconName,
+                                        iconColor: !canRun ? WisdTheme.warning : (accAvail == .exhausted ? WisdTheme.danger : WisdTheme.iconAccent),
+                                        title: acc.name,
+                                        subtitle: workspace.busy && workspace.canSelectAccount(acc) ? "Abrir outro chat e manter a tarefa ativa"
+                                            : "\(acc.provider.displayName) · \(acc.connectionLabel)",
+                                        selected: isSelected,
+                                        badge: statusBadge.0,
+                                        badgeColor: statusBadge.1,
+                                        disabled: !workspace.canSelectAccount(acc) || !canRun
+                                    ) {
+                                        workspace.activateAccount(acc)
+                                    }
                                 }
                             }
                         }
