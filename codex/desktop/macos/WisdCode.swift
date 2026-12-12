@@ -818,9 +818,8 @@ final class Workspace: ObservableObject {
            let entry = historyMessage(item, turnId: expected, skipExitedReview: false) {
             guard backgroundItems[thread, default: []].insert(id).inserted else { return }
             var saved = store.loadMessages(for: thread)
-            if entry.author == "WisdAI", entry.kind == .text,
-               let index = saved.lastIndex(where: { $0.turnId == expected && $0.author == entry.author && $0.kind == .text }) {
-                saved[index] = entry
+            if entry.author == "WisdAI", entry.kind == .text {
+                Self.mergeCompletedAssistantMessage(entry, into: &saved)
             } else {
                 saved.append(entry)
             }
@@ -2016,7 +2015,7 @@ final class Workspace: ObservableObject {
             self.loadedHistories.insert(id)
             self.knownLastTurns[id] = (thread["turns"] as? [JSON])?.last?["id"] as? String
             let serverTurns = (thread["turns"] as? [JSON] ?? [])
-            if !serverTurns.isEmpty {
+            if !serverTurns.isEmpty, self.activeTasks[id] == nil {
                 let msgs = serverTurns.flatMap { turn -> [Message] in
                     let turnId = turn["id"] as? String
                     let items = turn["items"] as? [JSON] ?? []
@@ -2037,6 +2036,16 @@ final class Workspace: ObservableObject {
                 if shouldAdoptServer {
                     self.messages = msgs
                     ChatStorage.shared.saveMessages(msgs, for: id)
+                } else {
+                    // Repair a cached stream fragment without replacing mixed-provider history.
+                    var repaired = localMsgs
+                    for reply in msgs where reply.author == "WisdAI" && reply.kind == .text {
+                        Self.mergeCompletedAssistantMessage(reply, into: &repaired, appendIfMissing: false)
+                    }
+                    if zip(repaired, localMsgs).contains(where: { pair in pair.0.text != pair.1.text }) {
+                        self.messages = repaired
+                        ChatStorage.shared.saveMessages(repaired, for: id)
+                    }
                 }
             }
         }
@@ -2198,6 +2207,19 @@ final class Workspace: ObservableObject {
             return visible
         }
         return Array(visible[..<index])
+    }
+
+    static func mergeCompletedAssistantMessage(_ reply: Message, into messages: inout [Message], appendIfMissing: Bool = true) {
+        guard let turnID = reply.turnId, !reply.text.isEmpty else { return }
+        let matchesTurn: (Message) -> Bool = {
+            $0.turnId == turnID && $0.author == reply.author && $0.kind == .text
+        }
+        if messages.contains(where: { matchesTurn($0) && $0.text == reply.text }) { return }
+        if let index = messages.lastIndex(where: { matchesTurn($0) && !$0.text.isEmpty && reply.text.hasPrefix($0.text) }) {
+            messages[index].text = reply.text
+        } else if appendIfMissing {
+            messages.append(reply)
+        }
     }
 
     private func migrateThreadID(from oldId: String, to newId: String, preserveCLISession: Bool = false) {
@@ -4483,6 +4505,13 @@ final class Workspace: ObservableObject {
                     upsert(item)
                     completeActivityStep(threadId: eventThreadId)
                     persistCurrentMessages()
+                } else if let thread = eventThreadId, !eventTurnID.isEmpty,
+                          activeTasks[thread]?.turnId == eventTurnID,
+                          item["type"] as? String == "agentMessage",
+                          let reply = historyMessage(item, turnId: eventTurnID) {
+                    var saved = ChatStorage.shared.loadMessages(for: thread)
+                    Self.mergeCompletedAssistantMessage(reply, into: &saved)
+                    ChatStorage.shared.saveMessages(saved, for: thread)
                 }
                 if !busThreadId.isEmpty {
                     let itemType = item["type"] as? String ?? ""
@@ -4520,7 +4549,7 @@ final class Workspace: ObservableObject {
                     currentActivityNote = "Escrevendo resposta…"
                     currentActivityKind = .response
                 }
-                appendDelta(item, delta, author: "WisdAI", kind: .text, turnId: turnID)
+                appendDelta(item, delta, author: "WisdAI", kind: .text, turnId: eventTurnID.isEmpty ? nil : eventTurnID)
             }
         case "item/commandExecution/outputDelta":
             guard let item = parameters["itemId"] as? String, let delta = parameters["delta"] as? String else { return }

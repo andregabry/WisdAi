@@ -233,6 +233,14 @@ struct StateSmoke {
             priorMessages: freshContext, currentTask: currentRequest.text, isEdit: false
         )
         precondition(handoff.contains(cliReply.text) && handoff.contains("Solicitação atual do usuário: Retome a tarefa"))
+        let partial = Message(author: "WisdAI", text: "Resposta em", turnId: "turn-a")
+        let other = Message(author: "WisdAI", text: "Resposta em", turnId: "turn-b")
+        let complete = Message(author: "WisdAI", text: "Resposta em segundo plano concluída", turnId: "turn-a")
+        var offscreenHistory = [partial, other]
+        Workspace.mergeCompletedAssistantMessage(complete, into: &offscreenHistory)
+        Workspace.mergeCompletedAssistantMessage(complete, into: &offscreenHistory)
+        precondition(offscreenHistory.map(\.id) == [partial.id, other.id])
+        precondition(offscreenHistory.map(\.text) == [complete.text, other.text])
 
         let firstEditCtx = Workspace.prepareContextForEditedMessage(in: history, messageID: m1.id, newText: "Nova primeira pergunta")
         precondition(firstEditCtx != nil && firstEditCtx!.truncatedMessages.isEmpty && firstEditCtx!.editedTitle == "Nova primeira pergunta")
