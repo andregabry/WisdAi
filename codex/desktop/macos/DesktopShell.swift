@@ -1571,6 +1571,11 @@ struct DesktopView: View {
                                 let displaySub = displayTitle != modelName ? modelName : nil
 
                                 Button {
+                                    if workspace.busy {
+                                        workspace.switchActiveModel(to: modelName, availability: modelAvail)
+                                        showModels = false
+                                        return
+                                    }
                                     workspace.selectedModel = modelName
                                     if var acc = currentAcc {
                                         let filteredCatalog = acc.models.filter { acc.provider.ownsModel($0) }
@@ -1620,13 +1625,14 @@ struct DesktopView: View {
                                     )
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(!workspace.canSelectModel(modelName, availability: modelAvail))
+                                .help(workspace.busy ? "Interromper o turno atual e continuar a tarefa neste chat com \(displayTitle)" : displayTitle)
                             }
                         }
                         .padding(.horizontal, 10)
                     }
                     .frame(maxHeight: 200)
                 }
-                .disabled(workspace.busy || workspace.accountBusy)
             }
         }
         .presentationBackground(.clear)

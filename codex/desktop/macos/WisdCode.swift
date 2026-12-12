@@ -514,6 +514,15 @@ final class Workspace: ObservableObject {
     @Published var resolvedProjectContext: ResolvedProjectContext = .empty
     let executionEventBus = ExecutionEventBus()
     private var activeTurnMetadataByThread: [String: UnifiedMessageMetadata] = [:]
+    private struct ModelHandoff {
+        let token = UUID()
+        let backend: UUID
+        let checkpoint: RecoveryCheckpoint
+        let sourceTurnID: String
+        let model: ModelChoice
+    }
+    @Published private var modelHandoff: ModelHandoff?
+    private var explicitModelTurns = Set<String>()
     private var queuedFollowUpInstructionsByThread: [String: [(task: String, source: MessageInputSource, specialistProvider: AIProvider?, readOnly: Bool)]] = [:]
     @Published var selected: String?
     @Published var prompt = ""
@@ -784,7 +793,7 @@ final class Workspace: ObservableObject {
     }
 
     func canSelectAccount(_ account: AIAccount) -> Bool {
-        guard !accountBusy, !scheduledBusy, !recovery.isRecovering else { return false }
+        guard modelHandoff == nil, !accountBusy, !scheduledBusy, !recovery.isRecovering else { return false }
         if !busy && activeTasks.keys.allSatisfy({ isBackgroundThread($0) }) { return true }
         return account.provider == .openai && account.profileDirectory != backendProfile
             && canParkCurrentBackend
@@ -1982,6 +1991,7 @@ final class Workspace: ObservableObject {
     }
 
     func openThread(id: String, cwd: String) {
+        guard modelHandoff == nil else { return }
         unseenCompletedThreads.remove(id)
         if let prev = selected, prev != id, !messages.isEmpty {
             persistCurrentMessages()
@@ -2477,7 +2487,7 @@ final class Workspace: ObservableObject {
         skipAddingUserMessage: Bool = false
     ) -> UnifiedSubmissionOutcome {
         let task = rawTask.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !accountBusy, (!task.isEmpty || !attachments.isEmpty) else {
+        guard modelHandoff == nil, !accountBusy, (!task.isEmpty || !attachments.isEmpty) else {
             return .unavailable(reason: "Workspace ocupado no momento ou instrução vazia.")
         }
 
@@ -3111,6 +3121,11 @@ final class Workspace: ObservableObject {
     }
 
     func interrupt() {
+        if let handoff = modelHandoff, handoff.checkpoint.threadID == selected {
+            modelHandoff = nil
+            queuedFollowUpInstructionsByThread.removeValue(forKey: handoff.checkpoint.threadID)
+            return
+        }
         if let selected, let parked = backgroundBackends.values.first(where: { $0.threads.contains(selected) }),
            let turn = activeTasks[selected]?.turnId {
             counter += 1
@@ -4109,28 +4124,34 @@ final class Workspace: ObservableObject {
         }
     }
 
-    func startTurn(_ id: String, _ task: String, instructionOverride: String? = nil, modelOverride: String? = nil, cwdOverride: String? = nil, skipAddingUserMessage: Bool = false, forceReadOnly: Bool = false) {
+    func startTurn(_ id: String, _ task: String, instructionOverride: String? = nil, modelOverride: String? = nil, cwdOverride: String? = nil, skipAddingUserMessage: Bool = false, forceReadOnly: Bool = false, continuation: RecoveryCheckpoint? = nil) {
         unseenCompletedThreads.remove(id)
         ensureConversationRegistered(id: id, title: task, cwd: cwdOverride ?? project?.path ?? "")
         let names = attachments.map(\.name).joined(separator: ", ")
-        var inputs = attachments.map(\.input)
+        var inputs = continuation == nil ? attachments.map(\.input) : []
         let resolvedPrompt = (instructionOverride?.isEmpty == false) ? instructionOverride! : task
         let instruction = resolvedPrompt.isEmpty ? "Responda ao conteúdo anexado." : resolvedPrompt
         inputs.insert(["type": "text", "text": instruction, "textElements": []], at: 0)
         let modelToUse = modelOverride ?? (selectedModel != "auto" ? selectedModel : models.first(where: \.isDefault)?.id ?? models.first?.id)
-        let effectiveMode = forceReadOnly ? 0 : mode
+        let effectiveMode = forceReadOnly ? 0 : min(continuation?.mode ?? mode, mode)
+        let effort = continuation.map { record in
+            let original = record.effort == "ultra" ? "xhigh" : record.effort
+            return models.first(where: { $0.id == modelToUse })?.efforts.contains(original) == true ? original : "default"
+        } ?? selectedEffort
         do {
             let chosen = modelToUse ?? "auto"
-            try recovery.begin(threadID: id, task: task, inputs: inputs, mode: effectiveMode, effort: selectedEffort,
+            try recovery.begin(threadID: id, task: task, inputs: inputs, mode: effectiveMode, effort: effort,
                                cwd: cwdOverride ?? project?.path ?? "", ephemeral: temporaryChat, model: chosen, baselineTurnID: knownLastTurns[id], baselineKnown: loadedHistories.contains(id))
         } catch { self.error = error.localizedDescription; busy = false; return }
         if !skipAddingUserMessage {
             messages.append(Message(author: "Você", text: [task, names].filter { !$0.isEmpty }.joined(separator: "\n")))
             persistCurrentMessages()
         }
-        sentAttachments = attachments
-        attachments = []
-        prompt = ""
+        if continuation == nil {
+            sentAttachments = attachments
+            attachments = []
+            prompt = ""
+        }
         let sandboxType = ["readOnly", "workspaceWrite", "dangerFullAccess"][min(max(effectiveMode, 0), 2)]
         var turnParameters: JSON = [
             "threadId": id,
@@ -4139,9 +4160,10 @@ final class Workspace: ObservableObject {
             "approvalPolicy": effectiveMode == 2 ? "never" : "on-request",
         ]
         if let modelToUse, modelToUse != "auto" { turnParameters["model"] = modelToUse }
-        if selectedEffort != "default" {
-            turnParameters["effort"] = selectedEffort == "ultra" ? "xhigh" : selectedEffort
+        if effort != "default" {
+            turnParameters["effort"] = effort == "ultra" ? "xhigh" : effort
         }
+        if continuation != nil { explicitModelTurns.insert(id) }
 
         let initialStep = TaskActivityStep(title: "Analisando solicitação", detail: "Modelo: \(modelToUse ?? selectedModel)", isCompleted: false, kind: .thinking)
         let runningTask = ActiveThreadTask(
@@ -4173,7 +4195,12 @@ final class Workspace: ObservableObject {
                 self.activeTasks[id]?.turnId = tid
                 if let tid {
                     self.recovery.accepted(id, turnID: tid)
-                    if let userIdx = self.messages.lastIndex(where: { $0.author == "Você" && $0.turnId == nil }) {
+                    if continuation != nil, self.selected == id {
+                        self.messages.append(Message(author: "Sistema", text: "Tarefa retomada com \(AIProvider.modelDisplayName(for: modelToUse ?? self.selectedModel)) neste chat."))
+                        self.persistCurrentMessages()
+                    }
+                    if continuation == nil, self.selected == id,
+                       let userIdx = self.messages.lastIndex(where: { $0.author == "Você" && $0.turnId == nil }) {
                         self.messages[userIdx].turnId = tid
                         self.persistCurrentMessages()
                     }
@@ -4181,6 +4208,17 @@ final class Workspace: ObservableObject {
             } else {
                 let failure = response["error"] as? JSON
                 let failureMsg = failure?["message"] as? String ?? ""
+                if continuation != nil {
+                    self.explicitModelTurns.remove(id)
+                    self.recovery.finished(id)
+                    self.activeTasks.removeValue(forKey: id)
+                    if self.selected == id {
+                        self.busy = false
+                        self.resetActivityState()
+                        self.error = failureMsg.isEmpty ? "O modelo selecionado não confirmou a retomada." : failureMsg
+                    }
+                    return
+                }
                 let lowerFailure = failureMsg.lowercased()
                 let classified = ProviderLimit.classify(failure ?? [:])
                 let isUnsupportedModel = lowerFailure.contains("is not supported")
@@ -4211,6 +4249,78 @@ final class Workspace: ObservableObject {
                 if self.selected == id { self.busy = false }
             }
         }
+    }
+
+    private var activeModelHandoffCheckpoint: RecoveryCheckpoint? {
+        guard ready, busy, let id = selected, let task = activeTasks[id],
+              !isBackgroundThread(id), activeCLIProcess == nil, pendingApprovals.isEmpty,
+              selectedAccount?.provider == .openai, task.accountId == selectedAccount?.id,
+              let record = recovery.journal.records[id], let original = record.target,
+              let active = accountChoices.first(where: \.active),
+              original.session == active.id, original.workspace == active.workspaceID,
+              let accepted = record.acceptedTurnID, accepted == task.turnId else { return nil }
+        return record
+    }
+
+    func canSelectModel(_ model: String, availability: QuotaAvailability) -> Bool {
+        guard modelHandoff == nil, !accountBusy, !recovery.isRecovering else { return false }
+        if !busy { return true }
+        return availability != .exhausted && model != activeTasks[selected ?? ""]?.modelName
+            && models.contains { $0.id == model } && activeModelHandoffCheckpoint != nil
+    }
+
+    func switchActiveModel(to modelID: String, availability: QuotaAvailability) {
+        guard canSelectModel(modelID, availability: availability),
+              let checkpoint = activeModelHandoffCheckpoint, let source = checkpoint.acceptedTurnID,
+              let model = models.first(where: { $0.id == modelID }) else { return }
+        let handoff = ModelHandoff(backend: backendGeneration, checkpoint: checkpoint, sourceTurnID: source, model: model)
+        modelHandoff = handoff
+        let thread = checkpoint.threadID
+        recordActivity(threadId: thread, note: "Trocando para \(model.name)…", detail: nil, kind: .thinking)
+        request("turn/interrupt", ["threadId": thread, "turnId": source]) { [weak self] response in
+            guard let self, self.modelHandoff?.token == handoff.token, let failure = response["error"] as? JSON else { return }
+            self.modelHandoff = nil
+            self.error = failure["message"] as? String ?? "O Codex não confirmou a interrupção para troca de modelo."
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            guard let self, self.modelHandoff?.token == handoff.token else { return }
+            self.modelHandoff = nil
+            self.error = "O Codex não confirmou o fim do turno anterior. A troca de modelo foi pausada."
+        }
+    }
+
+    private func resumeModelHandoff(_ handoff: ModelHandoff) {
+        let record = handoff.checkpoint
+        guard selected == record.threadID, pendingApprovals.isEmpty, backendGeneration == handoff.backend,
+              selectedAccount?.provider == .openai, selectedAccount?.profileDirectory == backendProfile,
+              let target = record.target, let account = accountChoices.first(where: \.active),
+              account.id == target.session, account.workspaceID == target.workspace else {
+            error = "A conta ou as aprovações mudaram durante a troca. O histórico foi preservado."
+            return
+        }
+        let previous = messages.filter {
+            $0.turnId == handoff.sourceTurnID && $0.kind == .text && $0.author == "WisdAI"
+        }.map(\.text).joined(separator: "\n\n")
+        let visibleProgress = previous.count <= 6000 ? previous
+            : String(previous.prefix(2000)) + "\n[… trecho intermediário no histórico do chat …]\n" + String(previous.suffix(4000))
+        let instruction = """
+        Continue a tarefa original deste mesmo chat após a troca explícita de modelo. Use a entrada original, o histórico desta sessão e os resultados das ferramentas já registradas. Preserve o trabalho concluído e retome do ponto alcançado. Antes de repetir qualquer operação com efeitos, confira se ela já ocorreu. Se estava escrevendo uma resposta em partes, continue a partir da última parte completa.
+
+        Trecho da resposta produzida antes da troca:
+        \(visibleProgress.isEmpty ? "(Nenhum trecho de resposta disponível.)" : visibleProgress)
+        """
+        error = nil
+        selectedModel = handoff.model.id
+        if var account = selectedAccount, let index = account.models.firstIndex(of: handoff.model.id) {
+            account.activeModelIndex = index
+            selectedAccount = account
+            localDataRef?.addAccount(account)
+        }
+        activeTurnMetadataByThread.removeValue(forKey: record.threadID)
+        persistCurrentMessages()
+        busy = true
+        startTurn(record.threadID, record.task, instructionOverride: instruction, modelOverride: handoff.model.id,
+                  cwdOverride: record.cwd, skipAddingUserMessage: true, continuation: record)
     }
 
     func activateAccount(_ account: AIAccount, force: Bool = false) {
@@ -4580,15 +4690,39 @@ final class Workspace: ObservableObject {
         case "turn/completed":
             if let tid = eventThreadId, let running = activeTasks[tid]?.turnId,
                let observed = (parameters["turn"] as? JSON)?["id"] as? String, observed != running { return }
+            if let tid = eventThreadId, let task = activeTasks[tid], task.turnId == nil,
+               let observed = (parameters["turn"] as? JSON)?["id"] as? String,
+               knownLastTurns[tid] == observed { return }
             if let tid = eventThreadId, let completedID = (parameters["turn"] as? JSON)?["id"] as? String {
                 loadedHistories.insert(tid); knownLastTurns[tid] = completedID
+            }
+            let completedTurn = parameters["turn"] as? JSON
+            let explicitModel = eventThreadId.map { explicitModelTurns.remove($0) != nil } ?? false
+            if let handoff = modelHandoff, eventThreadId == handoff.checkpoint.threadID,
+               completedTurn?["id"] as? String == handoff.sourceTurnID {
+                modelHandoff = nil
+                if completedTurn?["status"] as? String == "interrupted" {
+                    let thread = handoff.checkpoint.threadID
+                    if let id = activeTasks[thread]?.accountId {
+                        quotaStore.recordTokenUsage(accountID: id, modelID: activeTasks[thread]?.modelName ?? "auto",
+                                                    tokens: 0, incrementRequest: true)
+                    }
+                    activeTasks.removeValue(forKey: thread)
+                    recovery.finished(thread)
+                    resetActivityState()
+                    sentAttachments = []
+                    busy = false
+                    turnID = nil
+                    resumeModelHandoff(handoff)
+                    return
+                }
             }
             var failureMessage: String? = nil
             if let turn = parameters["turn"] as? JSON, let failure = turn["error"] as? JSON {
                 failureMessage = failure["message"] as? String ?? "A tarefa falhou."
             }
 
-            if let tid = eventThreadId,
+            if !explicitModel, let tid = eventThreadId,
                let turn = parameters["turn"] as? JSON, turn["status"] as? String == "failed",
                let failure = turn["error"] as? JSON {
                 let classified = ProviderLimit.classify(failure)
@@ -4683,6 +4817,8 @@ final class Workspace: ObservableObject {
     }
 
     private func disconnected() {
+        modelHandoff = nil
+        explicitModelTurns.removeAll()
         recovery.disconnected()
         ready = false
         busy = false

@@ -72,6 +72,22 @@ final class RecoveryFixture {
         }
         throw RecoveryFailure.message("Recovery fixture timed out")
     }
+    func prepareModelHandoff() throws {
+        try prepare()
+        let account = AIAccount(name: "Codex", provider: .openai)
+        workspace.selectedAccount = account
+        workspace.models = [ModelChoice(id: "model-two", name: "Model Two", efforts: ["high"], defaultEffort: "high", isDefault: false)]
+        workspace.busy = true
+        workspace.activeTasks["thread"] = ActiveThreadTask(threadId: "thread", turnId: "original", prompt: "ORIGINAL TASK",
+                                                           accountId: account.id, modelName: "model-one")
+        workspace.messages = [Message(author: "Você", text: "ORIGINAL TASK", turnId: "original"),
+                              Message(author: "WisdAI", text: "Etapa 1 pronta: Prata-74", turnId: "original")]
+    }
+
+    func finishSourceTurn(status: String) throws {
+        let terminal: JSON = ["method": "turn/completed", "params": ["threadId": "thread", "turn": ["id": "original", "status": status]]]
+        workspace.receive(try JSONSerialization.data(withJSONObject: terminal))
+    }
     func clean() { workspace.recovery.disconnected(); try? FileManager.default.removeItem(at: root) }
 }
 
@@ -89,6 +105,30 @@ struct RecoverySmoke {
         precondition(ProviderLimit.classify(["message": "insufficient permissions"]) == nil)
         precondition(ProviderLimit.classify(["codexErrorInfo": "usageLimitExceeded"]) == .account)
         precondition(ProviderLimit.classify(["data": ["codexErrorInfo": "rateLimitExceeded"]]) == .model)
+        do {
+            let f = try RecoveryFixture(); defer { f.clean() }; try f.prepareModelHandoff()
+            f.workspace.mode = 2
+            f.workspace.prompt = "Rascunho do próximo pedido"
+            precondition(!f.workspace.canSelectModel("model-two", availability: .exhausted))
+            f.workspace.switchActiveModel(to: "model-two", availability: .available)
+            precondition(f.requests.contains("turn/interrupt") && f.started.isEmpty)
+            try f.finishSourceTurn(status: "interrupted")
+            try f.finishSourceTurn(status: "interrupted")
+            precondition(f.started.count == 1 && f.started[0]["model"] as? String == "model-two")
+            precondition(f.started[0]["threadId"] as? String == "thread")
+            precondition((f.started[0]["sandboxPolicy"] as? JSON)?["type"] as? String == "workspaceWrite")
+            precondition(f.started[0]["approvalPolicy"] as? String == "on-request")
+            let input = (f.started[0]["input"] as? [JSON])?.first?["text"] as? String
+            precondition(input?.contains("Etapa 1 pronta: Prata-74") == true)
+            precondition(f.workspace.messages.filter { $0.author == "Você" }.count == 1)
+            precondition(f.workspace.prompt == "Rascunho do próximo pedido")
+        }
+        do {
+            let f = try RecoveryFixture(); defer { f.clean() }; try f.prepareModelHandoff()
+            f.workspace.switchActiveModel(to: "model-two", availability: .available)
+            try f.finishSourceTurn(status: "completed")
+            precondition(f.started.isEmpty && f.workspace.activeTasks["thread"] == nil)
+        }
         do {
             let f = try RecoveryFixture(); defer { f.clean() }; try f.prepare(); f.fail(); try await f.settle()
             precondition(f.started.count == 1 && f.started[0]["model"] as? String == "model-two")
