@@ -61,6 +61,7 @@ struct RecoveryCheckpoint: Codable, Identifiable {
     var operations: [CompletedOperation] = []
     var digest: String?
     var attachmentDigests: [String: String]?
+    var providerHandoffInstruction: String?
     var phase = "running"
     var notice = ""
     var updated = Date()
@@ -192,7 +193,7 @@ final class TurnRecoveryCoordinator {
         do { try journal.save() }
         catch { workspace.error = "Não foi possível salvar o checkpoint de retomada. A troca automática foi pausada." }
     }
-    func begin(threadID: String, task: String, inputs: [JSON], mode: Int, effort: String, cwd: String, ephemeral: Bool, model: String, baselineTurnID: String? = nil, baselineKnown: Bool = false) throws {
+    func begin(threadID: String, task: String, inputs: [JSON], mode: Int, effort: String, cwd: String, ephemeral: Bool, model: String, baselineTurnID: String? = nil, baselineKnown: Bool = false, providerHandoffInstruction: String? = nil) throws {
         let data = try JSONSerialization.data(withJSONObject: inputs)
         guard data.count <= 25 * 1024 * 1024 else { throw RecoveryFailure.message("Entrada grande demais para preservar na retomada automática.") }
         let choice = workspace.accountChoices.first(where: \.active)
@@ -201,6 +202,7 @@ final class TurnRecoveryCoordinator {
                                                       ephemeral: ephemeral, originalInput: data, target: target)
         journal.records[threadID]?.baselineTurnID = baselineTurnID
         journal.records[threadID]?.baselineKnown = baselineKnown
+        journal.records[threadID]?.providerHandoffInstruction = providerHandoffInstruction
         var references: [String: String] = [:]
         for input in inputs where input["type"] as? String == "localImage" {
             guard let path = input["path"] as? String else { continue }

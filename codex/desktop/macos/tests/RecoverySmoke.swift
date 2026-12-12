@@ -106,6 +106,21 @@ struct RecoverySmoke {
         precondition(ProviderLimit.classify(["codexErrorInfo": "usageLimitExceeded"]) == .account)
         precondition(ProviderLimit.classify(["data": ["codexErrorInfo": "rateLimitExceeded"]]) == .model)
         do {
+            let transcript = [
+                Message(author: "Você", text: "Descreva o projeto Safira"),
+                Message(author: "WisdAI", text: "Etapa 1 pronta", turnId: "source"),
+                Message(author: "WisdAI", text: "feito", kind: .command, status: "concluído", turnId: "source", output: "resultado confirmado"),
+                Message(author: "WisdAI", text: "análise interna", kind: .reasoning, turnId: "source")
+            ]
+            let prompt = Workspace.providerContinuationPrompt(original: "Pedido original", messages: transcript, sourceTurnID: "source")
+            for expected in ["somente em leitura", "Pedido original", "projeto Safira", "Etapa 1 pronta", "resultado confirmado"] {
+                precondition(prompt.contains(expected))
+            }
+            precondition(!prompt.contains("análise interna"))
+            precondition(Workspace.isMissingCodexThread("no rollout found for thread id fixture"))
+            precondition(!Workspace.isMissingCodexThread("account permission denied"))
+        }
+        do {
             let f = try RecoveryFixture(); defer { f.clean() }; try f.prepareModelHandoff()
             f.workspace.mode = 2
             f.workspace.prompt = "Rascunho do próximo pedido"

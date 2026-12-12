@@ -522,6 +522,29 @@ final class Workspace: ObservableObject {
         let model: ModelChoice
     }
     @Published private var modelHandoff: ModelHandoff?
+    private struct ProviderHandoff {
+        let token = UUID()
+        let source: ActiveThreadTask
+        let destination: AIAccount
+        let cwd: String
+        let originalInstruction: String
+    }
+    @Published private var providerHandoff: ProviderHandoff?
+    private var handoffPending: Bool { modelHandoff != nil || providerHandoff != nil }
+    private struct TurnContinuation {
+        let mode: Int
+        let effort: String
+        var originalInstruction: String? = nil
+    }
+    private struct AntigravityTurn {
+        let id: String
+        let cwd: String
+        let instruction: String
+        let readOnly: Bool
+    }
+    private var activeAntigravityTurn: AntigravityTurn?
+    private var antigravityFinishReason: String?
+    private var antigravityContinuationTurnID: String?
     private var explicitModelTurns = Set<String>()
     private var queuedFollowUpInstructionsByThread: [String: [(task: String, source: MessageInputSource, specialistProvider: AIProvider?, readOnly: Bool)]] = [:]
     @Published var selected: String?
@@ -793,7 +816,8 @@ final class Workspace: ObservableObject {
     }
 
     func canSelectAccount(_ account: AIAccount) -> Bool {
-        guard modelHandoff == nil, !accountBusy, !scheduledBusy, !recovery.isRecovering else { return false }
+        guard !handoffPending, !accountBusy, !scheduledBusy, !recovery.isRecovering else { return false }
+        if canHandoffToAccount(account) { return true }
         if !busy && activeTasks.keys.allSatisfy({ isBackgroundThread($0) }) { return true }
         return account.provider == .openai && account.profileDirectory != backendProfile
             && canParkCurrentBackend
@@ -1991,7 +2015,7 @@ final class Workspace: ObservableObject {
     }
 
     func openThread(id: String, cwd: String) {
-        guard modelHandoff == nil else { return }
+        guard !handoffPending else { return }
         unseenCompletedThreads.remove(id)
         if let prev = selected, prev != id, !messages.isEmpty {
             persistCurrentMessages()
@@ -2487,7 +2511,7 @@ final class Workspace: ObservableObject {
         skipAddingUserMessage: Bool = false
     ) -> UnifiedSubmissionOutcome {
         let task = rawTask.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard modelHandoff == nil, !accountBusy, (!task.isEmpty || !attachments.isEmpty) else {
+        guard !handoffPending, !accountBusy, (!task.isEmpty || !attachments.isEmpty) else {
             return .unavailable(reason: "Workspace ocupado no momento ou instrução vazia.")
         }
 
@@ -3121,6 +3145,12 @@ final class Workspace: ObservableObject {
     }
 
     func interrupt() {
+        if let handoff = providerHandoff, handoff.source.threadId == selected {
+            providerHandoff = nil
+            queuedFollowUpInstructionsByThread.removeValue(forKey: handoff.source.threadId)
+            if activeTasks[handoff.source.threadId] == nil { busy = false; resetActivityState() }
+            return
+        }
         if let handoff = modelHandoff, handoff.checkpoint.threadID == selected {
             modelHandoff = nil
             queuedFollowUpInstructionsByThread.removeValue(forKey: handoff.checkpoint.threadID)
@@ -3529,6 +3559,11 @@ final class Workspace: ObservableObject {
                         ChatStorage.shared.upsertConversation(self.conversations[idx])
                     }
                 }
+                if antigravityContinuationTurnID == turnId, selected == threadId {
+                    antigravityContinuationTurnID = nil
+                    messages.append(Message(author: "Sistema", text: "Tarefa retomada com Gemini (Antigravity) neste chat."))
+                    persistCurrentMessages()
+                }
                 publishExecutionEvent(
                     threadId: threadId,
                     turnId: turnId,
@@ -3702,6 +3737,7 @@ final class Workspace: ObservableObject {
             case "result":
                 let res = json["result"] as? JSON
                 let status = (res?["status"] as? String ?? "").uppercased()
+                antigravityFinishReason = res?["finished_reason"] as? String
                 if let usage = res?["usage"] as? JSON {
                     recordCLITokenUsage(stepKey: "\(turnId)-result", usage: usage, incrementRequest: true)
                 } else if let accID = activeCLITurnAccountID ?? selectedAccount?.id ?? localDataRef?.activeAccount?.id {
@@ -3853,7 +3889,8 @@ final class Workspace: ObservableObject {
         skipAddingUserMessage: Bool = false,
         accountID: UUID? = nil,
         retryDepth: Int = 0,
-        forceReadOnly: Bool = false
+        forceReadOnly: Bool = false,
+        providerContinuation: String? = nil
     ) {
         unseenCompletedThreads.remove(id)
         ensureConversationRegistered(id: id, title: task, cwd: projectURL?.path ?? "")
@@ -3867,11 +3904,13 @@ final class Workspace: ObservableObject {
             messages[index].subKind = "cliRequest"
             persistCurrentMessages()
         }
-        let attachedPaths: [String] = attachments.compactMap { att in
+        let attachedPaths: [String] = providerContinuation != nil ? [] : attachments.compactMap { att in
             (att.input["path"] as? String) ?? (att.input["url"] as? String) ?? att.name
         }
-        attachments = []
-        prompt = ""
+        if providerContinuation == nil {
+            attachments = []
+            prompt = ""
+        }
         busy = true
         error = nil
         taskStartedAt = Date()
@@ -3890,6 +3929,8 @@ final class Workspace: ObservableObject {
         self.cliStepTokenCounts = [:]
         self.cliDetectedLimit = nil
         self.cliExecutionError = nil
+        self.antigravityFinishReason = nil
+        self.antigravityContinuationTurnID = providerContinuation == nil ? nil : turnId
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: cliPath)
@@ -3915,7 +3956,8 @@ final class Workspace: ObservableObject {
             }
         }
         let isClaudeCLI = cliPath.hasSuffix("claude") || cliPath.contains("/claude")
-        if forceReadOnly || mode == 0 {
+        let readOnly = forceReadOnly || mode == 0
+        if readOnly {
             if isAgy {
                 args.append(contentsOf: ["--mode", "plan", "--sandbox"])
             } else if isClaudeCLI {
@@ -3938,6 +3980,10 @@ final class Workspace: ObservableObject {
         if !attachedPaths.isEmpty {
             effectiveInstruction += "\n\n[Arquivos anexados: \(attachedPaths.joined(separator: ", "))]"
         }
+        activeAntigravityTurn = isAgy ? AntigravityTurn(
+            id: turnId, cwd: projectURL?.path ?? FileManager.default.homeDirectoryForCurrentUser.path,
+            instruction: providerContinuation ?? effectiveInstruction, readOnly: readOnly
+        ) : nil
         let existingAgyId = isAgy ? self.conversations.first(where: { $0.id == id })?.agyConversationId : nil
 
         if isAgy {
@@ -3960,9 +4006,11 @@ final class Workspace: ObservableObject {
             effectiveInstruction = "[Esforço de raciocínio: \(reasoningLevel.title) (\(reasoningLevel.effortValue))]\n" + effectiveInstruction
         }
 
-        effectiveInstruction = Self.buildPriorConversationContextPrompt(
-            priorMessages: priorMessages, currentTask: effectiveInstruction, isEdit: false
-        )
+        if providerContinuation == nil {
+            effectiveInstruction = Self.buildPriorConversationContextPrompt(
+                priorMessages: priorMessages, currentTask: effectiveInstruction, isEdit: false
+            )
+        }
         args.append(contentsOf: ["-p", effectiveInstruction])
         if let finalModel = effectiveModel, !finalModel.isEmpty && finalModel != "auto" {
             args.append(contentsOf: ["--model", finalModel])
@@ -4034,13 +4082,24 @@ final class Workspace: ObservableObject {
                     guard let self else { return }
                     guard self.turnID == turnId || self.activeTasks[id]?.turnId == turnId else { return }
                     if self.activeCLIProcess === proc { self.activeCLIProcess = nil }
+                    self.activeAntigravityTurn = nil
                     self.activeTasks.removeValue(forKey: id)
                     self.resetActivityState()
+                    if let handoff = self.providerHandoff, handoff.source.turnId == turnId {
+                        if self.antigravityFinishReason == "interrupted" {
+                            self.turnID = nil
+                            self.cliExecutionError = nil
+                            self.cliDetectedLimit = nil
+                            self.resumeProviderHandoff(handoff)
+                            return
+                        }
+                        self.providerHandoff = nil
+                    }
 
                     if let detected = self.cliDetectedLimit, (exitStatus != 0 || self.automaticFallback) {
                         self.cliDetectedLimit = nil
                         self.cliExecutionError = nil
-                        if self.automaticFallback && self.autoFallbackToNextAccount(
+                        if providerContinuation == nil && self.automaticFallback && self.autoFallbackToNextAccount(
                             forTask: task,
                             onThread: id,
                             failedModel: effectiveModel,
@@ -4107,6 +4166,8 @@ final class Workspace: ObservableObject {
                     guard let self else { return }
                     guard self.turnID == turnId || self.activeTasks[id]?.turnId == turnId else { return }
                     if self.activeCLIProcess === proc { self.activeCLIProcess = nil }
+                    self.activeAntigravityTurn = nil
+                    if self.providerHandoff?.source.turnId == turnId { self.providerHandoff = nil }
                     self.activeTasks.removeValue(forKey: id)
                     self.resetActivityState()
                     self.error = "Falha ao executar o agente CLI: \(error.localizedDescription)"
@@ -4124,7 +4185,7 @@ final class Workspace: ObservableObject {
         }
     }
 
-    func startTurn(_ id: String, _ task: String, instructionOverride: String? = nil, modelOverride: String? = nil, cwdOverride: String? = nil, skipAddingUserMessage: Bool = false, forceReadOnly: Bool = false, continuation: RecoveryCheckpoint? = nil) {
+    private func startTurn(_ id: String, _ task: String, instructionOverride: String? = nil, modelOverride: String? = nil, cwdOverride: String? = nil, skipAddingUserMessage: Bool = false, forceReadOnly: Bool = false, continuation: TurnContinuation? = nil) {
         unseenCompletedThreads.remove(id)
         ensureConversationRegistered(id: id, title: task, cwd: cwdOverride ?? project?.path ?? "")
         let names = attachments.map(\.name).joined(separator: ", ")
@@ -4141,7 +4202,9 @@ final class Workspace: ObservableObject {
         do {
             let chosen = modelToUse ?? "auto"
             try recovery.begin(threadID: id, task: task, inputs: inputs, mode: effectiveMode, effort: effort,
-                               cwd: cwdOverride ?? project?.path ?? "", ephemeral: temporaryChat, model: chosen, baselineTurnID: knownLastTurns[id], baselineKnown: loadedHistories.contains(id))
+                               cwd: cwdOverride ?? project?.path ?? "", ephemeral: temporaryChat, model: chosen,
+                               baselineTurnID: knownLastTurns[id], baselineKnown: loadedHistories.contains(id),
+                               providerHandoffInstruction: continuation?.originalInstruction)
         } catch { self.error = error.localizedDescription; busy = false; return }
         if !skipAddingUserMessage {
             messages.append(Message(author: "Você", text: [task, names].filter { !$0.isEmpty }.joined(separator: "\n")))
@@ -4263,7 +4326,7 @@ final class Workspace: ObservableObject {
     }
 
     func canSelectModel(_ model: String, availability: QuotaAvailability) -> Bool {
-        guard modelHandoff == nil, !accountBusy, !recovery.isRecovering else { return false }
+        guard !handoffPending, !accountBusy, !recovery.isRecovering else { return false }
         if !busy { return true }
         return availability != .exhausted && model != activeTasks[selected ?? ""]?.modelName
             && models.contains { $0.id == model } && activeModelHandoffCheckpoint != nil
@@ -4320,7 +4383,228 @@ final class Workspace: ObservableObject {
         persistCurrentMessages()
         busy = true
         startTurn(record.threadID, record.task, instructionOverride: instruction, modelOverride: handoff.model.id,
-                  cwdOverride: record.cwd, skipAddingUserMessage: true, continuation: record)
+                  cwdOverride: record.cwd, skipAddingUserMessage: true,
+                  continuation: TurnContinuation(mode: record.mode, effort: record.effort,
+                                                 originalInstruction: record.providerHandoffInstruction))
+    }
+
+    func isProviderHandoffTarget(_ account: AIAccount) -> Bool {
+        guard busy, let source = selectedAccount?.provider else { return false }
+        return (source == .openai && account.provider == .gemini) ||
+            (source == .gemini && account.provider == .openai)
+    }
+
+    func canHandoffToAccount(_ account: AIAccount) -> Bool {
+        guard isProviderHandoffTarget(account), !handoffPending, !accountBusy,
+              !scheduledBusy, !recovery.isRecovering, !temporaryChat, pendingApprovals.isEmpty,
+              isAccountExecutableNow(account),
+              let id = selected, let source = activeTasks[id],
+              source.accountId == selectedAccount?.id, let sourceTurn = source.turnId else { return false }
+        let model = account.currentModel
+        guard model != "auto", UsageQuotaStore.isModelCompatible(model, with: account),
+              quotaStore.availability(accountID: account.id, modelID: model, account: account) != .exhausted else { return false }
+        if account.provider == .gemini {
+            return activeModelHandoffCheckpoint?.mode == 0
+        }
+        let otherForegroundTurn = activeTasks.keys.contains { $0 != id && !isBackgroundThread($0) }
+        return ready && !otherForegroundTurn && activeCLIProcess?.isRunning == true
+            && activeAntigravityTurn?.id == sourceTurn && activeAntigravityTurn?.readOnly == true
+    }
+
+    func switchActiveProvider(to destination: AIAccount) {
+        guard canHandoffToAccount(destination), let thread = selected, let source = activeTasks[thread],
+              let sourceTurn = source.turnId else { return }
+        let handoff: ProviderHandoff
+        if destination.provider == .gemini {
+            guard let checkpoint = activeModelHandoffCheckpoint,
+                  let input = try? JSONSerialization.jsonObject(with: checkpoint.originalInput) as? [JSON],
+                  input.allSatisfy({ $0["type"] as? String == "text" }) else {
+                error = "A troca para o Antigravity durante a execução requer uma entrada de texto. A tarefa continua no Codex."
+                return
+            }
+            let original = checkpoint.providerHandoffInstruction
+                ?? ([source.prompt] + input.dropFirst().compactMap { $0["text"] as? String }).joined(separator: "\n\n")
+            handoff = ProviderHandoff(source: source, destination: destination, cwd: checkpoint.cwd,
+                                      originalInstruction: original)
+        } else {
+            guard let cli = activeAntigravityTurn else { return }
+            handoff = ProviderHandoff(source: source, destination: destination, cwd: cli.cwd,
+                                      originalInstruction: cli.instruction)
+        }
+        providerHandoff = handoff
+        recordActivity(threadId: thread, note: "Trocando para \(destination.provider.displayName)…", detail: nil, kind: .thinking)
+        if destination.provider == .gemini {
+            request("turn/interrupt", ["threadId": thread, "turnId": sourceTurn]) { [weak self] response in
+                guard let self, self.providerHandoff?.token == handoff.token,
+                      let failure = response["error"] as? JSON else { return }
+                self.failProviderHandoff(handoff, failure["message"] as? String ?? "O Codex não confirmou a interrupção.")
+            }
+        } else {
+            activeCLIProcess?.interrupt()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            self?.failProviderHandoff(handoff, "O motor não confirmou a troca de provedor no tempo esperado. O histórico foi preservado.")
+        }
+    }
+
+    private func failProviderHandoff(_ handoff: ProviderHandoff, _ message: String) {
+        guard providerHandoff?.token == handoff.token else { return }
+        providerHandoff = nil
+        if activeTasks[handoff.source.threadId] == nil { busy = false; resetActivityState() }
+        error = message
+    }
+
+    static func providerContinuationPrompt(original: String, messages: [Message], sourceTurnID: String?) -> String {
+        func bounded(_ value: String, limit: Int) -> String {
+            guard value.count > limit else { return value }
+            return String(value.prefix(limit / 3)) + "\n[… trecho intermediário no histórico do chat …]\n"
+                + String(value.suffix(limit * 2 / 3))
+        }
+        let conversation = messages
+            .filter { $0.kind == .text && ["Você", "WisdAI", "WisdCode"].contains($0.author) }
+            .suffix(24)
+            .map { "\($0.author): \(bounded($0.text, limit: 900))" }.joined(separator: "\n")
+        let progress = messages
+            .filter { $0.turnId == sourceTurnID && $0.kind == .text && $0.author == "WisdAI" }
+            .map(\.text).joined(separator: "\n\n")
+        let operations = messages
+            .filter { $0.turnId == sourceTurnID && $0.kind.isAction && $0.status == "concluído" }
+            .suffix(12)
+            .map { bounded([$0.text, $0.detail, $0.output].compactMap { $0 }.joined(separator: "\n"), limit: 500) }
+            .joined(separator: "\n")
+        return """
+        Continue a mesma tarefa somente em leitura. Use a instrução original e o histórico abaixo como contexto. Preserve o trabalho concluído e retome no primeiro ponto incompleto. Verifique efeitos incertos antes de considerar qualquer repetição.
+
+        Instrução original:
+        \(bounded(original, limit: 12000))
+
+        Histórico recente deste chat:
+        \(conversation)
+
+        Progresso visível do turno interrompido:
+        \(bounded(progress, limit: 10000))
+
+        Operações concluídas no turno interrompido:
+        \(operations)
+        """
+    }
+
+    private func resumeProviderHandoff(_ handoff: ProviderHandoff) {
+        guard providerHandoff?.token == handoff.token, selected == handoff.source.threadId,
+              pendingApprovals.isEmpty else {
+            failProviderHandoff(handoff, "O chat ou as aprovações mudaram durante a troca. O histórico foi preservado.")
+            return
+        }
+        let thread = handoff.source.threadId
+        let destination = handoff.destination
+        let cwd = handoff.cwd.isEmpty ? FileManager.default.homeDirectoryForCurrentUser.path : handoff.cwd
+        let instruction = Self.providerContinuationPrompt(
+            original: handoff.originalInstruction, messages: messages, sourceTurnID: handoff.source.turnId
+        )
+        persistCurrentMessages()
+        busy = true
+        if destination.provider == .gemini {
+            guard let cli = destination.cliPath ?? AgentCLIAuthenticator.locateCLI(for: .gemini),
+                  FileManager.default.isExecutableFile(atPath: cli) else {
+                failProviderHandoff(handoff, "A CLI oficial do Antigravity deixou de estar disponível.")
+                return
+            }
+            providerHandoff = nil
+            localDataRef?.setActiveAccount(id: destination.id)
+            selectedAccount = destination
+            self.loadModels()
+            selectedModel = destination.currentModel
+            activeTurnMetadataByThread.removeValue(forKey: thread)
+            executeCLITurn(id: thread, task: handoff.source.prompt, instruction: instruction, model: destination.currentModel,
+                           projectURL: URL(fileURLWithPath: cwd), cliPath: cli, skipAddingUserMessage: true,
+                           accountID: destination.id, forceReadOnly: true, providerContinuation: handoff.originalInstruction)
+            return
+        }
+        let prepare = { [weak self] in
+            guard let self, self.providerHandoff?.token == handoff.token else { return }
+            Task { @MainActor in
+                await self.resumeOnCodex(handoff, instruction: instruction, cwd: cwd)
+            }
+        }
+        if destination.profileDirectory == backendProfile && ready {
+            prepare()
+        } else {
+            connectProfile(destination.profileDirectory) { [weak self] ready in
+                if ready { prepare() }
+                else { self?.failProviderHandoff(handoff, "O perfil Codex selecionado não ficou disponível.") }
+            }
+        }
+    }
+
+    private func resumeOnCodex(_ handoff: ProviderHandoff, instruction: String, cwd: String) async {
+        let account = handoff.destination
+        let thread = handoff.source.threadId
+        func verifyHandoff() throws {
+            guard providerHandoff?.token == handoff.token, selected == thread, pendingApprovals.isEmpty,
+                  backendProfile == account.profileDirectory else {
+                throw RecoveryFailure.message("A conta, o chat ou as aprovações mudaram durante a troca.")
+            }
+        }
+        do {
+            try verifyHandoff()
+            let sessions = try await recoveryRPC("accountSession/list", [:])
+            try verifyHandoff()
+            guard let active = (sessions["sessions"] as? [JSON])?.first(where: { $0["isActive"] as? Bool == true }),
+                  let sessionID = active["sessionId"] as? String, sessionID == account.sessionID,
+                  let workspaceID = active["selectedWorkspaceAccountId"] as? String, workspaceID == account.workspaceID else {
+                throw RecoveryFailure.message("O motor não confirmou a conta Codex escolhida. Nenhum pedido foi enviado.")
+            }
+            let catalog = Self.parseModels(try await recoveryRPC("model/list", [:]))
+            try verifyHandoff()
+            guard catalog.contains(where: { $0.id == account.currentModel }) else {
+                throw RecoveryFailure.message("O modelo escolhido não está disponível na sessão Codex confirmada.")
+            }
+            let safety: JSON = ["cwd": cwd, "sandbox": "read-only", "approvalPolicy": "on-request"]
+            var resume = safety
+            resume["threadId"] = thread
+            let attempt = try await recoveryRPCEnvelope("thread/resume", resume)
+            try verifyHandoff()
+            let result: JSON
+            if let resumed = attempt["result"] as? JSON {
+                result = resumed
+            } else {
+                let message = (attempt["error"] as? JSON)?["message"] as? String ?? ""
+                guard Self.isMissingCodexThread(message) else {
+                    throw RecoveryFailure.message(message.isEmpty ? "O Codex não confirmou a retomada do chat." : message)
+                }
+                result = try await recoveryRPC("thread/start", safety)
+                try verifyHandoff()
+            }
+            guard let native = result["thread"] as? JSON, let id = native["id"] as? String else {
+                throw RecoveryFailure.message("O Codex não confirmou a conversa de destino.")
+            }
+            accountChoices = [AccountChoice(id: sessionID, label: active["email"] as? String ?? account.name,
+                                            active: true, workspaceID: workspaceID)]
+            localDataRef?.setActiveAccount(id: account.id)
+            selectedAccount = account
+            self.models = catalog
+            selectedModel = account.currentModel
+            if id != thread {
+                migrateThreadID(from: thread, to: id, preserveCLISession: true)
+                queuedFollowUpInstructionsByThread[id] = queuedFollowUpInstructionsByThread.removeValue(forKey: thread)
+            }
+            let turns = native["turns"] as? [JSON]
+            loadedHistories.insert(id)
+            knownLastTurns[id] = turns?.last?["id"] as? String
+            resumed = id
+            providerHandoff = nil
+            activeTurnMetadataByThread.removeValue(forKey: thread)
+            startTurn(id, handoff.source.prompt, instructionOverride: instruction, modelOverride: account.currentModel,
+                      cwdOverride: cwd, skipAddingUserMessage: true,
+                      continuation: TurnContinuation(mode: 0, effort: "default", originalInstruction: handoff.originalInstruction))
+        } catch {
+            failProviderHandoff(handoff, error.localizedDescription)
+        }
+    }
+
+    static func isMissingCodexThread(_ message: String) -> Bool {
+        let text = message.lowercased()
+        return text.contains("no rollout found") || text.contains("thread not found") || text.contains("no thread found")
     }
 
     func activateAccount(_ account: AIAccount, force: Bool = false) {
@@ -4698,21 +4982,20 @@ final class Workspace: ObservableObject {
             }
             let completedTurn = parameters["turn"] as? JSON
             let explicitModel = eventThreadId.map { explicitModelTurns.remove($0) != nil } ?? false
+            if let handoff = providerHandoff, handoff.destination.provider == .gemini,
+               eventThreadId == handoff.source.threadId, completedTurn?["id"] as? String == handoff.source.turnId {
+                if completedTurn?["status"] as? String == "interrupted" {
+                    finishCodexHandoffSource(handoff.source.threadId)
+                    resumeProviderHandoff(handoff)
+                    return
+                }
+                providerHandoff = nil
+            }
             if let handoff = modelHandoff, eventThreadId == handoff.checkpoint.threadID,
                completedTurn?["id"] as? String == handoff.sourceTurnID {
                 modelHandoff = nil
                 if completedTurn?["status"] as? String == "interrupted" {
-                    let thread = handoff.checkpoint.threadID
-                    if let id = activeTasks[thread]?.accountId {
-                        quotaStore.recordTokenUsage(accountID: id, modelID: activeTasks[thread]?.modelName ?? "auto",
-                                                    tokens: 0, incrementRequest: true)
-                    }
-                    activeTasks.removeValue(forKey: thread)
-                    recovery.finished(thread)
-                    resetActivityState()
-                    sentAttachments = []
-                    busy = false
-                    turnID = nil
+                    finishCodexHandoffSource(handoff.checkpoint.threadID)
                     resumeModelHandoff(handoff)
                     return
                 }
@@ -4816,8 +5099,20 @@ final class Workspace: ObservableObject {
         }
     }
 
+    private func finishCodexHandoffSource(_ thread: String) {
+        if let source = activeTasks.removeValue(forKey: thread), let id = source.accountId {
+            quotaStore.recordTokenUsage(accountID: id, modelID: source.modelName, tokens: 0, incrementRequest: true)
+        }
+        recovery.finished(thread)
+        resetActivityState()
+        sentAttachments = []
+        busy = false
+        turnID = nil
+    }
+
     private func disconnected() {
         modelHandoff = nil
+        providerHandoff = nil
         explicitModelTurns.removeAll()
         recovery.disconnected()
         ready = false

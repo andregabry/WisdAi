@@ -1496,6 +1496,8 @@ struct DesktopView: View {
                             ForEach(local.visibleAccounts) { acc in
                                 let snap = workspace.quotaStore.accountSnapshot(for: acc.id)
                                 let canRun = workspace.isAccountExecutableNow(acc)
+                                let providerSwitch = workspace.isProviderHandoffTarget(acc)
+                                let canHandoff = providerSwitch && workspace.canHandoffToAccount(acc)
                                 let accAvail = snap?.availability ?? ((acc.models.isEmpty || acc.hasAvailableModels) ? .unknown : .exhausted)
                                 let isSelected = (workspace.selectedAccount?.id == acc.id) || (workspace.selectedAccount == nil && acc.isActive)
                                 let statusBadge: (String?, Color) = {
@@ -1520,13 +1522,19 @@ struct DesktopView: View {
                                     icon: acc.provider.iconName,
                                     iconColor: !canRun ? WisdTheme.warning : (accAvail == .exhausted ? WisdTheme.danger : WisdTheme.iconAccent),
                                     title: acc.name,
-                                    subtitle: "\(acc.provider.displayName) · \(acc.connectionLabel)",
+                                    subtitle: canHandoff ? "\(acc.provider.displayName) · Retomar a tarefa neste chat"
+                                        : "\(acc.provider.displayName) · \(acc.connectionLabel)",
                                     selected: isSelected,
                                     badge: statusBadge.0,
                                     badgeColor: statusBadge.1,
                                     disabled: !workspace.canSelectAccount(acc) || !canRun
                                 ) {
-                                    workspace.activateAccount(acc)
+                                    if canHandoff {
+                                        workspace.switchActiveProvider(to: acc)
+                                        showModels = false
+                                    } else {
+                                        workspace.activateAccount(acc)
+                                    }
                                 }
                             }
                         }
