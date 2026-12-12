@@ -1490,17 +1490,16 @@ struct DesktopView: View {
             }
         ) {
             VStack(alignment: .leading, spacing: 0) {
+                if workspace.busy {
+                    activeTransferSection
+                    Rectangle().fill(WisdTheme.divider(colorScheme)).frame(height: 1)
+                }
                 WisdPopoverSection("Conta Conectada") {
                     ScrollView {
                         VStack(spacing: 4) {
-                            let accounts = local.visibleAccounts
-                            let handoffTargets = Set(accounts.filter(workspace.canHandoffToAccount).map(\.id))
-                            let orderedAccounts = accounts.filter { handoffTargets.contains($0.id) }
-                                + accounts.filter { !handoffTargets.contains($0.id) }
-                            ForEach(orderedAccounts) { acc in
+                            ForEach(local.visibleAccounts) { acc in
                                 let snap = workspace.quotaStore.accountSnapshot(for: acc.id)
                                 let canRun = workspace.isAccountExecutableNow(acc)
-                                let canHandoff = handoffTargets.contains(acc.id)
                                 let accAvail = snap?.availability ?? ((acc.models.isEmpty || acc.hasAvailableModels) ? .unknown : .exhausted)
                                 let isSelected = (workspace.selectedAccount?.id == acc.id) || (workspace.selectedAccount == nil && acc.isActive)
                                 let statusBadge: (String?, Color) = {
@@ -1525,19 +1524,14 @@ struct DesktopView: View {
                                     icon: acc.provider.iconName,
                                     iconColor: !canRun ? WisdTheme.warning : (accAvail == .exhausted ? WisdTheme.danger : WisdTheme.iconAccent),
                                     title: acc.name,
-                                    subtitle: canHandoff ? "\(acc.provider.displayName) · Retomar a tarefa neste chat"
+                                    subtitle: workspace.busy && workspace.canSelectAccount(acc) ? "Abrir outro chat e manter a tarefa ativa"
                                         : "\(acc.provider.displayName) · \(acc.connectionLabel)",
                                     selected: isSelected,
                                     badge: statusBadge.0,
                                     badgeColor: statusBadge.1,
                                     disabled: !workspace.canSelectAccount(acc) || !canRun
                                 ) {
-                                    if canHandoff {
-                                        workspace.switchActiveProvider(to: acc)
-                                        showModels = false
-                                    } else {
-                                        workspace.activateAccount(acc)
-                                    }
+                                    workspace.activateAccount(acc)
                                 }
                             }
                         }
@@ -1546,9 +1540,8 @@ struct DesktopView: View {
                     .frame(maxHeight: 150)
                 }
 
-                Rectangle()
-                    .fill(WisdTheme.divider(colorScheme))
-                    .frame(height: 1)
+                if !workspace.busy {
+                    Rectangle().fill(WisdTheme.divider(colorScheme)).frame(height: 1)
 
                 WisdPopoverSection("Modelos da Conta") {
                     ScrollView {
@@ -1582,11 +1575,6 @@ struct DesktopView: View {
                                 let displaySub = displayTitle != modelName ? modelName : nil
 
                                 Button {
-                                    if workspace.busy {
-                                        workspace.switchActiveModel(to: modelName, availability: modelAvail)
-                                        showModels = false
-                                        return
-                                    }
                                     workspace.selectedModel = modelName
                                     if var acc = currentAcc {
                                         let filteredCatalog = acc.models.filter { acc.provider.ownsModel($0) }
@@ -1637,16 +1625,67 @@ struct DesktopView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(!workspace.canSelectModel(modelName, availability: modelAvail))
-                                .help(workspace.busy ? "Interromper o turno atual e continuar a tarefa neste chat com \(displayTitle)" : displayTitle)
+                                .help(displayTitle)
                             }
                         }
                         .padding(.horizontal, 10)
                     }
                     .frame(maxHeight: 200)
                 }
+                }
             }
         }
         .presentationBackground(.clear)
+    }
+
+    private struct TransferChoice: Identifiable {
+        var id: String { account.id.uuidString + "/" + model }
+        let account: AIAccount
+        let model: String
+        let sameCodexAccount: Bool
+    }
+
+    private var activeTransferSection: some View {
+        let groups = local.visibleAccounts.map { account -> [TransferChoice] in
+            let sameCodexAccount = account.provider == .openai && workspace.selectedAccount?.id == account.id
+            let eligible = sameCodexAccount ? account.models.filter { model in
+                workspace.canSelectModel(model, availability: workspace.quotaStore.availability(accountID: account.id, modelID: model, account: account))
+            } : workspace.handoffModels(for: account)
+            let ordered = eligible.filter { $0 == account.currentModel } + eligible.filter { $0 != account.currentModel }
+            return ordered.map { TransferChoice(account: account, model: $0, sameCodexAccount: sameCodexAccount) }
+        }
+        let choices = groups.compactMap(\.first) + groups.flatMap { $0.dropFirst() }
+        return WisdPopoverSection("Retomar esta tarefa") {
+            if choices.isEmpty {
+                Text("Nenhum destino disponível para este turno.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DesktopStyle.muted)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
+            } else {
+                ScrollView {
+                    VStack(spacing: 4) {
+                        ForEach(choices) { choice in
+                            WisdSelectableRow(icon: choice.account.provider.iconName,
+                                              title: AIProvider.modelDisplayName(for: choice.model),
+                                              subtitle: choice.account.name) {
+                                if choice.sameCodexAccount {
+                                    workspace.switchActiveModel(to: choice.model, availability: workspace.quotaStore.availability(
+                                        accountID: choice.account.id, modelID: choice.model, account: choice.account
+                                    ))
+                                } else {
+                                    workspace.switchActiveProvider(to: choice.account, model: choice.model)
+                                }
+                                showModels = false
+                            }
+                            .accessibilityLabel("Retomar com \(AIProvider.modelDisplayName(for: choice.model)) na conta \(choice.account.name)")
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                }
+                .frame(maxHeight: 224)
+            }
+        }
     }
 
     private func modelRow(_ name: String, id: String) -> some View {

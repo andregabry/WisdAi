@@ -181,9 +181,17 @@ final class DesktopLocalData: ObservableObject {
     var visibleAccounts: [AIAccount] {
         let official = aiAccounts.filter { $0.provider == .openai && $0.sessionID != nil }
         return aiAccounts.filter { candidate in
-            guard candidate.provider == .openai, candidate.sessionID == nil else { return true }
+            guard candidate.provider == .openai else { return true }
             let email = candidate.emailOrIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
-            return email.isEmpty || !official.contains {
+            guard !email.isEmpty else { return true }
+            if candidate.sessionID != nil {
+                guard candidate.profileDirectory == nil, !candidate.isActive, let workspace = candidate.workspaceID else { return true }
+                return !official.contains {
+                    $0.profileDirectory != nil && $0.workspaceID == workspace
+                        && $0.emailOrIdentity.caseInsensitiveCompare(email) == .orderedSame
+                }
+            }
+            return !official.contains {
                 $0.emailOrIdentity.caseInsensitiveCompare(email) == .orderedSame
             }
         }

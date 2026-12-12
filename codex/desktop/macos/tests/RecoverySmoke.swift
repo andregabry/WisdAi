@@ -30,9 +30,9 @@ final class RecoveryFixture {
         try git.run(); git.waitUntilExit(); precondition(git.terminationStatus == 0)
         try "completed-once\n".write(to: root.appendingPathComponent("project/done.txt"), atomically: true, encoding: .utf8)
     }
-    func prepare(accepted: Bool = true, ephemeral: Bool = false) throws {
+    func prepare(accepted: Bool = true, ephemeral: Bool = false, mode: Int = 1) throws {
         try workspace.recovery.begin(threadID: "thread", task: "ORIGINAL TASK MUST NOT BE REPLAYED", inputs: [["type": "text", "text": "ORIGINAL TASK MUST NOT BE REPLAYED"]],
-                                     mode: 1, effort: "high", cwd: root.appendingPathComponent("project").path, ephemeral: ephemeral, model: "model-one", baselineTurnID: "original", baselineKnown: true)
+                                     mode: mode, effort: "high", cwd: root.appendingPathComponent("project").path, ephemeral: ephemeral, model: "model-one", baselineTurnID: "original", baselineKnown: true)
         if accepted { workspace.recovery.accepted("thread", turnID: "original") }
     }
     func respond(_ method: String, _ params: JSON, _ completion: (JSON) -> Void) {
@@ -72,8 +72,8 @@ final class RecoveryFixture {
         }
         throw RecoveryFailure.message("Recovery fixture timed out")
     }
-    func prepareModelHandoff() throws {
-        try prepare()
+    func prepareModelHandoff(mode: Int = 1) throws {
+        try prepare(mode: mode)
         let account = AIAccount(name: "Codex", provider: .openai)
         workspace.selectedAccount = account
         workspace.models = [ModelChoice(id: "model-two", name: "Model Two", efforts: ["high"], defaultEffort: "high", isDefault: false)]
@@ -105,6 +105,18 @@ struct RecoverySmoke {
         precondition(ProviderLimit.classify(["message": "insufficient permissions"]) == nil)
         precondition(ProviderLimit.classify(["codexErrorInfo": "usageLimitExceeded"]) == .account)
         precondition(ProviderLimit.classify(["data": ["codexErrorInfo": "rateLimitExceeded"]]) == .model)
+        do {
+            let f = try RecoveryFixture(); defer { f.clean() }; try f.prepareModelHandoff()
+            let gemini = AIAccount(name: "Gemini", provider: .gemini, models: ["gemini-4-hydrogen-low", "gemini-4-hydrogen-high"])
+            var otherCodex = AIAccount(name: "Outro Codex", provider: .openai, models: ["gpt-6-astra", "gpt-5.6-luna"])
+            otherCodex.sessionID = "b"
+            otherCodex.workspaceID = "workspace-b"
+            otherCodex.profileDirectory = UUID().uuidString
+            precondition(f.workspace.handoffModels(for: gemini).isEmpty)
+            precondition(f.workspace.handoffModels(for: otherCodex) == otherCodex.models)
+            try f.prepareModelHandoff(mode: 0)
+            precondition(f.workspace.handoffModels(for: gemini) == gemini.models)
+        }
         do {
             let transcript = [
                 Message(author: "Você", text: "Descreva o projeto Safira"),
