@@ -663,8 +663,8 @@ final class Workspace: ObservableObject {
     }
 
     private func eligibleAccounts(_ accounts: [AIAccount], selected: AIAccount?) -> [AIAccount] {
-        if let selected, selected.provider == .apinex { return accounts.filter { $0.id == selected.id } }
-        return accounts.filter { $0.provider != .apinex }
+        if let selected, selected.provider.usesHostedTextChat { return accounts.filter { $0.id == selected.id } }
+        return accounts.filter { !$0.provider.usesHostedTextChat }
     }
 
     @Published var selectedModel: String = UserDefaults.standard.string(forKey: "wisdcode.model") ?? "auto" {
@@ -867,8 +867,8 @@ final class Workspace: ObservableObject {
     }
 
     func shutdownGracefully() {
-        activeAPInexRequest?.task.cancel()
-        activeAPInexRequest = nil
+        activeHostedChatRequest?.task.cancel()
+        activeHostedChatRequest = nil
         if let cliProc = activeCLIProcess, cliProc.isRunning {
             cliProc.terminate()
         }
@@ -890,7 +890,7 @@ final class Workspace: ObservableObject {
     private var sentAttachments: [Attachment] = []
     private var process: Process?
     private var activeCLIProcess: Process?
-    private var activeAPInexRequest: (threadID: String, task: Task<Void, Never>)?
+    private var activeHostedChatRequest: (threadID: String, task: Task<Void, Never>)?
     private var input: FileHandle?
     private var counter = 0
     private var pending: [Int: (JSON) -> Void] = [:]
@@ -2303,7 +2303,7 @@ final class Workspace: ObservableObject {
         case .claude:
             return verifiedClaudeCLI != nil && account.id == localDataRef?.aiAccounts.first(where: { $0.provider == .claude })?.id
         case .nvidia:
-            return false
+            return !account.models.isEmpty
         case .apinex:
             return !account.models.isEmpty && AccountKeychain.hasProfileKey(accountID: account.id)
         case .gemini:
@@ -2374,7 +2374,7 @@ final class Workspace: ObservableObject {
 
     private func hasCLIHistory(in threadID: String, messages: [Message]) -> Bool {
         conversations.first(where: { $0.id == threadID })?.agyConversationId != nil ||
-            messages.contains { $0.author == "Você" && ["cliRequest", "apinexRequest"].contains($0.subKind ?? "") }
+            messages.contains { $0.author == "Você" && ["cliRequest", "apinexRequest", "nvidiaRequest"].contains($0.subKind ?? "") }
     }
 
     static func priorMessagesForContinuation(_ messages: [Message], task: String, requestAlreadyInHistory: Bool) -> [Message] {
@@ -2504,7 +2504,7 @@ final class Workspace: ObservableObject {
         let provider = currentAccount?.provider ?? .openai
 
         // Para provedores CLI (Gemini/Claude), executeCLITurn injeta automaticamente ctx.priorTextMessages (pois agyConversationId foi limpo).
-        if provider == .gemini || provider == .claude {
+        if provider == .gemini || provider == .claude || provider.usesHostedTextChat {
             dispatchTurnOnRoute(
                 existingThreadId: threadId,
                 task: trimmed,
@@ -2756,8 +2756,8 @@ final class Workspace: ObservableObject {
                         persistCurrentMessages()
                     }
                 }
-            } else if currentAccount?.provider == .apinex {
-                let msg = "Nenhum modelo APINex elegível. Confira a chave e escolha um modelo no seletor."
+            } else if let provider = currentAccount?.provider, provider.usesHostedTextChat {
+                let msg = "Nenhum modelo \(provider.displayName) elegível. Confira a chave e escolha um modelo no seletor."
                 error = msg
                 return .unavailable(reason: msg)
             } else if local.aiAccounts.contains(where: { isAccountExecutableNow($0) }) {
@@ -2779,8 +2779,8 @@ final class Workspace: ObservableObject {
         }
 
         let targetThreadId = selected ?? UUID().uuidString
-        let isAPInex = currentAccount?.provider == .apinex
-        let permissionsMode = (forceReadOnly || isAPInex) ? 0 : mode
+        let isHostedChat = currentAccount?.provider.usesHostedTextChat == true
+        let permissionsMode = (forceReadOnly || isHostedChat) ? 0 : mode
         let sandbox = ["read-only", "workspace-write", "danger-full-access"][min(max(permissionsMode, 0), 2)]
         let approvalPol = permissionsMode == 2 ? "never" : "on-request"
         let effectiveCwd = resolvedProjectContext.absoluteDirectoryPath ?? (associatedPath.isEmpty ? FileManager.default.homeDirectoryForCurrentUser.path : associatedPath)
@@ -2809,8 +2809,8 @@ final class Workspace: ObservableObject {
             conversationHistoryCount: messages.count
         )
 
-        if activeAPInexRequest != nil {
-            return .unavailable(reason: "Aguarde a resposta da APINex ou cancele o pedido atual.")
+        if activeHostedChatRequest != nil {
+            return .unavailable(reason: "Aguarde a resposta do provedor de chat ou cancele o pedido atual.")
         }
 
         // Durante tarefa ativa: ou enfileira instrução complementar sem derrubar a atual, ou aplica intervenção
@@ -2848,7 +2848,7 @@ final class Workspace: ObservableObject {
         if forceReadOnly {
             fullInstruction = "[MODO CONSULTA SOMENTE LEITURA: Apenas leia/analise informações; NÃO edite, crie, remova nem modifique arquivos no workspace.]\n\n\(fullInstruction)"
         }
-        if !isAPInex && resolvedProjectContext.hasValidWorkspaceDirectory {
+        if !isHostedChat && resolvedProjectContext.hasValidWorkspaceDirectory {
             let rp = resolvedProjectContext
             let gitSummary = rp.isGitRepository
                 ? "Git: \(rp.gitRepositoryName ?? rp.projectName ?? "repo") · branch=\(rp.gitBranch ?? "?") · tree=\(rp.gitWorkingTreeStatus ?? "?")"
@@ -2933,8 +2933,8 @@ final class Workspace: ObservableObject {
                 }
             }
         }
-        if let account, account.provider == .apinex {
-            executeAPInexTurn(threadID: existingThreadId ?? UUID().uuidString, task: task, account: account,
+        if let account, account.provider.usesHostedTextChat {
+            executeHostedChatTurn(threadID: existingThreadId ?? UUID().uuidString, task: task, account: account,
                               model: model, skipAddingUserMessage: skipAddingUserMessage)
             return
         }
@@ -3232,8 +3232,8 @@ final class Workspace: ObservableObject {
     }
 
     func sendIntervention(_ newInstruction: String) {
-        guard activeAPInexRequest == nil else {
-            error = "Aguarde a resposta da APINex ou cancele o pedido atual."
+        guard activeHostedChatRequest == nil else {
+            error = "Aguarde a resposta do provedor de chat ou cancele o pedido atual."
             return
         }
         let task = newInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3345,9 +3345,9 @@ final class Workspace: ObservableObject {
                 detail: "Interrompida pelo utilizador"
             )
         }
-        if let remote = activeAPInexRequest, let tid, remote.threadID == tid {
+        if let remote = activeHostedChatRequest, let tid, remote.threadID == tid {
             remote.task.cancel()
-            activeAPInexRequest = nil
+            activeHostedChatRequest = nil
             activeTasks.removeValue(forKey: tid)
             turnID = nil
             busy = false
@@ -4088,49 +4088,54 @@ final class Workspace: ObservableObject {
         return (raw, nil)
     }
 
-    private func executeAPInexTurn(threadID: String, task: String, account: AIAccount, model: String,
+    private func executeHostedChatTurn(threadID: String, task: String, account: AIAccount, model: String,
                                    skipAddingUserMessage: Bool) {
-        guard activeAPInexRequest == nil else { return }
+        guard activeHostedChatRequest == nil else { return }
+        let provider = account.provider
+        let requestKind = provider == .nvidia ? "nvidiaRequest" : "apinexRequest"
+        let status = "Aguardando \(provider.displayName)…"
         guard attachments.isEmpty else {
-            error = "A conta APINex aceita mensagens de texto neste chat. Remova os anexos para enviar."
+            error = "O chat \(provider.displayName) aceita mensagens de texto. Remova os anexos para enviar."
             return
         }
         let prior = Self.priorMessagesForContinuation(messages, task: task, requestAlreadyInHistory: skipAddingUserMessage)
         let history = prior.suffix(24).map {
-            APInexClient.ChatMessage(role: $0.author == "Você" ? "user" : "assistant",
+            ProviderTextChatClient.ChatMessage(role: $0.author == "Você" ? "user" : "assistant",
                                      content: String($0.text.prefix(6000)))
         }
-        let chat = history + [APInexClient.ChatMessage(role: "user", content: task)]
+        let chat = history + [ProviderTextChatClient.ChatMessage(role: "user", content: task)]
         selected = threadID
         resumed = threadID
         ensureConversationRegistered(id: threadID, title: task, cwd: project?.path ?? "")
         if !skipAddingUserMessage {
-            messages.append(Message(author: "Você", text: task, subKind: "apinexRequest"))
+            messages.append(Message(author: "Você", text: task, subKind: requestKind))
         } else if let last = messages.lastIndex(where: { $0.author == "Você" }) {
-            messages[last].subKind = "apinexRequest"
+            messages[last].subKind = requestKind
         }
         prompt = ""
         persistCurrentMessages()
 
         let shouldPersist = !temporaryChat
         let requestID = UUID().uuidString
-        let maxTokens = APInexClient.outputLimits.contains(apinexMaxTokens) ? apinexMaxTokens : 4096
-        let routeDetail = "APINex · \(model) · até \(maxTokens) tokens de saída"
+        let maxTokens = provider == .apinex && ProviderTextChatClient.outputLimits.contains(apinexMaxTokens) ? apinexMaxTokens : 4096
+        let routeDetail = "\(provider.displayName) · \(model) · até \(maxTokens) tokens de saída"
         turnID = requestID
         busy = true
         error = nil
         taskStartedAt = Date()
         activeTasks[threadID] = ActiveThreadTask(threadId: threadID, turnId: requestID, prompt: task,
                                                  status: "executando", accountId: account.id, accountName: account.name,
-                                                 modelName: model, startedAt: Date(), progressNote: "Aguardando APINex…", steps: [])
-        recordActivity(threadId: threadID, note: "Aguardando APINex…", detail: model, kind: .thinking)
+                                                 modelName: model, startedAt: Date(), progressNote: status, steps: [])
+        recordActivity(threadId: threadID, note: status, detail: model, kind: .thinking)
         let request = Task { @MainActor [weak self] in
             guard let self else { return }
             let message: Message
             do {
-                let key = try await Task.detached { try AccountKeychain.read(accountID: account.id) }.value
+                let key = try await Task.detached {
+                    try provider == .nvidia ? AccountKeychain.nvidiaAPIKey(accountID: account.id) : AccountKeychain.read(accountID: account.id)
+                }.value
                 try Task.checkCancellation()
-                let result = try await APInexClient.complete(model: model, messages: chat, key: key, maxTokens: maxTokens)
+                let result = try await ProviderTextChatClient.complete(provider: provider, model: model, messages: chat, key: key, maxTokens: maxTokens)
                 let detail = result.reportedModel.map { "\(routeDetail) · Modelo informado pela API: \($0)" } ?? routeDetail
                 message = Message(author: "WisdAI", text: result.text, detail: detail, turnId: requestID)
             } catch {
@@ -4138,7 +4143,7 @@ final class Workspace: ObservableObject {
                 message = Message(author: "Sistema", text: error.localizedDescription, detail: routeDetail, turnId: requestID)
             }
             guard !Task.isCancelled, self.activeTasks[threadID]?.turnId == requestID else { return }
-            self.activeAPInexRequest = nil
+            self.activeHostedChatRequest = nil
             self.activeTasks.removeValue(forKey: threadID)
             if self.selected == threadID {
                 self.messages.append(message)
@@ -4152,7 +4157,7 @@ final class Workspace: ObservableObject {
                 ChatStorage.shared.saveMessages(stored, for: threadID)
             }
         }
-        activeAPInexRequest = (threadID, request)
+        activeHostedChatRequest = (threadID, request)
     }
 
     func executeCLITurn(

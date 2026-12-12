@@ -132,13 +132,12 @@ enum AccountKeychain {
         } catch CatalogError.keychain(let status) where status == errSecItemNotFound {
             // Previous versions stored the NVIDIA key in the account's password entry.
         }
+        if let key = readProviderKey(provider: .nvidia) { return key }
+        if let key = try NVIDIASecretFile.read() { return key }
         do {
             let legacy = try readLegacyAccountSecret(accountID: accountID).trimmingCharacters(in: .whitespacesAndNewlines)
             if legacy.hasPrefix("nvapi-") { return legacy }
-        } catch CatalogError.keychain(let status) where status == errSecItemNotFound {
-            // The provider-level key can also be configured in Settings.
-        }
-        if let key = readProviderKey(provider: .nvidia) { return key }
+        } catch CatalogError.keychain(let status) where status == errSecItemNotFound { }
         throw NVIDIAConnectionCheck.Failure.missingKey
     }
 
@@ -147,6 +146,54 @@ enum AccountKeychain {
         let status = SecItemDelete([kSecClass as String: kSecClassGenericPassword,
                                    kSecAttrService as String: service, kSecAttrAccount as String: account] as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw CatalogError.keychain(status) }
+    }
+}
+
+enum NVIDIASecretFile {
+    private static let path = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".config/nvidia/agent.env").path
+
+    enum Failure: LocalizedError {
+        case access, format
+        var errorDescription: String? {
+            switch self {
+            case .access: return "O arquivo NVIDIA agent.env deve pertencer ao usuário atual, ser regular e ter acesso restrito ao proprietário."
+            case .format: return "O arquivo NVIDIA agent.env deve conter uma única entrada NVIDIA_API_KEY válida."
+            }
+        }
+    }
+
+    static func read() throws -> String? {
+        let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return nil }
+            throw Failure.access
+        }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? file.close() }
+        var attributes = stat()
+        guard fstat(descriptor, &attributes) == 0,
+              attributes.st_mode & S_IFMT == S_IFREG,
+              attributes.st_uid == geteuid(), attributes.st_mode & 0o077 == 0,
+              attributes.st_size <= 16_384 else { throw Failure.access }
+        let data = try file.read(upToCount: 16_385) ?? Data()
+        guard data.count <= 16_384, let value = String(data: data, encoding: .utf8) else { throw Failure.format }
+        return try parse(value)
+    }
+
+    static func parse(_ value: String) throws -> String {
+        let matches = value.split(whereSeparator: \.isNewline).compactMap { line -> String? in
+            let pieces = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard pieces.count == 2,
+                  pieces[0].trimmingCharacters(in: .whitespaces) == "NVIDIA_API_KEY" else { return nil }
+            return pieces[1].trimmingCharacters(in: .whitespaces)
+        }
+        guard matches.count == 1, var key = matches.first else { throw Failure.format }
+        if key.count >= 2, let first = key.first, (first == "'" || first == "\u{22}"), key.last == first {
+            key = String(key.dropFirst().dropLast())
+        }
+        guard let key = try? NVIDIAConnectionCheck.validatedKey(key) else { throw Failure.format }
+        return key
     }
 }
 
@@ -278,7 +325,7 @@ final class ProviderCatalogClient: NSObject, URLSessionTaskDelegate, @unchecked 
     }
 }
 
-enum APInexClient {
+enum ProviderTextChatClient {
     static let outputLimits = [64, 128, 512, 1024, 4096]
 
     struct Completion {
@@ -347,7 +394,7 @@ enum APInexClient {
         return try? JSONDecoder().decode(FreeQuota.self, from: data)
     }
 
-    static func complete(model: String, messages: [ChatMessage], key: String, maxTokens: Int) async throws -> Completion {
+    static func complete(provider: AIProvider, model: String, messages: [ChatMessage], key: String, maxTokens: Int) async throws -> Completion {
         struct Request: Encodable {
             let model: String
             let messages: [ChatMessage]
@@ -363,8 +410,11 @@ enum APInexClient {
             let model: String?
         }
 
-        let token = try validateKey(key)
-        var request = URLRequest(url: URL(string: "https://api.apinex.bond/v1/chat/completions")!)
+        guard provider.usesHostedTextChat else { throw CatalogError.unsupported }
+        let nvidia = provider == .nvidia
+        let token = try nvidia ? NVIDIAConnectionCheck.validatedKey(key) : validateKey(key)
+        let host = nvidia ? "integrate.api.nvidia.com" : "api.apinex.bond"
+        var request = URLRequest(url: URL(string: "https://\(host)/v1/chat/completions")!)
         request.httpMethod = "POST"
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -374,14 +424,20 @@ enum APInexClient {
         defer { session.invalidateAndCancel() }
         let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if status == 402 && model.hasPrefix("free/") {
+        if provider == .apinex && status == 402 && model.hasPrefix("free/") {
             let quota = await readFreeQuota(key: token, session: session)
             throw Failure.freeRequestRejected(code: diagnosticsCode(in: data), quota: quota)
         }
-        guard (200..<300).contains(status) else { throw Failure.status(status) }
+        guard (200..<300).contains(status) else {
+            if nvidia { throw NVIDIAConnectionCheck.Failure.http(status) }
+            throw Failure.status(status)
+        }
         guard let result = try? JSONDecoder().decode(Response.self, from: data),
               let content = result.choices.first?.message.content,
-              !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw Failure.noText }
+              !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            if nvidia { throw NVIDIAConnectionCheck.Failure.emptyCompletion }
+            throw Failure.noText
+        }
         let reportedModel = result.model.flatMap {
             $0.range(of: "^[a-zA-Z0-9_./:@-]{1,160}$", options: .regularExpression) != nil ? $0 : nil
         }
@@ -409,14 +465,14 @@ enum NVIDIAConnectionCheck {
 
         var errorDescription: String? {
             switch self {
-            case .missingKey: return "Informe uma chave de API NVIDIA NIM para testar a geração."
+            case .missingKey: return "Salve a chave de API no perfil NVIDIA do WisdAI ou configure o arquivo local agent.env."
             case .invalidKey: return "Informe uma chave de API NVIDIA que comece com nvapi-."
             case .http(401): return "A NVIDIA recusou a chave de API (HTTP 401)."
             case .http(403): return "A chave da NVIDIA não tem acesso a este modelo (HTTP 403)."
             case .http(402): return "A conta NVIDIA não tem créditos disponíveis (HTTP 402)."
-            case .http(404): return "O modelo de teste está indisponível neste endpoint (HTTP 404)."
+            case .http(404): return "O modelo está indisponível para esta conta ou endpoint (HTTP 404)."
             case .http(429): return "A NVIDIA informou um limite de uso (HTTP 429)."
-            case .http(let status): return "A NVIDIA retornou HTTP \(status) no teste de geração."
+            case .http(let status): return "A NVIDIA retornou HTTP \(status) na geração."
             case .emptyCompletion: return "A NVIDIA aceitou o pedido, mas não retornou texto de resposta."
             }
         }
@@ -425,44 +481,13 @@ enum NVIDIAConnectionCheck {
     static func validatedKey(_ key: String) throws -> String {
         let token = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard token.hasPrefix("nvapi-") && token.count > 6,
-              token.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { throw Failure.invalidKey }
+              token.range(of: "^nvapi-[a-zA-Z0-9_-]+$", options: .regularExpression) != nil else { throw Failure.invalidKey }
         return token
     }
 
     static func verify(model: Model, key: String) async throws {
-        let token = try validatedKey(key)
-        var request = URLRequest(url: URL(string: "https://integrate.api.nvidia.com/v1/chat/completions")!)
-        request.httpMethod = "POST"
-        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 30
-        request.httpBody = try JSONSerialization.data(withJSONObject: [
-            "model": model.rawValue,
-            "messages": [["role": "user", "content": "Reply with just the word OK."]],
-            "max_tokens": model.tokenLimit,
-            "temperature": 0,
-            "stream": false
-        ])
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpCookieStorage = nil
-        configuration.urlCredentialStorage = nil
-        configuration.urlCache = nil
-        let session = URLSession(configuration: configuration, delegate: ProviderCatalogClient(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        let (data, response) = try await session.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(status) else { throw Failure.http(status) }
-        struct Completion: Decodable {
-            struct Choice: Decodable {
-                struct Message: Decodable { let content: String? }
-                let message: Message
-            }
-            let choices: [Choice]
-        }
-        guard let completion = try? JSONDecoder().decode(Completion.self, from: data),
-              completion.choices.contains(where: {
-                  !($0.message.content?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-              }) else { throw Failure.emptyCompletion }
+        _ = try await ProviderTextChatClient.complete(provider: .nvidia, model: model.rawValue,
+            messages: [.init(role: "user", content: "Reply with just the word OK.")], key: key, maxTokens: model.tokenLimit)
     }
 }
 

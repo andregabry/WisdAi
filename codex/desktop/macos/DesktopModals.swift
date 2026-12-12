@@ -562,7 +562,7 @@ struct AddAccountModalView: View {
                                 notice = nil
                             }
                     } else if provider == .nvidia {
-                        Text("Use uma chave de API NVIDIA NIM para a conta. O catálogo público também pode ser consultado sem chave.")
+                        Text("O chat envia texto à NVIDIA NIM. Salve a chave neste perfil ou use o arquivo local ~/.config/nvidia/agent.env.")
                             .font(.system(size: 12))
                             .foregroundStyle(WisdTheme.muted(scheme))
                         SecureField("Chave de API NVIDIA NIM", text: $password)
@@ -739,7 +739,7 @@ struct AddAccountModalView: View {
         connecting = true
         isError = false
         authSuccess = false
-        notice = "Lendo a chave NVIDIA salva no Chaves do macOS…"
+        notice = "Lendo a credencial local da NVIDIA…"
         Task { @MainActor in
             defer { connecting = false }
             do {
@@ -785,7 +785,7 @@ struct AddAccountModalView: View {
             do {
                 let key = try await Task.detached {
                     let stored = enteredKey.isEmpty ? try AccountKeychain.read(accountID: id) : enteredKey
-                    return try APInexClient.validateKey(stored)
+                    return try ProviderTextChatClient.validateKey(stored)
                 }.value
                 catalog = try await ProviderCatalogClient().models(provider: .apinex, key: key)
                 notice = "\(catalog.count) modelos retornados pela APINex."
@@ -834,7 +834,7 @@ struct AddAccountModalView: View {
             if provider == .nvidia && !enteredKey.isEmpty {
                 try AccountKeychain.saveNVIDIAKey(enteredKey, accountID: accountID)
             } else if provider == .apinex && !enteredKey.isEmpty {
-                try AccountKeychain.save(APInexClient.validateKey(enteredKey), accountID: accountID)
+                try AccountKeychain.save(ProviderTextChatClient.validateKey(enteredKey), accountID: accountID)
             } else if provider != .claude && provider != .nvidia && provider != .apinex && !password.isEmpty {
                 try AccountKeychain.saveAccountPassword(password, accountID: accountID)
             }
@@ -845,7 +845,7 @@ struct AddAccountModalView: View {
                 : name.trimmingCharacters(in: .whitespacesAndNewlines)
             account.emailOrIdentity = emailOrIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
             account.apiKeyOrToken = nil
-            account.cliPath = provider == .apinex ? nil : AgentCLIAuthenticator.locateCLI(for: provider)
+            account.cliPath = provider.usesHostedTextChat ? nil : AgentCLIAuthenticator.locateCLI(for: provider)
             account.cliInstalled = account.cliPath != nil
             let previousModel = account.currentModel
             if provider != .nvidia || !catalog.isEmpty {

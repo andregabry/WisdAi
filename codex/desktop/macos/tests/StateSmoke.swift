@@ -75,7 +75,7 @@ struct StateSmoke {
         var nvidia = AIAccount(name: "Catálogo", provider: .nvidia, models: ["nvidia/nemotron"])
         nvidia.modelsUpdatedAt = Date()
         nvidia.catalogSource = "Catálogo NVIDIA NIM"
-        precondition(!nvidia.supportsExecution && nvidia.connectionLabel == "Catálogo carregado")
+        precondition(nvidia.supportsExecution && nvidia.connectionLabel == "API de chat · 1 modelos")
         do { _ = try ProviderCatalogClient.endpoint(for: .claude); preconditionFailure("Unsupported endpoint allowed") }
         catch CatalogError.unsupported { }
         let credentialID = UUID()
@@ -112,6 +112,22 @@ struct StateSmoke {
                                                isBlocked: { _, _ in true }) == nil)
         let gatewayCatalogURL = try ProviderCatalogClient.endpoint(for: .apinex)
         precondition(gatewayCatalogURL.absoluteString == "https://api.apinex.bond/v1/models")
+
+        let mistralNIM = "mistralai/mistral-large-4-1t-a52b"
+        let embeddingNIM = "nvidia/embed-qa-4"
+        var nim = AIAccount(name: "NVIDIA test", provider: .nvidia, models: [embeddingNIM, mistralNIM])
+        precondition(automatic.selectBestRoute(preferredAccount: nim, preferredModel: "auto", allAccounts: [nim])?.model == mistralNIM)
+        nim.preferredModel = "google/gemma-3-4b-it"
+        precondition(automatic.selectBestRoute(preferredAccount: nim, preferredModel: "auto", allAccounts: [nim])?.model == mistralNIM)
+        precondition(automatic.selectBestRoute(preferredAccount: nim, preferredModel: "bad-model", allAccounts: [nim]) == nil)
+        let dotenvKey = try NVIDIASecretFile.parse("NVIDIA_API_KEY='nvapi-fixture-only'\nNVIDIA_GATEWAY_API_KEY=ignored")
+        precondition(dotenvKey == "nvapi-fixture-only")
+        for invalid in ["NVIDIA_API_KEY='<YOUR_API_KEY>'", "NVIDIA_API_KEY=nvapi-key$(ignored)", "NVIDIA_API_KEY=nvapi-one\nNVIDIA_API_KEY=nvapi-two"] {
+            do {
+                _ = try NVIDIASecretFile.parse(invalid)
+                preconditionFailure("An invalid NVIDIA secret file was accepted")
+            } catch NVIDIASecretFile.Failure.format { }
+        }
 
         // In-memory quota store & pre-flight smart routing checks
         let quotaStore = UsageQuotaStore()

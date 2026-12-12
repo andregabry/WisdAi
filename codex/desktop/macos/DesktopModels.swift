@@ -128,6 +128,8 @@ public enum AIProvider: String, CaseIterable, Identifiable, Codable {
 
     public var id: String { rawValue }
 
+    var usesHostedTextChat: Bool { self == .apinex || self == .nvidia }
+
     public var displayName: String {
         switch self {
         case .openai: return "OpenAI"
@@ -173,7 +175,7 @@ public enum AIProvider: String, CaseIterable, Identifiable, Codable {
         case .claude: return ["sonnet", "haiku", "opus"]
         case .gemini: return ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-pro"]
         case .deepseek: return ["deepseek-chat", "deepseek-reasoner"]
-        case .nvidia: return ["meta/llama-3.3-70b-instruct", "mistralai/mistral-large-2-instruct"]
+        case .nvidia: return ["mistralai/mistral-large-4-1t-a52b", "google/gemma-3-4b-it", "meta/llama-3.3-70b-instruct"]
         case .apinex: return []
         case .grok: return ["grok-3", "grok-2"]
         case .kimi: return ["kimi-k1.5", "moonshot-v1-128k"]
@@ -182,6 +184,8 @@ public enum AIProvider: String, CaseIterable, Identifiable, Codable {
 
     public static func modelDisplayName(for modelId: String) -> String {
         switch modelId {
+        case "mistralai/mistral-large-4-1t-a52b": return "Mistral Large 4"
+        case "google/gemma-3-4b-it": return "Gemma 3 4B"
         case "gpt-6-astra": return "GPT-6-Astra"
         case "gpt-5.6-sol": return "GPT-5.6-Sol"
         case "gpt-5.6-terra": return "GPT-5.6-Terra"
@@ -219,9 +223,7 @@ public enum AIProvider: String, CaseIterable, Identifiable, Codable {
             return lower.contains("claude") || ["sonnet", "haiku", "opus"].contains(lower)
         case .deepseek:
             return lower.contains("deepseek")
-        case .apinex: return true
-        case .nvidia:
-            return lower.contains("/") || lower.contains("llama") || lower.contains("mistral") || lower.contains("nim")
+        case .apinex, .nvidia: return true
         case .grok:
             return lower.contains("grok")
         case .kimi:
@@ -303,12 +305,12 @@ public struct AIAccount: Identifiable, Codable, Equatable {
         if provider == .openai {
             return sessionID != nil
         }
-        return provider != .nvidia && (cliInstalled || cliPath != nil || modelsUpdatedAt != nil)
+        if provider.usesHostedTextChat { return !models.isEmpty }
+        return cliInstalled || cliPath != nil || modelsUpdatedAt != nil
     }
     public var connectionLabel: String {
         if provider == .openai { return sessionID != nil ? "Sessão oficial conectada" : "Cadastro sem sessão oficial" }
-        if provider == .apinex { return models.isEmpty ? "Aguardando catálogo" : "API de chat · \(models.count) modelos" }
-        if provider == .nvidia { return catalogSource == "Catálogo NVIDIA NIM" ? "Catálogo carregado" : "Catálogo disponível para consulta" }
+        if provider.usesHostedTextChat { return models.isEmpty ? "Aguardando catálogo" : "API de chat · \(models.count) modelos" }
         if provider == .gemini && (cliInstalled || cliPath != nil) { return "CLI Antigravity conectado" }
         if cliInstalled || cliPath != nil { return "CLI \(provider.displayName) conectado" }
         if modelsUpdatedAt != nil { return "Conta ativa · modelos carregados" }
@@ -1062,9 +1064,7 @@ public final class UsageQuotaStore: ObservableObject {
             return lower.contains("grok")
         case .kimi:
             return lower.contains("kimi") || lower.contains("moonshot")
-        case .apinex: return false
-        case .nvidia:
-            return lower.contains("/") || lower.contains("llama") || lower.contains("mistral") || lower.contains("nim")
+        case .apinex, .nvidia: return false
         }
     }
 
@@ -1104,14 +1104,20 @@ public final class UsageQuotaStore: ObservableObject {
                     return (pref, favorite, nil)
                 }
                 let catalog = pref.models.isEmpty ? pref.provider.defaultModels : pref.models
-                let eligible = pref.provider == .apinex ? catalog.filter { $0.hasPrefix("free/") } : catalog
+                let eligible: [String]
+                switch pref.provider {
+                case .apinex: eligible = catalog.filter { $0.hasPrefix("free/") }
+                case .nvidia: eligible = pref.provider.defaultModels.filter { catalog.contains($0) }
+                default: eligible = catalog
+                }
                 let ranked = eligible.compactMap { model in score(account: pref, model: model).map { (model, $0) } }
                 if let best = ranked.max(by: { $0.1 < $1.1 }) {
                     return (pref, best.0, nil)
                 }
-                if pref.provider == .apinex { return nil }
+                if pref.provider.usesHostedTextChat { return nil }
             }
             let compatiblePreferred = Self.isModelCompatible(preferredModel, with: pref)
+            if pref.provider == .nvidia && !compatiblePreferred { return nil }
             let fallbackPrefModel = Self.isModelCompatible(pref.currentModel, with: pref)
                 ? pref.currentModel
                 : (pref.models.first ?? pref.provider.defaultModels.first ?? "auto")
@@ -1125,6 +1131,8 @@ public final class UsageQuotaStore: ObservableObject {
                     : nil
                 return (pref, normalizedModel, reason)
             }
+
+            if pref.provider == .nvidia { return nil }
 
             // 2. Rota preferida está esgotada em memória: procura outro modelo livre na MESMA conta (se a conta inteira não estiver bloqueada)
             let accExhausted = accountSnapshots[pref.id]?.isExhausted == true

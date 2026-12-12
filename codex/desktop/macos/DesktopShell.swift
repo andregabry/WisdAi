@@ -1526,7 +1526,7 @@ struct DesktopView: View {
                                     }
                                 }()
 
-                                let opensAccountSettings = acc.provider == .nvidia || (acc.provider == .claude && !canRun)
+                                let opensAccountSettings = (acc.provider == .nvidia || acc.provider == .claude) && !canRun
                                 if opensAccountSettings {
                                     WisdSelectableRow(
                                         icon: acc.provider.iconName,
@@ -1582,9 +1582,16 @@ struct DesktopView: View {
                                 return workspace.models.map(\.id)
                             }()
 
+                            if let currentAcc, currentAcc.provider == .nvidia {
+                                WisdSelectableRow(icon: "gearshape", title: "Configurar chave e atualizar catálogo NVIDIA") {
+                                    showModels = false
+                                    accountToConfigure = currentAcc
+                                    showAddAccountModal = true
+                                }
+                            }
                             if currentAcc?.provider == .apinex {
                                 Picker("Limite de resposta APINex", selection: $workspace.apinexMaxTokens) {
-                                    ForEach(APInexClient.outputLimits, id: \.self) { limit in
+                                    ForEach(ProviderTextChatClient.outputLimits, id: \.self) { limit in
                                         Text("\(limit) tokens").tag(limit)
                                     }
                                 }
