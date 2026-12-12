@@ -1504,7 +1504,9 @@ struct DesktopView: View {
                                 let isSelected = (workspace.selectedAccount?.id == acc.id) || (workspace.selectedAccount == nil && acc.isActive)
                                 let statusBadge: (String?, Color) = {
                                     if !canRun {
-                                        return (acc.provider == .openai ? "Sem sessão" : "CLI ausente", WisdTheme.warning)
+                                        let needsLogin = acc.provider == .openai ||
+                                            (acc.provider == .claude && AgentCLIAuthenticator.locateCLI(for: .claude) != nil)
+                                        return (needsLogin ? "Sem sessão" : "CLI ausente", WisdTheme.warning)
                                     }
                                     switch accAvail {
                                     case .exhausted:
@@ -1525,7 +1527,8 @@ struct DesktopView: View {
                                     iconColor: !canRun ? WisdTheme.warning : (accAvail == .exhausted ? WisdTheme.danger : WisdTheme.iconAccent),
                                     title: acc.name,
                                     subtitle: workspace.busy && workspace.canSelectAccount(acc) ? "Abrir outro chat e manter a tarefa ativa"
-                                        : "\(acc.provider.displayName) · \(acc.connectionLabel)",
+                                        : (acc.provider == .claude && !canRun ? "Claude Code · Login oficial necessário"
+                                           : "\(acc.provider.displayName) · \(acc.connectionLabel)"),
                                     selected: isSelected,
                                     badge: statusBadge.0,
                                     badgeColor: statusBadge.1,

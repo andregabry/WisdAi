@@ -523,6 +523,11 @@ struct AddAccountModalView: View {
                             .wisdFieldSurface()
                     }
 
+                    if provider == .claude {
+                        Text("Conclua o login oficial no Terminal com ~/.local/bin/claude auth login --claudeai e depois verifique a sessão.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(WisdTheme.muted(scheme))
+                    } else {
                     VStack(alignment: .leading, spacing: 5) {
                         Text("Usuário ou E-mail da Conta")
                             .font(.system(size: 11.5, weight: .medium))
@@ -538,6 +543,7 @@ struct AddAccountModalView: View {
                         SecureField("Digite a senha da sua conta de agente", text: $password)
                             .wisdFieldSurface()
                     }
+                    }
 
                     Button {
                         authenticateReal()
@@ -548,7 +554,7 @@ struct AddAccountModalView: View {
                                 Text("Autenticando conta no CLI…")
                             } else {
                                 Image(systemName: authSuccess ? "checkmark.seal.fill" : "lock.shield")
-                                Text(authSuccess ? "Conta Autenticada de Verdade" : "Autenticar Conta no Agente CLI")
+                                Text(provider == .claude ? "Verificar sessão oficial" : (authSuccess ? "Conta Autenticada de Verdade" : "Autenticar Conta no Agente CLI"))
                             }
                         }
                         .font(.system(size: 13, weight: .semibold))
@@ -558,7 +564,7 @@ struct AddAccountModalView: View {
                         .foregroundStyle(Color.white)
                     }
                     .buttonStyle(.plain)
-                    .disabled(connecting || emailOrIdentity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(connecting || (provider != .claude && emailOrIdentity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
 
                     if let notice {
                         Text(notice)
@@ -605,8 +611,9 @@ struct AddAccountModalView: View {
                 accountID = account.id
                 catalog = account.models
                 catalogChecked = !account.models.isEmpty
-                authSuccess = !account.models.isEmpty
-                if account.provider != .openai, let pass = AccountKeychain.readAccountPassword(accountID: account.id) {
+                authSuccess = account.provider != .claude && !account.models.isEmpty
+                if account.provider != .openai, account.provider != .claude,
+                   let pass = AccountKeychain.readAccountPassword(accountID: account.id) {
                     password = pass
                 }
             } else {
@@ -661,7 +668,7 @@ struct AddAccountModalView: View {
 
     private func save() {
         do {
-            if !password.isEmpty {
+            if provider != .claude && !password.isEmpty {
                 try AccountKeychain.saveAccountPassword(password, accountID: accountID)
             }
             var account = existingAccount ?? AIAccount(name: name, provider: provider, cliInstalled: false)
@@ -678,10 +685,6 @@ struct AddAccountModalView: View {
             account.modelsUpdatedAt = Date()
             account.catalogSource = "Conta de Agente CLI (\(account.emailOrIdentity))"
 
-            if provider == .claude, account.profileDirectory == nil {
-                account.profileDirectory = FileManager.default.homeDirectoryForCurrentUser
-                    .appendingPathComponent("Library/Application Support/WisdAI/Accounts/\(accountID.uuidString)/claude").path
-            }
             onAdd(account)
         } catch {
             isError = true

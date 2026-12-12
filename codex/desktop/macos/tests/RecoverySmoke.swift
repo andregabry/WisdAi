@@ -106,6 +106,23 @@ struct RecoverySmoke {
         precondition(ProviderLimit.classify(["codexErrorInfo": "usageLimitExceeded"]) == .account)
         precondition(ProviderLimit.classify(["data": ["codexErrorInfo": "rateLimitExceeded"]]) == .model)
         do {
+            let f = try RecoveryFixture()
+            defer { f.clean() }
+            try f.prepareModelHandoff()
+            let events = [
+                #"{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_test"}}}"#,
+                #"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Primeiro item"}}}"#,
+                #"{"type":"assistant","message":{"id":"msg_test","content":[{"type":"text","text":"Primeiro item concluído."}]}}"#,
+                #"{"type":"result","subtype":"success","is_error":false,"result":"Primeiro item concluído."}"#
+            ]
+            for event in events { f.workspace.handleCLILine(event, threadId: "thread", turnId: "original") }
+            precondition(f.workspace.messages.filter { $0.text.contains("Primeiro item") }.map(\.text) == ["Primeiro item concluído."])
+            precondition(Workspace.claudeWasInterrupted(exitStatus: 2, signal: true, completed: false))
+            precondition(Workspace.claudeWasInterrupted(exitStatus: 130, signal: false, completed: false))
+            precondition(!Workspace.claudeWasInterrupted(exitStatus: 130, signal: false, completed: true))
+            precondition(!Workspace.claudeWasInterrupted(exitStatus: 1, signal: false, completed: false))
+        }
+        do {
             let f = try RecoveryFixture(); defer { f.clean() }; try f.prepareModelHandoff()
             let gemini = AIAccount(name: "Gemini", provider: .gemini, models: ["gemini-4-hydrogen-low", "gemini-4-hydrogen-high"])
             var otherCodex = AIAccount(name: "Outro Codex", provider: .openai, models: ["gpt-6-astra", "gpt-5.6-luna"])

@@ -166,7 +166,7 @@ public enum AIProvider: String, CaseIterable, Identifiable, Codable {
     public var defaultModels: [String] {
         switch self {
         case .openai: return ["gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]
-        case .claude: return ["claude-3-7-sonnet", "claude-3-5-sonnet", "claude-3-5-haiku", "claude-3-opus"]
+        case .claude: return ["sonnet", "haiku", "opus"]
         case .gemini: return ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-pro"]
         case .deepseek: return ["deepseek-chat", "deepseek-reasoner"]
         case .nvidia: return ["meta/llama-3.3-70b-instruct", "mistralai/mistral-large-2-instruct"]
@@ -207,11 +207,11 @@ public enum AIProvider: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .openai:
             let foreign = ["claude", "gemini", "deepseek", "grok", "kimi", "moonshot", "meta/", "mistral", "gpt-oss"]
-            return !foreign.contains(where: { lower.contains($0) })
+            return !["sonnet", "haiku", "opus"].contains(lower) && !foreign.contains(where: { lower.contains($0) })
         case .gemini:
             return lower.contains("gemini")
         case .claude:
-            return lower.contains("claude")
+            return lower.contains("claude") || ["sonnet", "haiku", "opus"].contains(lower)
         case .deepseek:
             return lower.contains("deepseek")
         case .nvidia:

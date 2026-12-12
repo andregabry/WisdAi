@@ -607,17 +607,22 @@ final class Workspace: ObservableObject {
         let effort: String
         var originalInstruction: String? = nil
     }
-    private struct AntigravityTurn {
+    private struct CLITurnContext {
         let id: String
         let cwd: String
         let instruction: String
         let mode: Int
     }
-    private var activeAntigravityTurn: AntigravityTurn?
+    private var activeCLITurnContext: CLITurnContext?
+    @Published private var verifiedClaudeCLI: String?
+    private var lastClaudeAuthProbe = Date.distantPast
+    private var claudeAuthChecking = false
+    private var claudeResultSucceeded = false
+    private var claudeMessageID = ""
     private var antigravityFinishReason: String?
-    private var antigravityContinuationTurnID: String?
-    private var antigravityText: (key: String, turn: String, text: String)?
-    private var antigravityTextFlush: Task<Void, Never>?
+    private var cliContinuationTurnID: String?
+    private var cliText: (key: String, turn: String, text: String)?
+    private var cliTextFlush: Task<Void, Never>?
     private var explicitModelTurns = Set<String>()
     private var queuedFollowUpInstructionsByThread: [String: [(task: String, source: MessageInputSource, specialistProvider: AIProvider?, readOnly: Bool)]] = [:]
     @Published var selected: String?
@@ -1322,13 +1327,32 @@ final class Workspace: ObservableObject {
 
         guard let local = localDataRef else { return }
         let now = Date()
+        if !claudeAuthChecking, let account = local.aiAccounts.first(where: { $0.provider == .claude }),
+           force || now.timeIntervalSince(lastClaudeAuthProbe) >= 25 {
+            lastClaudeAuthProbe = now
+            claudeAuthChecking = true
+            let cli = AgentCLIAuthenticator.locateCLI(for: .claude)
+            if let cli, await AgentCLIAuthenticator.hasClaudeSubscriptionSession(at: cli) {
+                verifiedClaudeCLI = cli
+                if account.models != AIProvider.claude.defaultModels {
+                    local.syncModels(accountID: account.id, models: AIProvider.claude.defaultModels, source: "Claude Code CLI")
+                }
+                if selectedAccount?.id == account.id {
+                    selectedAccount = local.aiAccounts.first { $0.id == account.id }
+                    loadModels()
+                }
+            } else {
+                verifiedClaudeCLI = nil
+            }
+            claudeAuthChecking = false
+        }
 
         // Sondagem de headers HTTP somente-leitura para contas com chave de API salva no Keychain
         let accountsSnapshot = local.aiAccounts
         for acc in accountsSnapshot {
             let interval = now.timeIntervalSince(lastAPIHeaderProbe[acc.id] ?? .distantPast)
             guard force || interval >= 25 else { continue }
-            guard acc.provider != .gemini else { continue }
+            guard acc.provider != .gemini && acc.provider != .claude else { continue }
             guard acc.provider != .openai || acc.sessionID == nil else { continue }
 
             let key = (try? AccountKeychain.read(accountID: acc.id, allowInteraction: false))
@@ -1928,25 +1952,25 @@ final class Workspace: ObservableObject {
         }
     }
 
-    private func appendAntigravityText(_ text: String, key: String, turn: String) {
-        if antigravityText?.key != key {
-            flushAntigravityText()
-            antigravityText = (key, turn, text)
-            antigravityTextFlush = Task { @MainActor [weak self] in
+    private func appendCLIText(_ text: String, key: String, turn: String) {
+        if cliText?.key != key {
+            flushCLIText()
+            cliText = (key, turn, text)
+            cliTextFlush = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 120_000_000)
                 guard !Task.isCancelled else { return }
-                self?.flushAntigravityText()
+                self?.flushCLIText()
             }
         } else {
-            antigravityText?.text += text
+            cliText?.text += text
         }
     }
 
-    private func flushAntigravityText() {
-        antigravityTextFlush?.cancel()
-        antigravityTextFlush = nil
-        guard let batch = antigravityText else { return }
-        antigravityText = nil
+    private func flushCLIText() {
+        cliTextFlush?.cancel()
+        cliTextFlush = nil
+        guard let batch = cliText else { return }
+        cliText = nil
         appendDelta(batch.key, batch.text, author: "WisdAI", kind: .text, turnId: batch.turn)
     }
 
@@ -2255,7 +2279,9 @@ final class Workspace: ObservableObject {
         switch account.provider {
         case .openai:
             return account.sessionID != nil
-        case .gemini, .claude:
+        case .claude:
+            return verifiedClaudeCLI != nil && account.id == localDataRef?.aiAccounts.first(where: { $0.provider == .claude })?.id
+        case .gemini:
             if ProcessInfo.processInfo.processName.contains("Smoke") { return account.supportsExecution }
             let cli = account.cliPath ?? AgentCLIAuthenticator.locateCLI(for: account.provider)
             return cli.map { FileManager.default.isExecutableFile(atPath: $0) } ?? false
@@ -2906,7 +2932,12 @@ final class Workspace: ObservableObject {
             busy = false
             return
         } else if isClaude {
-            let claudeCLI = account?.cliPath ?? AgentCLIAuthenticator.locateCLI(for: .claude)
+            guard let account, isAccountExecutableNow(account) else {
+                error = "Conclua o login oficial do Claude Code para executar nesta conta."
+                busy = false
+                return
+            }
+            let claudeCLI = verifiedClaudeCLI
             if let cli = claudeCLI, FileManager.default.isExecutableFile(atPath: cli) {
                 let id = existingThreadId ?? UUID().uuidString
                 selected = id
@@ -2918,20 +2949,13 @@ final class Workspace: ObservableObject {
                     projectURL: project,
                     cliPath: cli,
                     skipAddingUserMessage: skipAddingUserMessage,
-                    accountID: account?.id,
+                    accountID: account.id,
                     retryDepth: retryDepth,
                     forceReadOnly: forceReadOnly
                 )
                 return
             }
-            if let accID = account?.id {
-                quotaStore.markAccountLimited(accountID: accID, models: account?.models ?? AIProvider.claude.defaultModels, until: Date().addingTimeInterval(3600), reason: "CLI claude não instalada neste Mac")
-            }
-            let threadForFallback = existingThreadId ?? selected ?? UUID().uuidString
-            if autoFallbackToNextAccount(forTask: task, onThread: threadForFallback, failedModel: model, limitKind: .account, until: Date().addingTimeInterval(3600), reason: "CLI Claude (claude) indisponível neste Mac", skipAddingUserMessage: true, retryDepth: retryDepth + 1) {
-                return
-            }
-            error = "CLI Claude (claude) não está instalada neste Mac e nenhuma outra conta com tokens disponíveis foi encontrada."
+            error = "A CLI oficial do Claude Code deixou de estar disponível."
             busy = false
             return
         } else if let provider = account?.provider, provider != .openai {
@@ -3606,19 +3630,40 @@ final class Workspace: ObservableObject {
         if trimmed.hasPrefix("{"),
            let data = trimmed.data(using: .utf8),
            let json = (try? JSONSerialization.jsonObject(with: data)) as? JSON,
-           json["event"] == nil,
+           json["event"] as? String == nil,
            let claudeType = json["type"] as? String {
             switch claudeType {
             case "system":
+                guard json["subtype"] as? String == "init" else { return }
+                if cliContinuationTurnID == turnId, selected == threadId {
+                    cliContinuationTurnID = nil
+                    messages.append(Message(author: "Sistema", text: "Tarefa retomada com \(json["model"] as? String ?? activeCLITurnModel) (Claude Code) neste chat."))
+                    persistCurrentMessages()
+                }
                 publishExecutionEvent(threadId: threadId, turnId: turnId, kind: .agentConnected, title: "Claude Code CLI conectado")
                 recordActivity(threadId: threadId, note: "Claude Code conectado ao workspace…", detail: project?.lastPathComponent, kind: .thinking)
+            case "stream_event":
+                guard json["parent_tool_use_id"] as? String == nil, let event = json["event"] as? JSON else { return }
+                if event["type"] as? String == "message_start", let message = event["message"] as? JSON {
+                    claudeMessageID = message["id"] as? String ?? ""
+                } else if event["type"] as? String == "content_block_delta",
+                          let index = event["index"] as? Int, let delta = event["delta"] as? JSON,
+                          delta["type"] as? String == "text_delta", let text = delta["text"] as? String, !text.isEmpty {
+                    appendCLIText(text, key: "\(turnId)-claude-\(claudeMessageID)-\(index)", turn: turnId)
+                    if currentActivityNote != "Escrevendo resposta…" {
+                        recordActivity(threadId: threadId, note: "Escrevendo resposta…", kind: .response)
+                    }
+                }
             case "assistant":
+                guard json["parent_tool_use_id"] as? String == nil else { return }
+                flushCLIText()
                 if let msgObj = json["message"] as? JSON,
                    let blocks = msgObj["content"] as? [JSON] {
                     for (idx, block) in blocks.enumerated() {
                         let bType = block["type"] as? String ?? ""
                         if bType == "text", let txt = block["text"] as? String, !txt.isEmpty {
-                            appendDelta("\(turnId)-claude-\(idx)", txt, author: "WisdAI", kind: .text, turnId: turnId)
+                            let messageID = msgObj["id"] as? String ?? claudeMessageID
+                            apply("\(turnId)-claude-\(messageID)-\(idx)", Message(author: "WisdAI", text: txt, turnId: turnId))
                             recordActivity(threadId: threadId, note: "Escrevendo resposta…", kind: .response)
                         } else if bType == "tool_use" {
                             let tName = block["name"] as? String ?? "tool"
@@ -3631,7 +3676,12 @@ final class Workspace: ObservableObject {
                     persistCurrentMessages()
                 }
             case "result":
+                flushCLIText()
                 let isErr = json["is_error"] as? Bool == true
+                claudeResultSucceeded = !isErr && json["subtype"] as? String == "success"
+                if isErr, let errors = json["errors"] as? [String], !errors.isEmpty {
+                    cliExecutionError = errors.joined(separator: "\n")
+                }
                 if let resText = json["result"] as? String, !resText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     if isErr {
                         self.cliExecutionError = resText
@@ -3662,8 +3712,8 @@ final class Workspace: ObservableObject {
                         ChatStorage.shared.upsertConversation(self.conversations[idx])
                     }
                 }
-                if antigravityContinuationTurnID == turnId, selected == threadId {
-                    antigravityContinuationTurnID = nil
+                if cliContinuationTurnID == turnId, selected == threadId {
+                    cliContinuationTurnID = nil
                     messages.append(Message(author: "Sistema", text: "Tarefa retomada com \(activeCLITurnModel) (Antigravity) neste chat."))
                     persistCurrentMessages()
                 }
@@ -3682,7 +3732,7 @@ final class Workspace: ObservableObject {
                 let stepType = update["step_type"] as? String ?? ""
                 let state = update["state"] as? String ?? ""
                 let duration = update["duration_seconds"] as? Double
-                if stepType != "agent_response" { flushAntigravityText() }
+                if stepType != "agent_response" { flushCLIText() }
 
                 if stepType == "thinking" || stepType == "thought" || stepType == "reasoning" {
                     let thoughtText = (update["thinking_delta"] as? String)
@@ -3803,12 +3853,12 @@ final class Workspace: ObservableObject {
                     }
 
                     if !delta.isEmpty {
-                        appendAntigravityText(delta, key: respKey, turn: turnId)
+                        appendCLIText(delta, key: respKey, turn: turnId)
                         if currentActivityNote != "Escrevendo resposta…" {
                             recordActivity(threadId: threadId, note: "Escrevendo resposta…", kind: .response)
                         }
                         if state == "DONE" {
-                            flushAntigravityText()
+                            flushCLIText()
                             persistCurrentMessages()
                         }
                     } else if thoughtDelta.isEmpty {
@@ -3840,7 +3890,7 @@ final class Workspace: ObservableObject {
                 recordCLILimitIfMatched(errText, threadId: threadId)
 
             case "result":
-                flushAntigravityText()
+                flushCLIText()
                 let res = json["result"] as? JSON
                 let status = (res?["status"] as? String ?? "").uppercased()
                 antigravityFinishReason = res?["finished_reason"] as? String
@@ -4037,7 +4087,9 @@ final class Workspace: ObservableObject {
         self.cliDetectedLimit = nil
         self.cliExecutionError = nil
         self.antigravityFinishReason = nil
-        self.antigravityContinuationTurnID = providerContinuation == nil ? nil : turnId
+        self.cliContinuationTurnID = providerContinuation == nil ? nil : turnId
+        self.claudeResultSucceeded = false
+        self.claudeMessageID = ""
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: cliPath)
@@ -4068,7 +4120,8 @@ final class Workspace: ObservableObject {
             if isAgy {
                 args.append(contentsOf: ["--mode", "plan", "--sandbox"])
             } else if isClaudeCLI {
-                args.append(contentsOf: ["--permission-mode", "plan"])
+                args.append(contentsOf: ["--restricted", "--no-chrome", "--strict-mcp-config",
+                                         "--permission-mode", "plan", "--tools", "Read,Glob,Grep"])
             }
         } else if effectiveMode == 1 {
             if isAgy {
@@ -4087,7 +4140,7 @@ final class Workspace: ObservableObject {
         if !attachedPaths.isEmpty {
             effectiveInstruction += "\n\n[Arquivos anexados: \(attachedPaths.joined(separator: ", "))]"
         }
-        activeAntigravityTurn = isAgy ? AntigravityTurn(
+        activeCLITurnContext = isAgy || isClaudeCLI ? CLITurnContext(
             id: turnId, cwd: projectURL?.path ?? FileManager.default.homeDirectoryForCurrentUser.path,
             instruction: providerContinuation ?? effectiveInstruction, mode: effectiveMode
         ) : nil
@@ -4105,7 +4158,9 @@ final class Workspace: ObservableObject {
                 args.append(contentsOf: ["--conversation", existingAgyId])
             }
         } else if isClaudeCLI {
-            args.append(contentsOf: ["--output-format", "stream-json", "--verbose"])
+            proc.environment = AgentCLIAuthenticator.claudeEnvironment()
+            args.append(contentsOf: ["--setting-sources", "", "--output-format", "stream-json",
+                                     "--verbose", "--include-partial-messages"])
             if reasoningLevel != .medio {
                 effectiveInstruction = "[Esforço de raciocínio: \(reasoningLevel.title) (\(reasoningLevel.effortValue))]\n" + effectiveInstruction
             }
@@ -4188,13 +4243,16 @@ final class Workspace: ObservableObject {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     guard self.turnID == turnId || self.activeTasks[id]?.turnId == turnId else { return }
-                    self.flushAntigravityText()
+                    self.flushCLIText()
                     if self.activeCLIProcess === proc { self.activeCLIProcess = nil }
-                    self.activeAntigravityTurn = nil
+                    self.activeCLITurnContext = nil
                     self.activeTasks.removeValue(forKey: id)
                     self.resetActivityState()
                     if let handoff = self.providerHandoff, handoff.source.turnId == turnId {
-                        if self.antigravityFinishReason == "interrupted" {
+                        let interrupted = isAgy ? self.antigravityFinishReason == "interrupted"
+                            : Self.claudeWasInterrupted(exitStatus: exitStatus, signal: proc.terminationReason == .uncaughtSignal,
+                                                        completed: self.claudeResultSucceeded)
+                        if interrupted {
                             self.turnID = nil
                             self.cliExecutionError = nil
                             self.cliDetectedLimit = nil
@@ -4202,6 +4260,9 @@ final class Workspace: ObservableObject {
                             return
                         }
                         self.providerHandoff = nil
+                        if exitStatus != 0 {
+                            self.error = "O motor de origem fechou sem confirmar a interrupção. O histórico foi preservado."
+                        }
                     }
 
                     if let detected = self.cliDetectedLimit, (exitStatus != 0 || self.automaticFallback) {
@@ -4274,7 +4335,7 @@ final class Workspace: ObservableObject {
                     guard let self else { return }
                     guard self.turnID == turnId || self.activeTasks[id]?.turnId == turnId else { return }
                     if self.activeCLIProcess === proc { self.activeCLIProcess = nil }
-                    self.activeAntigravityTurn = nil
+                    self.activeCLITurnContext = nil
                     if self.providerHandoff?.source.turnId == turnId { self.providerHandoff = nil }
                     self.activeTasks.removeValue(forKey: id)
                     self.resetActivityState()
@@ -4499,7 +4560,7 @@ final class Workspace: ObservableObject {
     private func handoffMode(to account: AIAccount) -> Int? {
         guard busy, !handoffPending, !accountBusy,
               !scheduledBusy, !recovery.isRecovering, !temporaryChat, pendingApprovals.isEmpty,
-              [.openai, .gemini].contains(account.provider), isAccountExecutableNow(account),
+              [.openai, .gemini, .claude].contains(account.provider), isAccountExecutableNow(account),
               let current = selectedAccount, let id = selected, let source = activeTasks[id],
               source.accountId == current.id, let sourceTurn = source.turnId else { return nil }
         let changesCodexRoute = account.provider == .openai &&
@@ -4510,10 +4571,10 @@ final class Workspace: ObservableObject {
         case .openai:
             guard current.id != account.id, let checkpoint = activeModelHandoffCheckpoint else { return nil }
             sourceMode = checkpoint.mode
-        case .gemini:
+        case .gemini, .claude:
             guard ready, activeCLIProcess?.isRunning == true,
-                  let cli = activeAntigravityTurn, cli.id == sourceTurn,
-                  account.provider != .gemini || account.id == current.id else { return nil }
+                  let cli = activeCLITurnContext, cli.id == sourceTurn,
+                  account.provider != current.provider || account.id == current.id else { return nil }
             sourceMode = cli.mode
         default:
             return nil
@@ -4549,7 +4610,7 @@ final class Workspace: ObservableObject {
                                       mode: transferMode, sourceProvider: provider, cwd: checkpoint.cwd,
                                       originalInstruction: original)
         } else {
-            guard let cli = activeAntigravityTurn else { return }
+            guard let cli = activeCLITurnContext else { return }
             handoff = ProviderHandoff(source: source, destination: destination, model: model,
                                       mode: transferMode, sourceProvider: provider, cwd: cli.cwd,
                                       originalInstruction: cli.instruction)
@@ -4626,10 +4687,12 @@ final class Workspace: ObservableObject {
         )
         persistCurrentMessages()
         busy = true
-        if destination.provider == .gemini {
-            guard let cli = destination.cliPath ?? AgentCLIAuthenticator.locateCLI(for: .gemini),
+        if destination.provider != .openai {
+            let path = destination.provider == .claude ? verifiedClaudeCLI
+                : destination.cliPath ?? AgentCLIAuthenticator.locateCLI(for: .gemini)
+            guard let cli = path,
                   FileManager.default.isExecutableFile(atPath: cli) else {
-                failProviderHandoff(handoff, "A CLI oficial do Antigravity deixou de estar disponível.")
+                failProviderHandoff(handoff, "A CLI oficial de \(destination.provider.displayName) deixou de estar disponível.")
                 return
             }
             providerHandoff = nil
@@ -4743,6 +4806,10 @@ final class Workspace: ObservableObject {
     static func isMissingCodexThread(_ message: String) -> Bool {
         let text = message.lowercased()
         return text.contains("no rollout found") || text.contains("thread not found") || text.contains("no thread found")
+    }
+
+    static func claudeWasInterrupted(exitStatus: Int32, signal: Bool, completed: Bool) -> Bool {
+        !completed && (signal ? exitStatus == SIGINT : exitStatus == 128 + SIGINT)
     }
 
     func activateAccount(_ account: AIAccount, force: Bool = false) {

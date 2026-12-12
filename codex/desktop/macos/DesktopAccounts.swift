@@ -275,6 +275,39 @@ public enum AgentAuthError: LocalizedError {
 }
 
 public enum AgentCLIAuthenticator {
+    static func claudeEnvironment() -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        for key in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+                    "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_PROFILE",
+                    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+                    "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CONFIG_DIR"] {
+            env.removeValue(forKey: key)
+        }
+        return env
+    }
+
+    static func hasClaudeSubscriptionSession(at path: String) async -> Bool {
+        await Task.detached {
+            let process = Process()
+            let pipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: path)
+            process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+            process.environment = claudeEnvironment()
+            process.arguments = ["--setting-sources", "", "auth", "status", "--json"]
+            process.standardOutput = pipe
+            process.standardError = FileHandle.nullDevice
+            process.standardInput = FileHandle.nullDevice
+            do { try process.run() } catch { return false }
+            let output = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0,
+                  let status = (try? JSONSerialization.jsonObject(with: output)) as? [String: Any] else { return false }
+            let method = (status["authMethod"] as? String)?.lowercased()
+            return status["loggedIn"] as? Bool == true && status["apiProvider"] as? String == "firstParty"
+                && ["claude.ai", "claudeai"].contains(method ?? "")
+        }.value
+    }
+
     /// Localiza o caminho real do executável da CLI no sistema
     public static func locateCLI(for provider: AIProvider) -> String? {
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -299,6 +332,13 @@ public enum AgentCLIAuthenticator {
         password: String,
         accountID: UUID
     ) async throws -> AgentAuthResult {
+        if provider == .claude {
+            guard let cli = locateCLI(for: .claude) else { throw AgentAuthError.cliNotFound("Claude Code") }
+            guard await hasClaudeSubscriptionSession(at: cli) else {
+                throw AgentAuthError.cliExecutionFailed("Conclua o login oficial com ~/.local/bin/claude auth login --claudeai.")
+            }
+            return AgentAuthResult(models: AIProvider.claude.defaultModels, cliPath: cli, sessionLabel: "Sessão oficial do Claude Code confirmada")
+        }
         let trimmedUser = user.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedPass = password.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -316,8 +356,6 @@ public enum AgentCLIAuthenticator {
             return try await authenticateOpenAI(user: trimmedUser, password: trimmedPass, cliPath: cliPath, accountID: accountID)
         case .gemini:
             return try await authenticateGemini(user: trimmedUser, password: trimmedPass, cliPath: cliPath, accountID: accountID)
-        case .claude:
-            return try await authenticateClaude(user: trimmedUser, password: trimmedPass, cliPath: cliPath, accountID: accountID)
         default:
             return try await authenticateGenericProvider(provider: provider, user: trimmedUser, password: trimmedPass, cliPath: cliPath)
         }
@@ -360,25 +398,6 @@ public enum AgentCLIAuthenticator {
             }
         }
         throw AgentAuthError.cliNotFound("agy (Antigravity CLI)")
-    }
-
-    private static func authenticateClaude(user: String, password: String, cliPath: String?, accountID: UUID) async throws -> AgentAuthResult {
-        let url = URL(string: "https://api.anthropic.com/v1/models")!
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue(password, forHTTPHeaderField: "x-api-key")
-        request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            throw AgentAuthError.invalidCredentials("HTTP \(code) - Credenciais Claude recusadas pelo servidor")
-        }
-        struct ClaudeModel: Decodable { let id: String }
-        struct ClaudeResp: Decodable { let data: [ClaudeModel] }
-        if let decoded = try? JSONDecoder().decode(ClaudeResp.self, from: data), !decoded.data.isEmpty {
-            return AgentAuthResult(models: decoded.data.map(\.id), cliPath: cliPath, sessionLabel: "Claude CLI autenticado (\(user))")
-        }
-        return AgentAuthResult(models: AIProvider.claude.defaultModels, cliPath: cliPath, sessionLabel: "Claude CLI autenticado (\(user))")
     }
 
     private static func authenticateGenericProvider(provider: AIProvider, user: String, password: String, cliPath: String?) async throws -> AgentAuthResult {
