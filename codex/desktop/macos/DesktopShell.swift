@@ -1582,6 +1582,14 @@ struct DesktopView: View {
                                 return workspace.models.map(\.id)
                             }()
 
+                            if currentAcc?.provider == .apinex {
+                                Picker("Limite de resposta APINex", selection: $workspace.apinexMaxTokens) {
+                                    ForEach(APInexClient.outputLimits, id: \.self) { limit in
+                                        Text("\(limit) tokens").tag(limit)
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                            }
                             WisdSelectableRow(icon: "wand.and.stars", title: "Automático",
                                               subtitle: currentAcc?.preferredModel.map { "Preferencial: \(AIProvider.modelDisplayName(for: $0))" },
                                               selected: workspace.automaticModelSelection) {

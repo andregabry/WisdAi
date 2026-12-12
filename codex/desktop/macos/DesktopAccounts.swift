@@ -279,18 +279,42 @@ final class ProviderCatalogClient: NSObject, URLSessionTaskDelegate, @unchecked 
 }
 
 enum APInexClient {
+    static let outputLimits = [64, 128, 512, 1024, 4096]
+
+    struct Completion {
+        let text: String
+        let reportedModel: String?
+    }
+
+    struct FreeQuota: Decodable {
+        let allowed: Bool
+        let tokens_remaining: Int?
+        let resets_at_utc: String?
+
+        var summary: String {
+            var parts = [allowed ? "A APInex informa que a cota gratuita está habilitada." : "A APInex informa que a cota gratuita está indisponível."]
+            if let tokens_remaining { parts.append("Tokens gratuitos restantes: \(tokens_remaining.formatted()).") }
+            if let resets_at_utc { parts.append("Renovação informada: \(resets_at_utc).") }
+            return parts.joined(separator: " ")
+        }
+    }
+
     struct ChatMessage: Encodable {
         let role: String
         let content: String
     }
 
     enum Failure: LocalizedError {
-        case key, status(Int), noText
+        case key, status(Int), freeRequestRejected(code: String?, quota: FreeQuota?), noText
 
         var errorDescription: String? {
             switch self {
             case .key: return "Informe uma chave APINex que comece com sk-apx."
             case .status(let status): return "A APINex retornou HTTP \(status)."
+            case .freeRequestRejected(let code, let quota):
+                return ["A APInex recusou o pedido gratuito (HTTP 402).",
+                        code.map { "Código da APInex: \($0)." }, quota?.summary]
+                    .compactMap { $0 }.joined(separator: " ")
             case .noText: return "A APINex não retornou uma resposta de texto."
             }
         }
@@ -303,12 +327,32 @@ enum APInexClient {
         return key
     }
 
-    static func complete(model: String, messages: [ChatMessage], key: String) async throws -> String {
+    private static func diagnosticsCode(in data: Data) -> String? {
+        struct ErrorResponse: Decodable {
+            struct Body: Decodable { let code: String?; let type: String? }
+            let error: Body
+        }
+        let error = try? JSONDecoder().decode(ErrorResponse.self, from: data).error
+        return [error?.code, error?.type].compactMap { $0 }.first {
+            $0.range(of: "^[a-zA-Z0-9_-]{1,60}$", options: .regularExpression) != nil
+        }
+    }
+
+    private static func readFreeQuota(key: String, session: URLSession) async -> FreeQuota? {
+        var request = URLRequest(url: URL(string: "https://api.apinex.bond/v1/subscription")!)
+        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = 10
+        guard let (data, response) = try? await session.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return try? JSONDecoder().decode(FreeQuota.self, from: data)
+    }
+
+    static func complete(model: String, messages: [ChatMessage], key: String, maxTokens: Int) async throws -> Completion {
         struct Request: Encodable {
             let model: String
             let messages: [ChatMessage]
             let stream = false
-            let max_tokens = 4096
+            let max_tokens: Int
         }
         struct Response: Decodable {
             struct Choice: Decodable {
@@ -316,23 +360,32 @@ enum APInexClient {
                 let message: Message
             }
             let choices: [Choice]
+            let model: String?
         }
 
+        let token = try validateKey(key)
         var request = URLRequest(url: URL(string: "https://api.apinex.bond/v1/chat/completions")!)
         request.httpMethod = "POST"
-        request.setValue("Bearer " + (try validateKey(key)), forHTTPHeaderField: "Authorization")
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 90
-        request.httpBody = try JSONEncoder().encode(Request(model: model, messages: messages))
+        request.httpBody = try JSONEncoder().encode(Request(model: model, messages: messages, max_tokens: maxTokens))
         let session = URLSession(configuration: .ephemeral, delegate: ProviderCatalogClient(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 402 && model.hasPrefix("free/") {
+            let quota = await readFreeQuota(key: token, session: session)
+            throw Failure.freeRequestRejected(code: diagnosticsCode(in: data), quota: quota)
+        }
         guard (200..<300).contains(status) else { throw Failure.status(status) }
         guard let result = try? JSONDecoder().decode(Response.self, from: data),
               let content = result.choices.first?.message.content,
               !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw Failure.noText }
-        return content
+        let reportedModel = result.model.flatMap {
+            $0.range(of: "^[a-zA-Z0-9_./:@-]{1,160}$", options: .regularExpression) != nil ? $0 : nil
+        }
+        return Completion(text: content, reportedModel: reportedModel)
     }
 }
 

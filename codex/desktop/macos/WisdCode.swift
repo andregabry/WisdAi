@@ -649,6 +649,10 @@ final class Workspace: ObservableObject {
         }
     }
     @Published var models: [ModelChoice] = []
+    @Published var apinexMaxTokens = UserDefaults.standard.object(forKey: "wisdcode.apinexMaxTokens") as? Int ?? 4096 {
+        didSet { UserDefaults.standard.set(apinexMaxTokens, forKey: "wisdcode.apinexMaxTokens") }
+    }
+
     @Published var automaticModelSelection = UserDefaults.standard.object(forKey: "wisdcode.automaticModelSelection") as? Bool ?? true {
         didSet { UserDefaults.standard.set(automaticModelSelection, forKey: "wisdcode.automaticModelSelection") }
     }
@@ -4110,6 +4114,8 @@ final class Workspace: ObservableObject {
 
         let shouldPersist = !temporaryChat
         let requestID = UUID().uuidString
+        let maxTokens = APInexClient.outputLimits.contains(apinexMaxTokens) ? apinexMaxTokens : 4096
+        let routeDetail = "APINex · \(model) · até \(maxTokens) tokens de saída"
         turnID = requestID
         busy = true
         error = nil
@@ -4124,11 +4130,12 @@ final class Workspace: ObservableObject {
             do {
                 let key = try await Task.detached { try AccountKeychain.read(accountID: account.id) }.value
                 try Task.checkCancellation()
-                let result = try await APInexClient.complete(model: model, messages: chat, key: key)
-                message = Message(author: "WisdAI", text: result, turnId: requestID)
+                let result = try await APInexClient.complete(model: model, messages: chat, key: key, maxTokens: maxTokens)
+                let detail = result.reportedModel.map { "\(routeDetail) · Modelo informado pela API: \($0)" } ?? routeDetail
+                message = Message(author: "WisdAI", text: result.text, detail: detail, turnId: requestID)
             } catch {
                 guard !Task.isCancelled else { return }
-                message = Message(author: "Sistema", text: error.localizedDescription, turnId: requestID)
+                message = Message(author: "Sistema", text: error.localizedDescription, detail: routeDetail, turnId: requestID)
             }
             guard !Task.isCancelled, self.activeTasks[threadID]?.turnId == requestID else { return }
             self.activeAPInexRequest = nil
