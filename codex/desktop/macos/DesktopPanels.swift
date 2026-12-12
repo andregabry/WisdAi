@@ -121,7 +121,7 @@ final class DesktopLocalData: ObservableObject {
             if accounts[i].provider == .nvidia {
                 accounts[i].isActive = false
             }
-            if !isSmoke && accounts[i].provider != .openai && accounts[i].provider != .nvidia {
+            if !isSmoke && accounts[i].provider != .openai && accounts[i].provider != .nvidia && accounts[i].provider != .apinex {
                 let candidateCLI = accounts[i].cliPath ?? AgentCLIAuthenticator.locateCLI(for: accounts[i].provider)
                 let hasValidCLI = candidateCLI.map { FileManager.default.isExecutableFile(atPath: $0) } ?? false
                 accounts[i].cliInstalled = hasValidCLI

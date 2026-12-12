@@ -120,7 +120,7 @@ enum AccountKeychain {
         try save(NVIDIAConnectionCheck.validatedKey(key), accountID: accountID)
     }
 
-    static func hasNVIDIAProfileKey(accountID: UUID) -> Bool {
+    static func hasProfileKey(accountID: UUID) -> Bool {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                     kSecAttrService as String: service, kSecAttrAccount as String: accountID.uuidString]
         return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
@@ -208,6 +208,7 @@ final class ProviderCatalogClient: NSObject, URLSessionTaskDelegate, @unchecked 
         case .openai: return URL(string: "https://api.openai.com/v1/models")!
         case .deepseek: return URL(string: "https://api.deepseek.com/models")!
         case .nvidia: return URL(string: "https://integrate.api.nvidia.com/v1/models")!
+        case .apinex: return URL(string: "https://api.apinex.bond/v1/models")!
         case .grok: return URL(string: "https://api.x.ai/v1/models")!
         case .kimi: return URL(string: "https://api.moonshot.cn/v1/models")!
         default: throw CatalogError.unsupported
@@ -274,6 +275,64 @@ final class ProviderCatalogClient: NSObject, URLSessionTaskDelegate, @unchecked 
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         // Never forward a provider credential to a redirect target.
         completionHandler(nil)
+    }
+}
+
+enum APInexClient {
+    struct ChatMessage: Encodable {
+        let role: String
+        let content: String
+    }
+
+    enum Failure: LocalizedError {
+        case key, status(Int), noText
+
+        var errorDescription: String? {
+            switch self {
+            case .key: return "Informe uma chave APINex que comece com sk-apx."
+            case .status(let status): return "A APINex retornou HTTP \(status)."
+            case .noText: return "A APINex não retornou uma resposta de texto."
+            }
+        }
+    }
+
+    static func validateKey(_ value: String) throws -> String {
+        let key = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard key.hasPrefix("sk-apx"), key.count > 6,
+              key.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { throw Failure.key }
+        return key
+    }
+
+    static func complete(model: String, messages: [ChatMessage], key: String) async throws -> String {
+        struct Request: Encodable {
+            let model: String
+            let messages: [ChatMessage]
+            let stream = false
+            let max_tokens = 4096
+        }
+        struct Response: Decodable {
+            struct Choice: Decodable {
+                struct Message: Decodable { let content: String? }
+                let message: Message
+            }
+            let choices: [Choice]
+        }
+
+        var request = URLRequest(url: URL(string: "https://api.apinex.bond/v1/chat/completions")!)
+        request.httpMethod = "POST"
+        request.setValue("Bearer " + (try validateKey(key)), forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 90
+        request.httpBody = try JSONEncoder().encode(Request(model: model, messages: messages))
+        let session = URLSession(configuration: .ephemeral, delegate: ProviderCatalogClient(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let (data, response) = try await session.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else { throw Failure.status(status) }
+        guard let result = try? JSONDecoder().decode(Response.self, from: data),
+              let content = result.choices.first?.message.content,
+              !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw Failure.noText }
+        return content
     }
 }
 

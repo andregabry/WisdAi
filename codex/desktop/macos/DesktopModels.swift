@@ -122,6 +122,7 @@ public enum AIProvider: String, CaseIterable, Identifiable, Codable {
     case gemini = "gemini"
     case deepseek = "deepseek"
     case nvidia = "nvidia"
+    case apinex = "apinex"
     case grok = "grok"
     case kimi = "kimi"
 
@@ -134,6 +135,7 @@ public enum AIProvider: String, CaseIterable, Identifiable, Codable {
         case .gemini: return "Gemini (Antigravity)"
         case .deepseek: return "DeepSeek"
         case .nvidia: return "NVIDIA NIM"
+        case .apinex: return "APINex"
         case .grok: return "Grok (xAI)"
         case .kimi: return "Kimi Code (Moonshot)"
         }
@@ -146,6 +148,7 @@ public enum AIProvider: String, CaseIterable, Identifiable, Codable {
         case .gemini: return "atom"
         case .deepseek: return "magnifyingglass.circle.fill"
         case .nvidia: return "cpu.fill"
+        case .apinex: return "network"
         case .grok: return "bolt.shield.fill"
         case .kimi: return "moon.stars.fill"
         }
@@ -158,6 +161,7 @@ public enum AIProvider: String, CaseIterable, Identifiable, Codable {
         case .gemini: return "agy"
         case .deepseek: return "deepseek"
         case .nvidia: return "nvidia-nim"
+        case .apinex: return "apinex"
         case .grok: return "grok"
         case .kimi: return "kimi"
         }
@@ -170,6 +174,7 @@ public enum AIProvider: String, CaseIterable, Identifiable, Codable {
         case .gemini: return ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-pro"]
         case .deepseek: return ["deepseek-chat", "deepseek-reasoner"]
         case .nvidia: return ["meta/llama-3.3-70b-instruct", "mistralai/mistral-large-2-instruct"]
+        case .apinex: return []
         case .grok: return ["grok-3", "grok-2"]
         case .kimi: return ["kimi-k1.5", "moonshot-v1-128k"]
         }
@@ -214,6 +219,7 @@ public enum AIProvider: String, CaseIterable, Identifiable, Codable {
             return lower.contains("claude") || ["sonnet", "haiku", "opus"].contains(lower)
         case .deepseek:
             return lower.contains("deepseek")
+        case .apinex: return true
         case .nvidia:
             return lower.contains("/") || lower.contains("llama") || lower.contains("mistral") || lower.contains("nim")
         case .grok:
@@ -235,6 +241,7 @@ public struct AIAccount: Identifiable, Codable, Equatable {
     public var cliInstalled: Bool
     public var cliPath: String?
     public var models: [String]
+    public var preferredModel: String?
     public var activeModelIndex: Int
     public var isActive: Bool
     public var sessionID: String?
@@ -275,7 +282,7 @@ public struct AIAccount: Identifiable, Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case id, name, provider, emailOrIdentity, apiKeyOrToken, cliInstalled, cliPath, models,
              activeModelIndex, isActive, sessionID, workspaceID, profileDirectory, modelsUpdatedAt,
-             catalogSource, exhaustedModelIndices
+             catalogSource, exhaustedModelIndices, preferredModel
     }
     public func encode(to encoder: Encoder) throws {
         guard apiKeyOrToken == nil else {
@@ -288,6 +295,7 @@ public struct AIAccount: Identifiable, Codable, Equatable {
         try c.encode(activeModelIndex, forKey: .activeModelIndex); try c.encode(isActive, forKey: .isActive)
         try c.encodeIfPresent(sessionID, forKey: .sessionID); try c.encodeIfPresent(workspaceID, forKey: .workspaceID)
         try c.encodeIfPresent(profileDirectory, forKey: .profileDirectory); try c.encodeIfPresent(modelsUpdatedAt, forKey: .modelsUpdatedAt)
+        try c.encodeIfPresent(preferredModel, forKey: .preferredModel)
         try c.encodeIfPresent(catalogSource, forKey: .catalogSource); try c.encode(exhaustedModelIndices, forKey: .exhaustedModelIndices)
     }
 
@@ -299,6 +307,7 @@ public struct AIAccount: Identifiable, Codable, Equatable {
     }
     public var connectionLabel: String {
         if provider == .openai { return sessionID != nil ? "Sessão oficial conectada" : "Cadastro sem sessão oficial" }
+        if provider == .apinex { return models.isEmpty ? "Aguardando catálogo" : "API de chat · \(models.count) modelos" }
         if provider == .nvidia { return catalogSource == "Catálogo NVIDIA NIM" ? "Catálogo carregado" : "Catálogo disponível para consulta" }
         if provider == .gemini && (cliInstalled || cliPath != nil) { return "CLI Antigravity conectado" }
         if cliInstalled || cliPath != nil { return "CLI \(provider.displayName) conectado" }
@@ -1053,6 +1062,7 @@ public final class UsageQuotaStore: ObservableObject {
             return lower.contains("grok")
         case .kimi:
             return lower.contains("kimi") || lower.contains("moonshot")
+        case .apinex: return false
         case .nvidia:
             return lower.contains("/") || lower.contains("llama") || lower.contains("mistral") || lower.contains("nim")
         }
@@ -1089,6 +1099,18 @@ public final class UsageQuotaStore: ObservableObject {
 
         // 1. Tenta primeiro a rota preferida pelo usuário (garantindo compatibilidade de provedor/modelo)
         if let pref = preferredAccount, executable(pref) {
+            if preferredModel == "auto" || preferredModel.isEmpty {
+                if let favorite = pref.preferredModel, score(account: pref, model: favorite) != nil {
+                    return (pref, favorite, nil)
+                }
+                let catalog = pref.models.isEmpty ? pref.provider.defaultModels : pref.models
+                let eligible = pref.provider == .apinex ? catalog.filter { $0.hasPrefix("free/") } : catalog
+                let ranked = eligible.compactMap { model in score(account: pref, model: model).map { (model, $0) } }
+                if let best = ranked.max(by: { $0.1 < $1.1 }) {
+                    return (pref, best.0, nil)
+                }
+                if pref.provider == .apinex { return nil }
+            }
             let compatiblePreferred = Self.isModelCompatible(preferredModel, with: pref)
             let fallbackPrefModel = Self.isModelCompatible(pref.currentModel, with: pref)
                 ? pref.currentModel
@@ -1109,7 +1131,7 @@ public final class UsageQuotaStore: ObservableObject {
             if !accExhausted {
                 let candidateModels = pref.models.isEmpty ? pref.provider.defaultModels : pref.models
                 var bestSameAccount: (model: String, score: Int)? = nil
-                for m in candidateModels where m != normalizedModel {
+                for m in candidateModels where m != normalizedModel && (pref.provider != .apinex || m.hasPrefix("free/")) {
                     if let s = score(account: pref, model: m) {
                         if bestSameAccount == nil || s > bestSameAccount!.score {
                             bestSameAccount = (m, s)

@@ -85,9 +85,9 @@ struct StateSmoke {
         precondition(savedKey == "fixture-not-a-real-credential")
         let nvidiaCredentialID = UUID()
         defer { try? AccountKeychain.delete(accountID: nvidiaCredentialID) }
-        precondition(!AccountKeychain.hasNVIDIAProfileKey(accountID: nvidiaCredentialID))
+        precondition(!AccountKeychain.hasProfileKey(accountID: nvidiaCredentialID))
         try AccountKeychain.saveNVIDIAKey(" nvapi-fixture-not-a-real-key ", accountID: nvidiaCredentialID)
-        precondition(AccountKeychain.hasNVIDIAProfileKey(accountID: nvidiaCredentialID))
+        precondition(AccountKeychain.hasProfileKey(accountID: nvidiaCredentialID))
         let savedNVIDIAKey = try AccountKeychain.nvidiaAPIKey(accountID: nvidiaCredentialID)
         precondition(savedNVIDIAKey == "nvapi-fixture-not-a-real-key")
         let redirectURL = URL(string: "https://example.invalid/redirect")!
@@ -98,6 +98,20 @@ struct StateSmoke {
                                           newRequest: URLRequest(url: redirectURL)) { redirectRejected = $0 == nil }
         task.cancel()
         precondition(redirectRejected)
+
+        var gateway = AIAccount(name: "APINex fixture", provider: .apinex, models: ["paid/example", "free/example"])
+        let automatic = UsageQuotaStore()
+        precondition(automatic.selectBestRoute(preferredAccount: gateway, preferredModel: "auto", allAccounts: [gateway])?.model == "free/example")
+        gateway.preferredModel = "paid/example"
+        let decodedGateway = try JSONDecoder().decode(AIAccount.self, from: JSONEncoder().encode(gateway))
+        precondition(decodedGateway.preferredModel == "paid/example")
+        precondition(automatic.selectBestRoute(preferredAccount: gateway, preferredModel: "auto", allAccounts: [gateway])?.model == "paid/example")
+        precondition(automatic.selectBestRoute(preferredAccount: gateway, preferredModel: "auto", allAccounts: [gateway],
+                                               isBlocked: { _, model in model == "paid/example" })?.model == "free/example")
+        precondition(automatic.selectBestRoute(preferredAccount: gateway, preferredModel: "auto", allAccounts: [gateway],
+                                               isBlocked: { _, _ in true }) == nil)
+        let gatewayCatalogURL = try ProviderCatalogClient.endpoint(for: .apinex)
+        precondition(gatewayCatalogURL.absoluteString == "https://api.apinex.bond/v1/models")
 
         // In-memory quota store & pre-flight smart routing checks
         let quotaStore = UsageQuotaStore()

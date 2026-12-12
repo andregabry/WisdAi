@@ -649,6 +649,20 @@ final class Workspace: ObservableObject {
         }
     }
     @Published var models: [ModelChoice] = []
+    @Published var automaticModelSelection = UserDefaults.standard.object(forKey: "wisdcode.automaticModelSelection") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(automaticModelSelection, forKey: "wisdcode.automaticModelSelection") }
+    }
+
+    func chooseModel(_ model: String?) {
+        automaticModelSelection = model == nil
+        if let model { selectedModel = model }
+    }
+
+    private func eligibleAccounts(_ accounts: [AIAccount], selected: AIAccount?) -> [AIAccount] {
+        if let selected, selected.provider == .apinex { return accounts.filter { $0.id == selected.id } }
+        return accounts.filter { $0.provider != .apinex }
+    }
+
     @Published var selectedModel: String = UserDefaults.standard.string(forKey: "wisdcode.model") ?? "auto" {
         didSet {
             UserDefaults.standard.set(selectedModel, forKey: "wisdcode.model")
@@ -849,6 +863,8 @@ final class Workspace: ObservableObject {
     }
 
     func shutdownGracefully() {
+        activeAPInexRequest?.task.cancel()
+        activeAPInexRequest = nil
         if let cliProc = activeCLIProcess, cliProc.isRunning {
             cliProc.terminate()
         }
@@ -870,6 +886,7 @@ final class Workspace: ObservableObject {
     private var sentAttachments: [Attachment] = []
     private var process: Process?
     private var activeCLIProcess: Process?
+    private var activeAPInexRequest: (threadID: String, task: Task<Void, Never>)?
     private var input: FileHandle?
     private var counter = 0
     private var pending: [Int: (JSON) -> Void] = [:]
@@ -1352,7 +1369,7 @@ final class Workspace: ObservableObject {
         for acc in accountsSnapshot {
             let interval = now.timeIntervalSince(lastAPIHeaderProbe[acc.id] ?? .distantPast)
             guard force || interval >= 25 else { continue }
-            guard acc.provider != .gemini && acc.provider != .claude && acc.provider != .nvidia else { continue }
+            guard acc.provider != .gemini && acc.provider != .claude && acc.provider != .nvidia && acc.provider != .apinex else { continue }
             guard acc.provider != .openai || acc.sessionID == nil else { continue }
 
             let key = (try? AccountKeychain.read(accountID: acc.id, allowInteraction: false))
@@ -2283,6 +2300,8 @@ final class Workspace: ObservableObject {
             return verifiedClaudeCLI != nil && account.id == localDataRef?.aiAccounts.first(where: { $0.provider == .claude })?.id
         case .nvidia:
             return false
+        case .apinex:
+            return !account.models.isEmpty && AccountKeychain.hasProfileKey(accountID: account.id)
         case .gemini:
             if ProcessInfo.processInfo.processName.contains("Smoke") { return account.supportsExecution }
             let cli = account.cliPath ?? AgentCLIAuthenticator.locateCLI(for: account.provider)
@@ -2351,7 +2370,7 @@ final class Workspace: ObservableObject {
 
     private func hasCLIHistory(in threadID: String, messages: [Message]) -> Bool {
         conversations.first(where: { $0.id == threadID })?.agyConversationId != nil ||
-            messages.contains { $0.author == "Você" && $0.subKind == "cliRequest" }
+            messages.contains { $0.author == "Você" && ["cliRequest", "apinexRequest"].contains($0.subKind ?? "") }
     }
 
     static func priorMessagesForContinuation(_ messages: [Message], task: String, requestAlreadyInHistory: Bool) -> [Message] {
@@ -2433,8 +2452,8 @@ final class Workspace: ObservableObject {
         if let local = localDataRef, !local.aiAccounts.isEmpty {
             if let best = quotaStore.selectBestRoute(
                 preferredAccount: currentAccount,
-                preferredModel: chosenModel,
-                allAccounts: local.aiAccounts,
+                preferredModel: automaticModelSelection ? "auto" : chosenModel,
+                allAccounts: eligibleAccounts(local.aiAccounts, selected: currentAccount),
                 canExecuteAccount: { [weak self] acc in self?.isAccountRoutable(acc) ?? acc.supportsExecution },
                 isBlocked: { [weak self] acc, mod in self?.isRouteBlockedInRecovery(account: acc, model: mod) ?? false }
             ) {
@@ -2711,8 +2730,8 @@ final class Workspace: ObservableObject {
         if let local = localDataRef, !local.aiAccounts.isEmpty {
             if let best = quotaStore.selectBestRoute(
                 preferredAccount: currentAccount,
-                preferredModel: chosenModel,
-                allAccounts: local.aiAccounts.filter { specialistProvider == nil || $0.provider == specialistProvider },
+                preferredModel: automaticModelSelection ? "auto" : chosenModel,
+                allAccounts: eligibleAccounts(local.aiAccounts, selected: currentAccount).filter { specialistProvider == nil || $0.provider == specialistProvider },
                 canExecuteAccount: { [weak self] acc in self?.isAccountRoutable(acc) ?? acc.supportsExecution },
                 isBlocked: { [weak self] acc, mod in self?.isRouteBlockedInRecovery(account: acc, model: mod) ?? false }
             ) {
@@ -2733,6 +2752,10 @@ final class Workspace: ObservableObject {
                         persistCurrentMessages()
                     }
                 }
+            } else if currentAccount?.provider == .apinex {
+                let msg = "Nenhum modelo APINex elegível. Confira a chave e escolha um modelo no seletor."
+                error = msg
+                return .unavailable(reason: msg)
             } else if local.aiAccounts.contains(where: { isAccountExecutableNow($0) }) {
                 let resetInfo = quotaStore.earliestRecoveryDate(across: local.aiAccounts).map {
                     " Próxima liberação prevista: \($0.formatted(date: .omitted, time: .shortened))."
@@ -2752,8 +2775,10 @@ final class Workspace: ObservableObject {
         }
 
         let targetThreadId = selected ?? UUID().uuidString
-        let sandbox = ["read-only", "workspace-write", "danger-full-access"][min(max(forceReadOnly ? 0 : mode, 0), 2)]
-        let approvalPol = (forceReadOnly ? 0 : mode) == 2 ? "never" : "on-request"
+        let isAPInex = currentAccount?.provider == .apinex
+        let permissionsMode = (forceReadOnly || isAPInex) ? 0 : mode
+        let sandbox = ["read-only", "workspace-write", "danger-full-access"][min(max(permissionsMode, 0), 2)]
+        let approvalPol = permissionsMode == 2 ? "never" : "on-request"
         let effectiveCwd = resolvedProjectContext.absoluteDirectoryPath ?? (associatedPath.isEmpty ? FileManager.default.homeDirectoryForCurrentUser.path : associatedPath)
         let convAgyId = conversations.first(where: { $0.id == targetThreadId })?.agyConversationId
 
@@ -2773,12 +2798,16 @@ final class Workspace: ObservableObject {
             reasoningEffortTitle: reasoningLevel.title,
             sessionID: convAgyId ?? currentAccount?.sessionID,
             inputSource: source,
-            permissionsMode: forceReadOnly ? 0 : mode,
+            permissionsMode: permissionsMode,
             sandboxPolicy: sandbox,
             approvalPolicy: approvalPol,
             attachments: attachments.map(\.name),
             conversationHistoryCount: messages.count
         )
+
+        if activeAPInexRequest != nil {
+            return .unavailable(reason: "Aguarde a resposta da APINex ou cancele o pedido atual.")
+        }
 
         // Durante tarefa ativa: ou enfileira instrução complementar sem derrubar a atual, ou aplica intervenção
         if busy || (selected != nil && activeTasks[selected!] != nil) {
@@ -2815,7 +2844,7 @@ final class Workspace: ObservableObject {
         if forceReadOnly {
             fullInstruction = "[MODO CONSULTA SOMENTE LEITURA: Apenas leia/analise informações; NÃO edite, crie, remova nem modifique arquivos no workspace.]\n\n\(fullInstruction)"
         }
-        if resolvedProjectContext.hasValidWorkspaceDirectory {
+        if !isAPInex && resolvedProjectContext.hasValidWorkspaceDirectory {
             let rp = resolvedProjectContext
             let gitSummary = rp.isGitRepository
                 ? "Git: \(rp.gitRepositoryName ?? rp.projectName ?? "repo") · branch=\(rp.gitBranch ?? "?") · tree=\(rp.gitWorkingTreeStatus ?? "?")"
@@ -2899,6 +2928,11 @@ final class Workspace: ObservableObject {
                     return
                 }
             }
+        }
+        if let account, account.provider == .apinex {
+            executeAPInexTurn(threadID: existingThreadId ?? UUID().uuidString, task: task, account: account,
+                              model: model, skipAddingUserMessage: skipAddingUserMessage)
+            return
         }
         let activeCwd = project?.path ?? FileManager.default.homeDirectoryForCurrentUser.path
         let isGemini = (account?.provider == .gemini) || (account == nil && model.lowercased().contains("gemini"))
@@ -3156,7 +3190,7 @@ final class Workspace: ObservableObject {
         guard let next = quotaStore.selectBestRoute(
             preferredAccount: refreshedPref,
             preferredModel: modelToMark,
-            allAccounts: local.aiAccounts,
+            allAccounts: eligibleAccounts(local.aiAccounts, selected: selectedAccount),
             canExecuteAccount: { [weak self] acc in self?.isAccountRoutable(acc) ?? acc.supportsExecution },
             isBlocked: { [weak self] acc, mod in self?.isRouteBlockedInRecovery(account: acc, model: mod) ?? false }
         ) else {
@@ -3194,6 +3228,10 @@ final class Workspace: ObservableObject {
     }
 
     func sendIntervention(_ newInstruction: String) {
+        guard activeAPInexRequest == nil else {
+            error = "Aguarde a resposta da APINex ou cancele o pedido atual."
+            return
+        }
         let task = newInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !task.isEmpty else { return }
 
@@ -3249,7 +3287,7 @@ final class Workspace: ObservableObject {
            let best = quotaStore.selectBestRoute(
                preferredAccount: routedAccount,
                preferredModel: routedModel,
-               allAccounts: local.aiAccounts,
+               allAccounts: eligibleAccounts(local.aiAccounts, selected: selectedAccount),
                canExecuteAccount: { [weak self] acc in self?.isAccountRoutable(acc) ?? acc.supportsExecution },
                isBlocked: { [weak self] acc, mod in self?.isRouteBlockedInRecovery(account: acc, model: mod) ?? false }
            ) {
@@ -3302,6 +3340,15 @@ final class Workspace: ObservableObject {
                 title: "Tarefa cancelada",
                 detail: "Interrompida pelo utilizador"
             )
+        }
+        if let remote = activeAPInexRequest, let tid, remote.threadID == tid {
+            remote.task.cancel()
+            activeAPInexRequest = nil
+            activeTasks.removeValue(forKey: tid)
+            turnID = nil
+            busy = false
+            resetActivityState()
+            return
         }
         if let proc = activeCLIProcess {
             proc.terminate()
@@ -4035,6 +4082,70 @@ final class Workspace: ObservableObject {
 
         // Modelos explícitos da CLI agy (ex: claude-opus-4-6-thinking, claude-sonnet-4-6) não suportam --effort junto com --model.
         return (raw, nil)
+    }
+
+    private func executeAPInexTurn(threadID: String, task: String, account: AIAccount, model: String,
+                                   skipAddingUserMessage: Bool) {
+        guard activeAPInexRequest == nil else { return }
+        guard attachments.isEmpty else {
+            error = "A conta APINex aceita mensagens de texto neste chat. Remova os anexos para enviar."
+            return
+        }
+        let prior = Self.priorMessagesForContinuation(messages, task: task, requestAlreadyInHistory: skipAddingUserMessage)
+        let history = prior.suffix(24).map {
+            APInexClient.ChatMessage(role: $0.author == "Você" ? "user" : "assistant",
+                                     content: String($0.text.prefix(6000)))
+        }
+        let chat = history + [APInexClient.ChatMessage(role: "user", content: task)]
+        selected = threadID
+        resumed = threadID
+        ensureConversationRegistered(id: threadID, title: task, cwd: project?.path ?? "")
+        if !skipAddingUserMessage {
+            messages.append(Message(author: "Você", text: task, subKind: "apinexRequest"))
+        } else if let last = messages.lastIndex(where: { $0.author == "Você" }) {
+            messages[last].subKind = "apinexRequest"
+        }
+        prompt = ""
+        persistCurrentMessages()
+
+        let shouldPersist = !temporaryChat
+        let requestID = UUID().uuidString
+        turnID = requestID
+        busy = true
+        error = nil
+        taskStartedAt = Date()
+        activeTasks[threadID] = ActiveThreadTask(threadId: threadID, turnId: requestID, prompt: task,
+                                                 status: "executando", accountId: account.id, accountName: account.name,
+                                                 modelName: model, startedAt: Date(), progressNote: "Aguardando APINex…", steps: [])
+        recordActivity(threadId: threadID, note: "Aguardando APINex…", detail: model, kind: .thinking)
+        let request = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let message: Message
+            do {
+                let key = try await Task.detached { try AccountKeychain.read(accountID: account.id) }.value
+                try Task.checkCancellation()
+                let result = try await APInexClient.complete(model: model, messages: chat, key: key)
+                message = Message(author: "WisdAI", text: result, turnId: requestID)
+            } catch {
+                guard !Task.isCancelled else { return }
+                message = Message(author: "Sistema", text: error.localizedDescription, turnId: requestID)
+            }
+            guard !Task.isCancelled, self.activeTasks[threadID]?.turnId == requestID else { return }
+            self.activeAPInexRequest = nil
+            self.activeTasks.removeValue(forKey: threadID)
+            if self.selected == threadID {
+                self.messages.append(message)
+                self.persistCurrentMessages()
+                self.turnID = nil
+                self.busy = false
+                self.resetActivityState()
+            } else if shouldPersist {
+                var stored = ChatStorage.shared.loadMessages(for: threadID)
+                stored.append(message)
+                ChatStorage.shared.saveMessages(stored, for: threadID)
+            }
+        }
+        activeAPInexRequest = (threadID, request)
     }
 
     func executeCLITurn(

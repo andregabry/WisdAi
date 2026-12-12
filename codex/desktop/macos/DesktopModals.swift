@@ -444,7 +444,7 @@ struct AddAccountModalView: View {
                     WisdPrimaryButton(
                         existingAccount == nil ? "Salvar Conta" : "Salvar Alterações",
                         icon: "checkmark",
-                        disabled: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || connecting
+                        disabled: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || connecting || (provider == .apinex && catalog.isEmpty)
                     ) {
                         save()
                     }
@@ -462,7 +462,7 @@ struct AddAccountModalView: View {
                     WisdDropdownTrigger(
                         icon: provider.iconName,
                         title: provider.displayName,
-                        subtitle: provider == .nvidia ? "Catálogo por API" : "Agente CLI: \(provider.cliName)",
+                        subtitle: [.nvidia, .apinex].contains(provider) ? "Catálogo por API" : "Agente CLI: \(provider.cliName)",
                         isPresented: showProviderPopover
                     ) {
                         showProviderPopover.toggle()
@@ -481,7 +481,7 @@ struct AddAccountModalView: View {
                                         WisdSelectableRow(
                                             icon: p.iconName,
                                             title: p.displayName,
-                                            subtitle: p == .nvidia ? "Catálogo por API" : "Agente CLI: \(p.cliName)",
+                                            subtitle: [.nvidia, .apinex].contains(p) ? "Catálogo por API" : "Agente CLI: \(p.cliName)",
                                             selected: provider == p
                                         ) {
                                             provider = p
@@ -507,7 +507,7 @@ struct AddAccountModalView: View {
                     Text("Escolha a conta na página oficial do ChatGPT. Ela aparecerá no seletor depois que o login terminar e o Codex confirmar a sessão.")
                         .font(.system(size: 13))
                 } else {
-                if provider != .nvidia {
+                if provider != .nvidia && provider != .apinex {
                 HStack(spacing: 8) {
                     let cliPath = AgentCLIAuthenticator.locateCLI(for: provider)
                     if let path = cliPath {
@@ -549,6 +549,18 @@ struct AddAccountModalView: View {
 
                         Button("Entrar no Claude pelo navegador", action: openClaudeLogin)
                             .disabled(launchingClaudeLogin || AgentCLIAuthenticator.locateCLI(for: .claude) == nil)
+                    } else if provider == .apinex {
+                        Text("O chat APINex envia as mensagens de texto deste chat ao provedor. Modelos pagos podem consumir créditos.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(WisdTheme.muted(scheme))
+                        SecureField("Chave de API APINex", text: $password)
+                            .wisdFieldSurface()
+                            .disabled(connecting)
+                            .onChange(of: password) {
+                                catalog = []
+                                authSuccess = false
+                                notice = nil
+                            }
                     } else if provider == .nvidia {
                         Text("Use uma chave de API NVIDIA NIM para a conta. O catálogo público também pode ser consultado sem chave.")
                             .font(.system(size: 12))
@@ -598,6 +610,7 @@ struct AddAccountModalView: View {
 
                     Button {
                         if provider == .nvidia { loadNVIDIACatalog() }
+                        else if provider == .apinex { loadAPInexCatalog() }
                         else { authenticateReal() }
                     } label: {
                         HStack(spacing: 8) {
@@ -606,7 +619,7 @@ struct AddAccountModalView: View {
                                 Text(provider == .nvidia ? "Em andamento…" : "Verificando sessão…")
                             } else {
                                 Image(systemName: authSuccess ? "checkmark.seal.fill" : "lock.shield")
-                                Text(provider == .nvidia ? "Carregar modelos" : (provider == .claude ? "Verificar sessão oficial" : (authSuccess ? "Conta Autenticada de Verdade" : "Autenticar Conta no Agente CLI")))
+                                Text([.nvidia, .apinex].contains(provider) ? "Carregar modelos" : (provider == .claude ? "Verificar sessão oficial" : (authSuccess ? "Conta Autenticada de Verdade" : "Autenticar Conta no Agente CLI")))
                             }
                         }
                         .font(.system(size: 13, weight: .semibold))
@@ -616,7 +629,7 @@ struct AddAccountModalView: View {
                         .foregroundStyle(Color.white)
                     }
                     .buttonStyle(.plain)
-                    .disabled(connecting || (provider != .claude && provider != .nvidia && emailOrIdentity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                    .disabled(connecting || (provider != .claude && provider != .nvidia && provider != .apinex && emailOrIdentity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
 
                     if let notice {
                         Text(notice)
@@ -658,9 +671,9 @@ struct AddAccountModalView: View {
         .task {
             if let account = existingAccount {
                 if account.provider == .nvidia {
-                    nvidiaProfileKeySaved = AccountKeychain.hasNVIDIAProfileKey(accountID: account.id)
+                    nvidiaProfileKeySaved = AccountKeychain.hasProfileKey(accountID: account.id)
                     loadNVIDIACatalog()
-                } else if account.provider != .openai, account.provider != .claude,
+                } else if account.provider != .openai, account.provider != .claude, account.provider != .apinex,
                           let pass = AccountKeychain.readAccountPassword(accountID: account.id) {
                     password = pass
                 }
@@ -761,6 +774,29 @@ struct AddAccountModalView: View {
         }
     }
 
+    private func loadAPInexCatalog() {
+        let enteredKey = password
+        let id = accountID
+        connecting = true
+        isError = false
+        notice = nil
+        Task { @MainActor in
+            defer { connecting = false }
+            do {
+                let key = try await Task.detached {
+                    let stored = enteredKey.isEmpty ? try AccountKeychain.read(accountID: id) : enteredKey
+                    return try APInexClient.validateKey(stored)
+                }.value
+                catalog = try await ProviderCatalogClient().models(provider: .apinex, key: key)
+                notice = "\(catalog.count) modelos retornados pela APINex."
+                authSuccess = true
+            } catch {
+                isError = true
+                notice = error.localizedDescription
+            }
+        }
+    }
+
     private func authenticateReal() {
         connecting = true
         notice = nil
@@ -797,7 +833,9 @@ struct AddAccountModalView: View {
             let enteredKey = password.trimmingCharacters(in: .whitespacesAndNewlines)
             if provider == .nvidia && !enteredKey.isEmpty {
                 try AccountKeychain.saveNVIDIAKey(enteredKey, accountID: accountID)
-            } else if provider != .claude && provider != .nvidia && !password.isEmpty {
+            } else if provider == .apinex && !enteredKey.isEmpty {
+                try AccountKeychain.save(APInexClient.validateKey(enteredKey), accountID: accountID)
+            } else if provider != .claude && provider != .nvidia && provider != .apinex && !password.isEmpty {
                 try AccountKeychain.saveAccountPassword(password, accountID: accountID)
             }
             var account = existingAccount ?? AIAccount(name: name, provider: provider, cliInstalled: false)
@@ -807,14 +845,18 @@ struct AddAccountModalView: View {
                 : name.trimmingCharacters(in: .whitespacesAndNewlines)
             account.emailOrIdentity = emailOrIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
             account.apiKeyOrToken = nil
-            account.cliPath = AgentCLIAuthenticator.locateCLI(for: provider)
+            account.cliPath = provider == .apinex ? nil : AgentCLIAuthenticator.locateCLI(for: provider)
             account.cliInstalled = account.cliPath != nil
             let previousModel = account.currentModel
             if provider != .nvidia || !catalog.isEmpty {
                 account.models = !catalog.isEmpty ? catalog : provider.defaultModels
                 account.activeModelIndex = account.models.firstIndex(of: previousModel) ?? 0
                 account.modelsUpdatedAt = Date()
-                account.catalogSource = provider == .nvidia ? "Catálogo NVIDIA NIM" : "Conta de Agente CLI (\(account.emailOrIdentity))"
+                switch provider {
+                case .nvidia: account.catalogSource = "Catálogo NVIDIA NIM"
+                case .apinex: account.catalogSource = "Catálogo APINex"
+                default: account.catalogSource = "Conta de Agente CLI (\(account.emailOrIdentity))"
+                }
             }
 
             onAdd(account)

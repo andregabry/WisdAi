@@ -1582,6 +1582,11 @@ struct DesktopView: View {
                                 return workspace.models.map(\.id)
                             }()
 
+                            WisdSelectableRow(icon: "wand.and.stars", title: "Automático",
+                                              subtitle: currentAcc?.preferredModel.map { "Preferencial: \(AIProvider.modelDisplayName(for: $0))" },
+                                              selected: workspace.automaticModelSelection) {
+                                workspace.chooseModel(nil)
+                            }
                             ForEach(Array(accountModels.enumerated()), id: \.offset) { index, modelName in
                                 let metric = currentAcc.flatMap { workspace.quotaStore.metrics(accountID: $0.id, modelID: modelName) }
                                 let modelAvail: QuotaAvailability = {
@@ -1590,63 +1595,81 @@ struct DesktopView: View {
                                 }()
                                 let remPct = currentAcc.flatMap { workspace.quotaStore.remainingPercent(accountID: $0.id, modelID: modelName) }
                                 let resetDate = currentAcc.flatMap { workspace.quotaStore.nextResetAt(accountID: $0.id, modelID: modelName) }
-                                let isSelected = workspace.selectedModel == modelName || (workspace.selectedModel == "auto" && index == 0)
+                                let isSelected = !workspace.automaticModelSelection && workspace.selectedModel == modelName
 
                                 let displayTitle = AIProvider.modelDisplayName(for: modelName)
                                 let displaySub = displayTitle != modelName ? modelName : nil
 
-                                Button {
-                                    workspace.selectedModel = modelName
-                                    if var acc = currentAcc {
-                                        let filteredCatalog = acc.models.filter { acc.provider.ownsModel($0) }
-                                        if !filteredCatalog.isEmpty && filteredCatalog.count != acc.models.count {
-                                            acc.models = filteredCatalog
+                                HStack(spacing: 4) {
+                                    Button {
+                                        workspace.chooseModel(modelName)
+                                        if var acc = currentAcc {
+                                            let filteredCatalog = acc.models.filter { acc.provider.ownsModel($0) }
+                                            if !filteredCatalog.isEmpty && filteredCatalog.count != acc.models.count {
+                                                acc.models = filteredCatalog
+                                            }
+                                            acc.activeModelIndex = acc.models.firstIndex(of: modelName) ?? index
+                                            local.addAccount(acc)
+                                            workspace.selectedAccount = acc
                                         }
-                                        acc.activeModelIndex = acc.models.firstIndex(of: modelName) ?? index
-                                        local.addAccount(acc)
-                                        workspace.selectedAccount = acc
-                                    }
-                                } label: {
-                                    HStack(spacing: 10) {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(displayTitle)
-                                                .font(.system(size: 13, weight: .semibold))
-                                                .foregroundStyle(WisdTheme.ink(colorScheme))
-                                                .lineLimit(1)
-                                            if let displaySub {
-                                                Text(displaySub)
-                                                    .font(.system(size: 10.5))
-                                                    .foregroundStyle(WisdTheme.muted(colorScheme))
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(displayTitle)
+                                                    .font(.system(size: 13, weight: .semibold))
+                                                    .foregroundStyle(WisdTheme.ink(colorScheme))
                                                     .lineLimit(1)
+                                                if let displaySub {
+                                                    Text(displaySub)
+                                                        .font(.system(size: 10.5))
+                                                        .foregroundStyle(WisdTheme.muted(colorScheme))
+                                                        .lineLimit(1)
+                                                }
+                                            }
+                                            Spacer()
+                                            quotaStatusBadge(
+                                                availability: modelAvail,
+                                                remaining: remPct,
+                                                resetAt: resetDate,
+                                                tokens: metric?.totalTokensConsumed ?? 0
+                                            )
+                                            if isSelected {
+                                                Image(systemName: "checkmark")
+                                                    .font(.system(size: 12.5, weight: .bold))
+                                                    .foregroundStyle(WisdTheme.iconAccent)
                                             }
                                         }
-                                        Spacer()
-                                        quotaStatusBadge(
-                                            availability: modelAvail,
-                                            remaining: remPct,
-                                            resetAt: resetDate,
-                                            tokens: metric?.totalTokensConsumed ?? 0
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 9)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .fill(isSelected ? WisdTheme.elevated(colorScheme) : Color.clear)
                                         )
-                                        if isSelected {
-                                            Image(systemName: "checkmark")
-                                                .font(.system(size: 12.5, weight: .bold))
-                                                .foregroundStyle(WisdTheme.iconAccent)
-                                        }
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .stroke(isSelected ? WisdTheme.border(colorScheme) : Color.clear, lineWidth: 1)
+                                        )
                                     }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 9)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(isSelected ? WisdTheme.elevated(colorScheme) : Color.clear)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .stroke(isSelected ? WisdTheme.border(colorScheme) : Color.clear, lineWidth: 1)
-                                    )
+                                    .buttonStyle(.plain)
+                                    .disabled(!workspace.canSelectModel(modelName, availability: modelAvail))
+                                    .help(displayTitle)
+                                    if var account = currentAcc, account.models.contains(modelName) {
+                                        let favorite = account.preferredModel == modelName
+                                        Button {
+                                            account.preferredModel = favorite ? nil : modelName
+                                            local.addAccount(account)
+                                            workspace.selectedAccount = account
+                                            workspace.chooseModel(nil)
+                                        } label: {
+                                            Image(systemName: favorite ? "star.fill" : "star")
+                                                .foregroundStyle(favorite ? WisdTheme.warning : WisdTheme.muted(colorScheme))
+                                                .frame(width: 29, height: 30)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel(favorite ? "Remover preferencial \(displayTitle)" : "Marcar \(displayTitle) como preferencial")
+                                        .help(favorite ? "Remover modelo preferencial" : "Usar como preferencial na seleção automática")
+                                    }
                                 }
-                                .buttonStyle(.plain)
-                                .disabled(!workspace.canSelectModel(modelName, availability: modelAvail))
-                                .help(displayTitle)
                             }
                         }
                         .padding(.horizontal, 10)

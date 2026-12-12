@@ -448,7 +448,7 @@ struct DesktopSettings: View {
 
             Text("Provedores de IA").font(.system(size: 15, weight: .medium))
 
-            ForEach(AIProvider.allCases) { provider in
+            ForEach(AIProvider.allCases.filter { $0 != .apinex }) { provider in
                 let providerKey = provider.rawValue
                 let hasKey = savedKeyStatus[providerKey] ?? false
                 let keyBinding = Binding<String>(
