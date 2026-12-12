@@ -244,6 +244,7 @@ public struct AIAccount: Identifiable, Codable, Equatable {
     public var cliPath: String?
     public var models: [String]
     public var preferredModel: String?
+    public var modelSelection: String?
     public var activeModelIndex: Int
     public var isActive: Bool
     public var sessionID: String?
@@ -284,7 +285,7 @@ public struct AIAccount: Identifiable, Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case id, name, provider, emailOrIdentity, apiKeyOrToken, cliInstalled, cliPath, models,
              activeModelIndex, isActive, sessionID, workspaceID, profileDirectory, modelsUpdatedAt,
-             catalogSource, exhaustedModelIndices, preferredModel
+             catalogSource, exhaustedModelIndices, preferredModel, modelSelection
     }
     public func encode(to encoder: Encoder) throws {
         guard apiKeyOrToken == nil else {
@@ -298,6 +299,7 @@ public struct AIAccount: Identifiable, Codable, Equatable {
         try c.encodeIfPresent(sessionID, forKey: .sessionID); try c.encodeIfPresent(workspaceID, forKey: .workspaceID)
         try c.encodeIfPresent(profileDirectory, forKey: .profileDirectory); try c.encodeIfPresent(modelsUpdatedAt, forKey: .modelsUpdatedAt)
         try c.encodeIfPresent(preferredModel, forKey: .preferredModel)
+        try c.encodeIfPresent(modelSelection, forKey: .modelSelection)
         try c.encodeIfPresent(catalogSource, forKey: .catalogSource); try c.encode(exhaustedModelIndices, forKey: .exhaustedModelIndices)
     }
 
@@ -315,6 +317,23 @@ public struct AIAccount: Identifiable, Codable, Equatable {
         if cliInstalled || cliPath != nil { return "CLI \(provider.displayName) conectado" }
         if modelsUpdatedAt != nil { return "Conta ativa · modelos carregados" }
         return "Configuração pendente"
+    }
+
+    var selectedCatalogModel: String? {
+        guard let modelSelection, modelSelection != "auto", models.contains(modelSelection) else { return nil }
+        return modelSelection
+    }
+
+    @discardableResult
+    mutating func selectCatalogModel(_ model: String?) -> Bool {
+        if let model {
+            guard let index = models.firstIndex(of: model) else { return false }
+            modelSelection = model
+            activeModelIndex = index
+        } else {
+            modelSelection = "auto"
+        }
+        return true
     }
 
     public var currentModel: String {

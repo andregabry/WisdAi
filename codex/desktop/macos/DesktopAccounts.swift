@@ -446,20 +446,6 @@ enum ProviderTextChatClient {
 }
 
 enum NVIDIAConnectionCheck {
-    enum Model: String, CaseIterable, Identifiable {
-        case mistral = "mistralai/mistral-large-4-1t-a52b"
-        case gemma = "google/gemma-3-4b-it"
-
-        var id: String { rawValue }
-        var name: String {
-            switch self {
-            case .mistral: return "Mistral Large 4"
-            case .gemma: return "Gemma 3 4B"
-            }
-        }
-        var tokenLimit: Int { self == .mistral ? 256 : 8 }
-    }
-
     enum Failure: LocalizedError {
         case missingKey, invalidKey, http(Int), emptyCompletion
 
@@ -485,9 +471,9 @@ enum NVIDIAConnectionCheck {
         return token
     }
 
-    static func verify(model: Model, key: String) async throws {
-        _ = try await ProviderTextChatClient.complete(provider: .nvidia, model: model.rawValue,
-            messages: [.init(role: "user", content: "Reply with just the word OK.")], key: key, maxTokens: model.tokenLimit)
+    static func verify(model: String, key: String) async throws {
+        _ = try await ProviderTextChatClient.complete(provider: .nvidia, model: model,
+            messages: [.init(role: "user", content: "Reply with just the word OK.")], key: key, maxTokens: 256)
     }
 }
 

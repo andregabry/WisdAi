@@ -398,7 +398,8 @@ struct AddAccountModalView: View {
     @State private var isError = false
     @State private var catalog: [String] = []
     @State private var nvidiaProfileKeySaved = false
-    @State private var nvidiaTestModel: NVIDIAConnectionCheck.Model = .mistral
+    @State private var catalogSelection: String?
+    @State private var catalogSelectionTouched = false
     @State private var launchingClaudeLogin = false
     @State private var authSuccess = false
     @State private var showProviderPopover = false
@@ -416,6 +417,9 @@ struct AddAccountModalView: View {
         _accountID = State(initialValue: account.id)
         let isSavedCatalog = account.provider != .nvidia || account.catalogSource == "Catálogo NVIDIA NIM"
         _catalog = State(initialValue: isSavedCatalog ? account.models : [])
+        let previousSelection = workspace.selectedAccount?.id == account.id && !workspace.automaticModelSelection
+            && account.models.contains(workspace.selectedModel) ? workspace.selectedModel : nil
+        _catalogSelection = State(initialValue: account.selectedCatalogModel ?? previousSelection)
         _authSuccess = State(initialValue: account.provider != .claude && account.provider != .nvidia && !account.models.isEmpty)
     }
 
@@ -429,18 +433,18 @@ struct AddAccountModalView: View {
             onClose: onCancel,
             footer: {
                 HStack {
-                    WisdSecondaryButton("Cancelar", action: onCancel)
+                    WisdSecondaryButton(existingAccount == nil ? "Cancelar" : "Fechar", action: onCancel)
                         .keyboardShortcut(.cancelAction)
 
                     Spacer()
 
-                    if provider == .openai {
+                    if provider == .openai && existingAccount == nil {
                         WisdPrimaryButton("Conectar pelo ChatGPT", icon: "person.crop.circle.badge.plus",
                                           disabled: !workspace.ready || workspace.busy || workspace.accountBusy) {
                             workspace.login(additionalAccount: true)
                             onCancel()
                         }
-                    } else {
+                    } else if provider != .openai {
                     WisdPrimaryButton(
                         existingAccount == nil ? "Salvar Conta" : "Salvar Alterações",
                         icon: "checkmark",
@@ -504,8 +508,10 @@ struct AddAccountModalView: View {
                 }
 
                 if provider == .openai {
-                    Text("Escolha a conta na página oficial do ChatGPT. Ela aparecerá no seletor depois que o login terminar e o Codex confirmar a sessão.")
-                        .font(.system(size: 13))
+                    if existingAccount == nil {
+                        Text("Escolha a conta na página oficial do ChatGPT. Ela aparecerá no seletor depois que o login terminar e o Codex confirmar a sessão.")
+                            .font(.system(size: 13))
+                    }
                 } else {
                 if provider != .nvidia && provider != .apinex {
                 HStack(spacing: 8) {
@@ -575,20 +581,9 @@ struct AddAccountModalView: View {
                             Label("Chave deste perfil salva no Chaves do macOS", systemImage: "checkmark.circle")
                                 .font(.system(size: 12))
                         }
-                        Picker("Modelo de teste", selection: $nvidiaTestModel) {
-                            ForEach(NVIDIAConnectionCheck.Model.allCases) { model in
-                                Text(model.name).tag(model)
-                            }
-                        }
-                        .disabled(connecting)
-                        HStack(spacing: 12) {
-                            if existingAccount != nil {
-                                Button("Salvar chave NVIDIA", action: saveNVIDIAProfileKey)
-                                    .disabled(connecting || password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            }
-                            Button("Testar geração com NVIDIA", action: testNVIDIAGeneration)
-                                .disabled(connecting || !password.isEmpty)
-                                .help("Envia um pedido curto com a chave salva para \(nvidiaTestModel.name).")
+                        if existingAccount != nil {
+                            Button("Salvar chave NVIDIA", action: saveNVIDIAProfileKey)
+                                .disabled(connecting || password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     } else {
                     VStack(alignment: .leading, spacing: 5) {
@@ -641,30 +636,10 @@ struct AddAccountModalView: View {
                     }
                 }
 
-                // 4. Modelos Desta Conta
-                if !catalog.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("\(catalog.count) modelos disponíveis para esta conta:")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(WisdTheme.ink(scheme))
-
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 125))], spacing: 6) {
-                            ForEach(catalog, id: \.self) { model in
-                                Text(AIProvider.modelDisplayName(for: model))
-                                    .font(.system(size: 11, weight: .medium))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 5)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(WisdTheme.elevated(scheme), in: RoundedRectangle(cornerRadius: 8))
-                                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(WisdTheme.border(scheme), lineWidth: 1))
-                                    .foregroundStyle(WisdTheme.ink(scheme))
-                            }
-                        }
-                    }
-                    .padding(12)
-                    .background(WisdTheme.elevated(scheme), in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(WisdTheme.border(scheme), lineWidth: 1))
                 }
+
+                if !catalog.isEmpty {
+                    catalogSection
                 }
             }
         }
@@ -685,11 +660,60 @@ struct AddAccountModalView: View {
             if existingAccount == nil {
                 name = "\(provider.displayName) - Conta"
                 catalog = []
+                catalogSelection = nil
+                catalogSelectionTouched = false
                 password = ""
                 notice = nil
                 isError = false
                 authSuccess = false
             }
+        }
+    }
+
+    private var activeCatalogModel: String? {
+        catalogSelection.flatMap { catalog.contains($0) ? $0 : nil }
+    }
+
+    private var catalogSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Modelos da conta · \(catalog.count)")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(WisdTheme.ink(scheme))
+                Spacer()
+                if provider == .nvidia {
+                    Button("Testar modelo ativo", action: testNVIDIAGeneration)
+                        .disabled(connecting || !password.isEmpty || activeCatalogModel == nil)
+                }
+            }
+
+            LazyVStack(spacing: 3) {
+                WisdSelectableRow(icon: "wand.and.stars", title: "Automático",
+                                  selected: activeCatalogModel == nil) {
+                    selectCatalogModel(nil)
+                }
+                ForEach(Array(catalog.enumerated()), id: \.offset) { _, model in
+                    let title = AIProvider.modelDisplayName(for: model)
+                    let isActive = activeCatalogModel == model
+                    WisdSelectableRow(title: title, subtitle: title == model ? nil : model,
+                                      selected: isActive, badge: isActive ? "Ativo" : nil,
+                                      badgeColor: WisdTheme.success) {
+                        selectCatalogModel(model)
+                    }
+                }
+            }
+            .disabled(workspace.busy || workspace.accountBusy)
+        }
+        .padding(12)
+        .background(WisdTheme.elevated(scheme), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(WisdTheme.border(scheme), lineWidth: 1))
+    }
+
+    private func selectCatalogModel(_ model: String?) {
+        catalogSelection = model
+        catalogSelectionTouched = true
+        if let account = existingAccount, provider != .apinex || password.isEmpty {
+            workspace.chooseCatalogModel(model, accountID: account.id, refreshedCatalog: catalog)
         }
     }
 
@@ -734,8 +758,9 @@ struct AddAccountModalView: View {
     }
 
     private func testNVIDIAGeneration() {
+        guard let model = activeCatalogModel else { return }
         let id = accountID
-        let model = nvidiaTestModel
+        let title = AIProvider.modelDisplayName(for: model)
         connecting = true
         isError = false
         authSuccess = false
@@ -746,9 +771,9 @@ struct AddAccountModalView: View {
                 let key = try await Task.detached {
                     try AccountKeychain.nvidiaAPIKey(accountID: id)
                 }.value
-                notice = "Aguardando resposta de \(model.name)…"
+                notice = "Aguardando resposta de \(title)…"
                 try await NVIDIAConnectionCheck.verify(model: model, key: key)
-                notice = "A NVIDIA gerou uma resposta com \(model.name)."
+                notice = "A NVIDIA gerou uma resposta com \(title)."
                 authSuccess = true
             } catch {
                 isError = true
@@ -838,7 +863,8 @@ struct AddAccountModalView: View {
             } else if provider != .claude && provider != .nvidia && provider != .apinex && !password.isEmpty {
                 try AccountKeychain.saveAccountPassword(password, accountID: accountID)
             }
-            var account = existingAccount ?? AIAccount(name: name, provider: provider, cliInstalled: false)
+            var account = workspace.localDataRef?.aiAccounts.first { $0.id == accountID }
+                ?? existingAccount ?? AIAccount(name: name, provider: provider, cliInstalled: false)
             account.id = accountID
             account.name = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "\(provider.displayName) - Conta"
@@ -859,7 +885,12 @@ struct AddAccountModalView: View {
                 }
             }
 
+            if catalogSelectionTouched { account.selectCatalogModel(activeCatalogModel) }
             onAdd(account)
+            if let existingAccount, catalogSelectionTouched, workspace.selectedAccount?.id == existingAccount.id {
+                workspace.applyCatalogSelection(account)
+                workspace.selectedAccount = account
+            }
         } catch {
             isError = true
             notice = error.localizedDescription

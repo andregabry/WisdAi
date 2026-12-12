@@ -76,6 +76,17 @@ struct StateSmoke {
         nvidia.modelsUpdatedAt = Date()
         nvidia.catalogSource = "Catálogo NVIDIA NIM"
         precondition(nvidia.supportsExecution && nvidia.connectionLabel == "API de chat · 1 modelos")
+        nvidia.models = ["nvidia/nemotron", "google/gemma-3-4b-it", "mistralai/mistral-large-4-1t-a52b"]
+        var another = AIAccount(name: "Other", provider: .openai, models: ["gpt-6-astra"])
+        let didSelect = nvidia.selectCatalogModel("mistralai/mistral-large-4-1t-a52b")
+        let didReject = nvidia.selectCatalogModel("gpt-6-astra")
+        let didSetAutomatic = another.selectCatalogModel(nil)
+        precondition(didSelect && !didReject && didSetAutomatic)
+        let selectionRoundTrip = try JSONDecoder().decode(AIAccount.self, from: JSONEncoder().encode(nvidia))
+        precondition(selectionRoundTrip.selectedCatalogModel == "mistralai/mistral-large-4-1t-a52b")
+        precondition(selectionRoundTrip.currentModel == selectionRoundTrip.selectedCatalogModel)
+        precondition(another.modelSelection == "auto" && another.selectedCatalogModel == nil)
+
         do { _ = try ProviderCatalogClient.endpoint(for: .claude); preconditionFailure("Unsupported endpoint allowed") }
         catch CatalogError.unsupported { }
         let credentialID = UUID()

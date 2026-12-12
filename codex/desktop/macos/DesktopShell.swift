@@ -1602,7 +1602,7 @@ struct DesktopView: View {
                                               selected: workspace.automaticModelSelection) {
                                 workspace.chooseModel(nil)
                             }
-                            ForEach(Array(accountModels.enumerated()), id: \.offset) { index, modelName in
+                            ForEach(Array(accountModels.enumerated()), id: \.offset) { _, modelName in
                                 let metric = currentAcc.flatMap { workspace.quotaStore.metrics(accountID: $0.id, modelID: modelName) }
                                 let modelAvail: QuotaAvailability = {
                                     guard let acc = currentAcc else { return .unknown }
@@ -1617,15 +1617,10 @@ struct DesktopView: View {
 
                                 HStack(spacing: 4) {
                                     Button {
-                                        workspace.chooseModel(modelName)
-                                        if var acc = currentAcc {
-                                            let filteredCatalog = acc.models.filter { acc.provider.ownsModel($0) }
-                                            if !filteredCatalog.isEmpty && filteredCatalog.count != acc.models.count {
-                                                acc.models = filteredCatalog
-                                            }
-                                            acc.activeModelIndex = acc.models.firstIndex(of: modelName) ?? index
-                                            local.addAccount(acc)
-                                            workspace.selectedAccount = acc
+                                        if let account = currentAcc {
+                                            workspace.chooseCatalogModel(modelName, accountID: account.id, refreshedCatalog: accountModels)
+                                        } else {
+                                            workspace.chooseModel(modelName)
                                         }
                                     } label: {
                                         HStack(spacing: 10) {
@@ -1649,8 +1644,8 @@ struct DesktopView: View {
                                                 tokens: metric?.totalTokensConsumed ?? 0
                                             )
                                             if isSelected {
-                                                Image(systemName: "checkmark")
-                                                    .font(.system(size: 12.5, weight: .bold))
+                                                Label("Ativo", systemImage: "checkmark")
+                                                    .font(.system(size: 11, weight: .semibold))
                                                     .foregroundStyle(WisdTheme.iconAccent)
                                             }
                                         }

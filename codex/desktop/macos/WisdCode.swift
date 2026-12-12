@@ -658,8 +658,32 @@ final class Workspace: ObservableObject {
     }
 
     func chooseModel(_ model: String?) {
-        automaticModelSelection = model == nil
-        if let model { selectedModel = model }
+        guard let account = selectedAccount ?? localDataRef?.activeAccount else {
+            automaticModelSelection = model == nil
+            if let model { selectedModel = model }
+            return
+        }
+        chooseCatalogModel(model, accountID: account.id)
+    }
+
+    func chooseCatalogModel(_ model: String?, accountID: UUID, refreshedCatalog: [String]? = nil) {
+        guard let local = localDataRef, var account = local.aiAccounts.first(where: { $0.id == accountID }) else { return }
+        if let refreshedCatalog, let model, !account.models.contains(model), refreshedCatalog.contains(model) {
+            local.syncModels(accountID: accountID, models: refreshedCatalog, source: account.catalogSource ?? account.provider.displayName)
+            account = local.aiAccounts.first { $0.id == accountID } ?? account
+        }
+        guard account.selectCatalogModel(model) else { return }
+        local.addAccount(account)
+        if (selectedAccount ?? local.activeAccount)?.id == accountID {
+            selectedAccount = account
+            applyCatalogSelection(account)
+        }
+    }
+
+    func applyCatalogSelection(_ account: AIAccount) {
+        let explicit = account.selectedCatalogModel
+        automaticModelSelection = explicit == nil
+        selectedModel = explicit ?? account.currentModel
     }
 
     private func eligibleAccounts(_ accounts: [AIAccount], selected: AIAccount?) -> [AIAccount] {
@@ -1279,6 +1303,7 @@ final class Workspace: ObservableObject {
             }
             self.localDataRef?.syncSessions(self.accountChoices, profile: self.backendProfile)
             if let preferredActive = self.localDataRef?.activeAccount {
+                if self.selectedAccount?.id != preferredActive.id { self.applyCatalogSelection(preferredActive) }
                 self.selectedAccount = preferredActive
             } else if let openAIActive = self.localDataRef?.aiAccounts.first(where: { $0.provider == .openai && $0.isActive && $0.sessionID != nil }) {
                 self.selectedAccount = openAIActive
@@ -4998,10 +5023,7 @@ final class Workspace: ObservableObject {
         }
         localDataRef?.setActiveAccount(id: account.id)
         selectedAccount = account
-        let validModel = UsageQuotaStore.isModelCompatible(account.currentModel, with: account) && account.currentModel != "auto"
-            ? account.currentModel
-            : (account.models.first ?? account.provider.defaultModels.first ?? "auto")
-        selectedModel = validModel
+        applyCatalogSelection(account)
         if account.provider == .openai, let sessionID = account.sessionID,
            let choice = accountChoices.first(where: { $0.id == sessionID && $0.workspaceID == account.workspaceID }) {
             if !choice.active { switchAccount(choice) } else { loadModels() }
@@ -5535,7 +5557,9 @@ struct WisdAIApp: App {
                     liveCoordinator.attachWorkspace(workspace)
                     if let active = local.activeAccount {
                         workspace.selectedAccount = active
-                        if !UsageQuotaStore.isModelCompatible(workspace.selectedModel, with: active) || workspace.selectedModel == "auto" {
+                        if active.modelSelection != nil {
+                            workspace.applyCatalogSelection(active)
+                        } else if !UsageQuotaStore.isModelCompatible(workspace.selectedModel, with: active) || workspace.selectedModel == "auto" {
                             let valid = UsageQuotaStore.isModelCompatible(active.currentModel, with: active) && active.currentModel != "auto"
                                 ? active.currentModel
                                 : (active.models.first ?? active.provider.defaultModels.first ?? "auto")
