@@ -278,7 +278,19 @@ final class ProviderCatalogClient: NSObject, URLSessionTaskDelegate, @unchecked 
 }
 
 enum NVIDIAConnectionCheck {
-    static let model = "google/gemma-3-4b-it"
+    enum Model: String, CaseIterable, Identifiable {
+        case mistral = "mistralai/mistral-large-4-1t-a52b"
+        case gemma = "google/gemma-3-4b-it"
+
+        var id: String { rawValue }
+        var name: String {
+            switch self {
+            case .mistral: return "Mistral Large 4"
+            case .gemma: return "Gemma 3 4B"
+            }
+        }
+        var tokenLimit: Int { self == .mistral ? 256 : 8 }
+    }
 
     enum Failure: LocalizedError {
         case missingKey, invalidKey, http(Int), emptyCompletion
@@ -305,7 +317,7 @@ enum NVIDIAConnectionCheck {
         return token
     }
 
-    static func verify(key: String) async throws {
+    static func verify(model: Model, key: String) async throws {
         let token = try validatedKey(key)
         var request = URLRequest(url: URL(string: "https://integrate.api.nvidia.com/v1/chat/completions")!)
         request.httpMethod = "POST"
@@ -313,9 +325,9 @@ enum NVIDIAConnectionCheck {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 30
         request.httpBody = try JSONSerialization.data(withJSONObject: [
-            "model": model,
+            "model": model.rawValue,
             "messages": [["role": "user", "content": "Reply with just the word OK."]],
-            "max_tokens": 8,
+            "max_tokens": model.tokenLimit,
             "temperature": 0,
             "stream": false
         ])

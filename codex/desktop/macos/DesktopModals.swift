@@ -398,6 +398,7 @@ struct AddAccountModalView: View {
     @State private var isError = false
     @State private var catalog: [String] = []
     @State private var nvidiaProfileKeySaved = false
+    @State private var nvidiaTestModel: NVIDIAConnectionCheck.Model = .mistral
     @State private var launchingClaudeLogin = false
     @State private var authSuccess = false
     @State private var showProviderPopover = false
@@ -562,6 +563,12 @@ struct AddAccountModalView: View {
                             Label("Chave deste perfil salva no Chaves do macOS", systemImage: "checkmark.circle")
                                 .font(.system(size: 12))
                         }
+                        Picker("Modelo de teste", selection: $nvidiaTestModel) {
+                            ForEach(NVIDIAConnectionCheck.Model.allCases) { model in
+                                Text(model.name).tag(model)
+                            }
+                        }
+                        .disabled(connecting)
                         HStack(spacing: 12) {
                             if existingAccount != nil {
                                 Button("Salvar chave NVIDIA", action: saveNVIDIAProfileKey)
@@ -569,7 +576,7 @@ struct AddAccountModalView: View {
                             }
                             Button("Testar geração com NVIDIA", action: testNVIDIAGeneration)
                                 .disabled(connecting || !password.isEmpty)
-                                .help("Envia um pedido curto com a chave salva para \(NVIDIAConnectionCheck.model).")
+                                .help("Envia um pedido curto com a chave salva para \(nvidiaTestModel.name).")
                         }
                     } else {
                     VStack(alignment: .leading, spacing: 5) {
@@ -715,6 +722,7 @@ struct AddAccountModalView: View {
 
     private func testNVIDIAGeneration() {
         let id = accountID
+        let model = nvidiaTestModel
         connecting = true
         isError = false
         authSuccess = false
@@ -725,9 +733,9 @@ struct AddAccountModalView: View {
                 let key = try await Task.detached {
                     try AccountKeychain.nvidiaAPIKey(accountID: id)
                 }.value
-                notice = "Aguardando resposta de \(NVIDIAConnectionCheck.model)…"
-                try await NVIDIAConnectionCheck.verify(key: key)
-                notice = "A NVIDIA gerou uma resposta com \(NVIDIAConnectionCheck.model)."
+                notice = "Aguardando resposta de \(model.name)…"
+                try await NVIDIAConnectionCheck.verify(model: model, key: key)
+                notice = "A NVIDIA gerou uma resposta com \(model.name)."
                 authSuccess = true
             } catch {
                 isError = true
