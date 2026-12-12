@@ -1493,11 +1493,14 @@ struct DesktopView: View {
                 WisdPopoverSection("Conta Conectada") {
                     ScrollView {
                         VStack(spacing: 4) {
-                            ForEach(local.visibleAccounts) { acc in
+                            let accounts = local.visibleAccounts
+                            let handoffTargets = Set(accounts.filter(workspace.canHandoffToAccount).map(\.id))
+                            let orderedAccounts = accounts.filter { handoffTargets.contains($0.id) }
+                                + accounts.filter { !handoffTargets.contains($0.id) }
+                            ForEach(orderedAccounts) { acc in
                                 let snap = workspace.quotaStore.accountSnapshot(for: acc.id)
                                 let canRun = workspace.isAccountExecutableNow(acc)
-                                let providerSwitch = workspace.isProviderHandoffTarget(acc)
-                                let canHandoff = providerSwitch && workspace.canHandoffToAccount(acc)
+                                let canHandoff = handoffTargets.contains(acc.id)
                                 let accAvail = snap?.availability ?? ((acc.models.isEmpty || acc.hasAvailableModels) ? .unknown : .exhausted)
                                 let isSelected = (workspace.selectedAccount?.id == acc.id) || (workspace.selectedAccount == nil && acc.isActive)
                                 let statusBadge: (String?, Color) = {
