@@ -1,4 +1,5 @@
 import Foundation
+import LocalAuthentication
 import Security
 
 /// Only credentials explicitly entered into WisdAI are stored here. Provider CLI
@@ -18,10 +19,15 @@ enum AccountKeychain {
         }
         guard status == errSecSuccess else { throw CatalogError.keychain(status) }
     }
-    static func read(accountID: UUID) throws -> String {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+    static func read(accountID: UUID, allowInteraction: Bool = true) throws -> String {
+        var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                     kSecAttrService as String: service, kSecAttrAccount as String: accountID.uuidString,
                                     kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
+        if !allowInteraction {
+            let context = LAContext()
+            context.interactionNotAllowed = true
+            query[kSecUseAuthenticationContext as String] = context
+        }
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         guard status == errSecSuccess, let data = result as? Data, let value = String(data: data, encoding: .utf8) else {
@@ -51,11 +57,16 @@ enum AccountKeychain {
         guard status == errSecSuccess else { throw CatalogError.keychain(status) }
     }
 
-    static func readProviderKey(provider: AIProvider) -> String? {
+    static func readProviderKey(provider: AIProvider, allowInteraction: Bool = true) -> String? {
         let account = "provider-api-key-\(provider.rawValue)"
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+        var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                     kSecAttrService as String: service, kSecAttrAccount as String: account,
                                     kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
+        if !allowInteraction {
+            let context = LAContext()
+            context.interactionNotAllowed = true
+            query[kSecUseAuthenticationContext as String] = context
+        }
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         guard status == errSecSuccess, let data = result as? Data, let value = String(data: data, encoding: .utf8) else {

@@ -1220,14 +1220,12 @@ final class Workspace: ObservableObject {
         for acc in accountsSnapshot {
             let interval = now.timeIntervalSince(lastAPIHeaderProbe[acc.id] ?? .distantPast)
             guard force || interval >= 25 else { continue }
+            guard acc.provider != .gemini else { continue }
             guard acc.provider != .openai || acc.sessionID == nil else { continue }
 
-            let key = (try? AccountKeychain.read(accountID: acc.id))
-                ?? AccountKeychain.readProviderKey(provider: acc.provider)
-                ?? AccountKeychain.readAccountPassword(accountID: acc.id)
+            let key = (try? AccountKeychain.read(accountID: acc.id, allowInteraction: false))
+                ?? AccountKeychain.readProviderKey(provider: acc.provider, allowInteraction: false)
             guard let key, !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            // Evita chamar HTTP /models para senhas de login de CLI Google/Antigravity quando não é API Key
-            if acc.provider == .gemini { continue }
 
             lastAPIHeaderProbe[acc.id] = now
             let modelsList = acc.models.isEmpty ? acc.provider.defaultModels : acc.models
