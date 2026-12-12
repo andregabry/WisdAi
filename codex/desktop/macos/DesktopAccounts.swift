@@ -100,6 +100,10 @@ enum AccountKeychain {
     }
 
     static func readAccountPassword(accountID: UUID) -> String? {
+        try? readLegacyAccountSecret(accountID: accountID)
+    }
+
+    private static func readLegacyAccountSecret(accountID: UUID) throws -> String {
         let account = "account-pass-\(accountID.uuidString)"
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                     kSecAttrService as String: service, kSecAttrAccount as String: account,
@@ -107,9 +111,25 @@ enum AccountKeychain {
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         guard status == errSecSuccess, let data = result as? Data, let value = String(data: data, encoding: .utf8) else {
-            return nil
+            throw CatalogError.keychain(status)
         }
         return value
+    }
+
+    static func nvidiaAPIKey(accountID: UUID) throws -> String {
+        do {
+            return try read(accountID: accountID)
+        } catch CatalogError.keychain(let status) where status == errSecItemNotFound {
+            // Previous versions stored the NVIDIA key in the account's password entry.
+        }
+        do {
+            let legacy = try readLegacyAccountSecret(accountID: accountID).trimmingCharacters(in: .whitespacesAndNewlines)
+            if legacy.hasPrefix("nvapi-") { return legacy }
+        } catch CatalogError.keychain(let status) where status == errSecItemNotFound {
+            // The provider-level key can also be configured in Settings.
+        }
+        if let key = readProviderKey(provider: .nvidia) { return key }
+        throw NVIDIAConnectionCheck.Failure.missingKey
     }
 
     static func deleteAccountPassword(accountID: UUID) throws {
@@ -244,6 +264,65 @@ final class ProviderCatalogClient: NSObject, URLSessionTaskDelegate, @unchecked 
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         // Never forward a provider credential to a redirect target.
         completionHandler(nil)
+    }
+}
+
+enum NVIDIAConnectionCheck {
+    static let model = "google/gemma-3-4b-it"
+
+    enum Failure: LocalizedError {
+        case missingKey, invalidKey, http(Int), emptyCompletion
+
+        var errorDescription: String? {
+            switch self {
+            case .missingKey: return "Informe uma chave de API NVIDIA NIM para testar a geração."
+            case .invalidKey: return "Informe uma chave de API NVIDIA que comece com nvapi-."
+            case .http(401): return "A NVIDIA recusou a chave de API (HTTP 401)."
+            case .http(403): return "A chave da NVIDIA não tem acesso a este modelo (HTTP 403)."
+            case .http(402): return "A conta NVIDIA não tem créditos disponíveis (HTTP 402)."
+            case .http(404): return "O modelo de teste está indisponível neste endpoint (HTTP 404)."
+            case .http(429): return "A NVIDIA informou um limite de uso (HTTP 429)."
+            case .http(let status): return "A NVIDIA retornou HTTP \(status) no teste de geração."
+            case .emptyCompletion: return "A NVIDIA aceitou o pedido, mas não retornou texto de resposta."
+            }
+        }
+    }
+
+    static func verify(key: String) async throws {
+        let token = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard token.hasPrefix("nvapi-") && token.count > 6 else { throw Failure.invalidKey }
+        var request = URLRequest(url: URL(string: "https://integrate.api.nvidia.com/v1/chat/completions")!)
+        request.httpMethod = "POST"
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 30
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "model": model,
+            "messages": [["role": "user", "content": "Reply with just the word OK."]],
+            "max_tokens": 8,
+            "temperature": 0,
+            "stream": false
+        ])
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        let session = URLSession(configuration: configuration, delegate: ProviderCatalogClient(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let (data, response) = try await session.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else { throw Failure.http(status) }
+        struct Completion: Decodable {
+            struct Choice: Decodable {
+                struct Message: Decodable { let content: String? }
+                let message: Message
+            }
+            let choices: [Choice]
+        }
+        guard let completion = try? JSONDecoder().decode(Completion.self, from: data),
+              completion.choices.contains(where: {
+                  !($0.message.content?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+              }) else { throw Failure.emptyCompletion }
     }
 }
 

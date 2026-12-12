@@ -565,6 +565,9 @@ struct AddAccountModalView: View {
                                 catalogChecked = false
                                 authSuccess = false
                             }
+                        Button("Testar geração com NVIDIA", action: testNVIDIAGeneration)
+                            .disabled(connecting)
+                            .help("Envia um pedido curto de teste para \(NVIDIAConnectionCheck.model).")
                     } else {
                     VStack(alignment: .leading, spacing: 5) {
                         Text("Usuário ou E-mail da Conta")
@@ -679,6 +682,29 @@ struct AddAccountModalView: View {
                 notice = "Conclua a entrada no navegador e volte para verificar a sessão."
             } catch {
                 guard provider == .claude else { return }
+                isError = true
+                notice = error.localizedDescription
+            }
+        }
+    }
+
+    private func testNVIDIAGeneration() {
+        let enteredKey = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        let id = accountID
+        connecting = true
+        isError = false
+        authSuccess = false
+        notice = "Aguardando resposta de \(NVIDIAConnectionCheck.model)…"
+        Task { @MainActor in
+            defer { connecting = false }
+            do {
+                let key = try await Task.detached {
+                    try enteredKey.isEmpty ? AccountKeychain.nvidiaAPIKey(accountID: id) : enteredKey
+                }.value
+                try await NVIDIAConnectionCheck.verify(key: key)
+                notice = "A NVIDIA gerou uma resposta com \(NVIDIAConnectionCheck.model)."
+                authSuccess = true
+            } catch {
                 isError = true
                 notice = error.localizedDescription
             }
