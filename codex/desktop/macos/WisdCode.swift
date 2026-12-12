@@ -2009,8 +2009,10 @@ final class Workspace: ObservableObject {
         busy = (activeTasks[id] != nil)
         if isBackgroundThread(id) { return }
         request("thread/read", ["threadId": id, "includeTurns": true]) { [weak self] response in
-            guard let self, self.selected == id,
-                  let thread = self.accept(response)?["thread"] as? JSON else { return }
+            guard let self, self.selected == id else { return }
+            // A local conversation may belong to a different authenticated backend.
+            let result = cached.isEmpty ? self.accept(response) : response["result"] as? JSON
+            guard let thread = result?["thread"] as? JSON else { return }
             self.loadedHistories.insert(id)
             self.knownLastTurns[id] = (thread["turns"] as? [JSON])?.last?["id"] as? String
             let serverTurns = (thread["turns"] as? [JSON] ?? [])
@@ -2024,7 +2026,7 @@ final class Workspace: ObservableObject {
                     return items.compactMap { self.historyMessage($0, turnId: turnId, skipExitedReview: hasAgentMessage) }
                 }
                 let localMsgs = ChatStorage.shared.loadMessages(for: id)
-                let usesHybridOrCLI = self.conversations.first(where: { $0.id == id })?.agyConversationId != nil
+                let usesHybridOrCLI = self.hasCLIHistory(in: id, messages: localMsgs)
                 let localHasReplies = localMsgs.contains { $0.author != "Você" && $0.kind == .text }
                 let serverHasReplies = msgs.contains { $0.author != "Você" && $0.kind == .text }
                 // Protege o histórico local completo armazenado no SQLite contra sobrescrita por turnos parciais do motor
@@ -2164,7 +2166,7 @@ final class Workspace: ObservableObject {
         )
     }
 
-    static func buildPriorConversationContextPrompt(priorMessages: [Message], currentTask: String) -> String {
+    static func buildPriorConversationContextPrompt(priorMessages: [Message], currentTask: String, isEdit: Bool = true) -> String {
         guard !priorMessages.isEmpty else { return currentTask }
         var lines = ["Contexto da conversa até este ponto:"]
         for msg in priorMessages.suffix(16) {
@@ -2174,18 +2176,38 @@ final class Workspace: ObservableObject {
             lines.append("\(msg.author): \(snippet)")
         }
         lines.append("")
-        lines.append("Mensagem editada do usuário (considere apenas o histórico acima, desconsidere qualquer interação posterior): \(currentTask)")
+        let label = isEdit
+            ? "Mensagem editada do usuário (considere apenas o histórico acima, desconsidere qualquer interação posterior)"
+            : "Solicitação atual do usuário"
+        lines.append("\(label): \(currentTask)")
         return lines.joined(separator: "\n")
     }
 
-    private func migrateThreadID(from oldId: String, to newId: String) {
+    private func hasCLIHistory(in threadID: String, messages: [Message]) -> Bool {
+        conversations.first(where: { $0.id == threadID })?.agyConversationId != nil ||
+            messages.contains { $0.author == "Você" && $0.subKind == "cliRequest" }
+    }
+
+    static func priorMessagesForContinuation(_ messages: [Message], task: String, requestAlreadyInHistory: Bool) -> [Message] {
+        let visible = messages.filter {
+            $0.kind == .text && ["Você", "WisdAI", "WisdCode"].contains($0.author)
+        }
+        guard requestAlreadyInHistory,
+              let index = visible.lastIndex(where: { $0.author == "Você" }),
+              visible[index].text == task || visible[index].text.hasPrefix(task + "\n") else {
+            return visible
+        }
+        return Array(visible[..<index])
+    }
+
+    private func migrateThreadID(from oldId: String, to newId: String, preserveCLISession: Bool = false) {
         guard oldId != newId else { return }
         let currentMessages = self.messages
         var updatedConv: Conversation?
         if let idx = conversations.firstIndex(where: { $0.id == oldId }) {
             var conv = conversations[idx]
             conv.id = newId
-            conv.agyConversationId = nil
+            if !preserveCLISession { conv.agyConversationId = nil }
             conv.lastUpdated = Date()
             conversations[idx] = conv
             updatedConv = conv
@@ -2193,11 +2215,11 @@ final class Workspace: ObservableObject {
         if let pinIdx = localDataRef?.pinnedThreads.firstIndex(of: oldId) {
             localDataRef?.pinnedThreads[pinIdx] = newId
         }
-        ChatStorage.shared.deleteThread(oldId)
         if let updatedConv {
             ChatStorage.shared.upsertConversation(updatedConv)
         }
         ChatStorage.shared.saveMessages(currentMessages, for: newId)
+        ChatStorage.shared.deleteThread(oldId)
         if selected == oldId {
             selected = newId
             ChatStorage.shared.setLastSelectedThreadId(newId)
@@ -2702,7 +2724,6 @@ final class Workspace: ObservableObject {
             if FileManager.default.isExecutableFile(atPath: agyCLI) {
                 let id = existingThreadId ?? UUID().uuidString
                 selected = id
-                resumed = id
                 executeCLITurn(
                     id: id,
                     task: task,
@@ -2732,7 +2753,6 @@ final class Workspace: ObservableObject {
             if let cli = claudeCLI, FileManager.default.isExecutableFile(atPath: cli) {
                 let id = existingThreadId ?? UUID().uuidString
                 selected = id
-                resumed = id
                 executeCLITurn(
                     id: id,
                     task: task,
@@ -2806,6 +2826,11 @@ final class Workspace: ObservableObject {
         busy = true
         error = nil
         streamedItems = [:]
+        let priorMessages = Self.priorMessagesForContinuation(messages, task: task, requestAlreadyInHistory: skipAddingUserMessage)
+        let carriesCLIHistory = existingThreadId.map { hasCLIHistory(in: $0, messages: messages) } ?? false
+        let contextualInstruction = Self.buildPriorConversationContextPrompt(
+            priorMessages: priorMessages, currentTask: instruction, isEdit: false
+        )
 
         let startOrResume = { [weak self] in
             guard let self else { return }
@@ -2814,7 +2839,7 @@ final class Workspace: ObservableObject {
             let safety: JSON = ["cwd": activeCwd, "sandbox": sandbox,
                                 "approvalPolicy": effectiveMode == 2 ? "never" : "on-request"]
             if let existing = existingThreadId, self.resumed == existing {
-                self.startTurn(existing, task, instructionOverride: instruction, modelOverride: sanitizedModel, skipAddingUserMessage: skipAddingUserMessage, forceReadOnly: forceReadOnly)
+                self.startTurn(existing, task, instructionOverride: carriesCLIHistory ? contextualInstruction : instruction, modelOverride: sanitizedModel, skipAddingUserMessage: skipAddingUserMessage, forceReadOnly: forceReadOnly)
                 return
             }
             var parameters = safety
@@ -2828,6 +2853,9 @@ final class Workspace: ObservableObject {
                         return
                     }
                     self.error = nil
+                    if let existingThreadId, existingThreadId != id {
+                        self.migrateThreadID(from: existingThreadId, to: id, preserveCLISession: true)
+                    }
                     self.selected = id
                     self.resumed = id
                     self.loadedHistories.insert(id)
@@ -2837,11 +2865,8 @@ final class Workspace: ObservableObject {
                         let newConv = Conversation(id: id, title: convTitle.isEmpty ? "Nova conversa" : convTitle, cwd: activeCwd)
                         self.conversations.insert(newConv, at: 0)
                     }
-                    let priorMsgs = self.messages.filter { $0.kind == .text }
-                    let fallbackInstruction: String? = (existingThreadId != nil && priorMsgs.count > 1)
-                        ? Self.buildPriorConversationContextPrompt(priorMessages: Array(priorMsgs.dropLast()), currentTask: instruction)
-                        : instruction
-                    self.startTurn(id, task, instructionOverride: fallbackInstruction, modelOverride: sanitizedModel, cwdOverride: activeCwd, skipAddingUserMessage: skipAddingUserMessage, forceReadOnly: forceReadOnly)
+                    let needsLocalContext = carriesCLIHistory || existingThreadId.map { $0 != id } == true
+                    self.startTurn(id, task, instructionOverride: needsLocalContext ? contextualInstruction : instruction, modelOverride: sanitizedModel, cwdOverride: activeCwd, skipAddingUserMessage: skipAddingUserMessage, forceReadOnly: forceReadOnly)
                 }
                 if let thread = (response["result"] as? JSON)?["thread"] as? JSON {
                     handleThreadReady(thread)
@@ -3797,9 +3822,14 @@ final class Workspace: ObservableObject {
     ) {
         unseenCompletedThreads.remove(id)
         ensureConversationRegistered(id: id, title: task, cwd: projectURL?.path ?? "")
+        let priorMessages = Self.priorMessagesForContinuation(messages, task: task, requestAlreadyInHistory: skipAddingUserMessage)
         let names = attachments.map(\.name).joined(separator: ", ")
         if !skipAddingUserMessage {
-            messages.append(Message(author: "Você", text: [task, names].filter { !$0.isEmpty }.joined(separator: "\n")))
+            messages.append(Message(author: "Você", text: [task, names].filter { !$0.isEmpty }.joined(separator: "\n"), subKind: "cliRequest"))
+            persistCurrentMessages()
+        } else if let index = messages.lastIndex(where: { $0.author == "Você" }),
+                  messages[index].text == task || messages[index].text.hasPrefix(task + "\n") {
+            messages[index].subKind = "cliRequest"
             persistCurrentMessages()
         }
         let attachedPaths: [String] = attachments.compactMap { att in
@@ -3874,7 +3904,6 @@ final class Workspace: ObservableObject {
             effectiveInstruction += "\n\n[Arquivos anexados: \(attachedPaths.joined(separator: ", "))]"
         }
         let existingAgyId = isAgy ? self.conversations.first(where: { $0.id == id })?.agyConversationId : nil
-        let hasActiveAgySession = isAgy && !(existingAgyId ?? "").isEmpty
 
         if isAgy {
             args.append(contentsOf: ["--output-format", "stream-json"])
@@ -3896,15 +3925,9 @@ final class Workspace: ObservableObject {
             effectiveInstruction = "[Esforço de raciocínio: \(reasoningLevel.title) (\(reasoningLevel.effortValue))]\n" + effectiveInstruction
         }
 
-        if !hasActiveAgySession {
-            let textMessages = self.messages.filter { $0.kind == .text && !$0.text.isEmpty }
-            if textMessages.count > 1 {
-                effectiveInstruction = Self.buildPriorConversationContextPrompt(
-                    priorMessages: Array(textMessages.dropLast()),
-                    currentTask: effectiveInstruction
-                )
-            }
-        }
+        effectiveInstruction = Self.buildPriorConversationContextPrompt(
+            priorMessages: priorMessages, currentTask: effectiveInstruction, isEdit: false
+        )
         args.append(contentsOf: ["-p", effectiveInstruction])
         if let finalModel = effectiveModel, !finalModel.isEmpty && finalModel != "auto" {
             args.append(contentsOf: ["--model", finalModel])

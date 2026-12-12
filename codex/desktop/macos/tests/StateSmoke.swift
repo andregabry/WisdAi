@@ -218,6 +218,22 @@ struct StateSmoke {
         precondition(!editPrompt.contains("Segunda resposta antiga") && !editPrompt.contains("Terceira pergunta"))
         precondition(editPrompt.contains("Segunda pergunta corrigida"))
 
+        let cliReply = Message(author: "WisdAI", text: "Resposta criada no Gemini")
+        let currentRequest = Message(author: "Você", text: "Retome a tarefa")
+        let handoffHistory = [m1, cliReply, Message(author: "Sistema", text: "Aviso interno")]
+        let freshContext = Workspace.priorMessagesForContinuation(
+            handoffHistory, task: currentRequest.text, requestAlreadyInHistory: false
+        )
+        let retriedContext = Workspace.priorMessagesForContinuation(
+            handoffHistory + [currentRequest], task: currentRequest.text, requestAlreadyInHistory: true
+        )
+        precondition(freshContext.map(\.id) == [m1.id, cliReply.id])
+        precondition(retriedContext.map(\.id) == freshContext.map(\.id))
+        let handoff = Workspace.buildPriorConversationContextPrompt(
+            priorMessages: freshContext, currentTask: currentRequest.text, isEdit: false
+        )
+        precondition(handoff.contains(cliReply.text) && handoff.contains("Solicitação atual do usuário: Retome a tarefa"))
+
         let firstEditCtx = Workspace.prepareContextForEditedMessage(in: history, messageID: m1.id, newText: "Nova primeira pergunta")
         precondition(firstEditCtx != nil && firstEditCtx!.truncatedMessages.isEmpty && firstEditCtx!.editedTitle == "Nova primeira pergunta")
 
