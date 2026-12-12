@@ -1352,7 +1352,7 @@ final class Workspace: ObservableObject {
         for acc in accountsSnapshot {
             let interval = now.timeIntervalSince(lastAPIHeaderProbe[acc.id] ?? .distantPast)
             guard force || interval >= 25 else { continue }
-            guard acc.provider != .gemini && acc.provider != .claude else { continue }
+            guard acc.provider != .gemini && acc.provider != .claude && acc.provider != .nvidia else { continue }
             guard acc.provider != .openai || acc.sessionID == nil else { continue }
 
             let key = (try? AccountKeychain.read(accountID: acc.id, allowInteraction: false))

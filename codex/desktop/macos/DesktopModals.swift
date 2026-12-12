@@ -687,8 +687,7 @@ struct AddAccountModalView: View {
 
     private func loadNVIDIACatalog(saveAfterLoading: Bool = false) {
         guard !connecting else { return }
-        let enteredKey = password.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = enteredKey.isEmpty ? AgentCLIAuthenticator.nvidiaKey(accountID: accountID) ?? "" : enteredKey
+        let key = password.trimmingCharacters(in: .whitespacesAndNewlines)
         if !key.isEmpty && !key.hasPrefix("nvapi-") {
             isError = true
             notice = "Informe uma chave de API NVIDIA que comece com nvapi-."

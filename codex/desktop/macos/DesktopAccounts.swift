@@ -320,15 +320,6 @@ public enum AgentCLIAuthenticator {
         }
     }
 
-    static func nvidiaKey(accountID: UUID) -> String? {
-        if let key = try? AccountKeychain.read(accountID: accountID) { return key }
-        if let legacyKey = AccountKeychain.readAccountPassword(accountID: accountID)?
-            .trimmingCharacters(in: .whitespacesAndNewlines), legacyKey.hasPrefix("nvapi-") {
-            return legacyKey
-        }
-        return AccountKeychain.readProviderKey(provider: .nvidia)
-    }
-
     static func hasClaudeSubscriptionSession(at path: String) async -> Bool {
         await Task.detached {
             let process = Process()
