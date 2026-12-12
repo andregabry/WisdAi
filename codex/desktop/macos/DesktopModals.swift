@@ -397,7 +397,7 @@ struct AddAccountModalView: View {
     @State private var notice: String?
     @State private var isError = false
     @State private var catalog: [String] = []
-    @State private var catalogChecked = false
+    @State private var nvidiaProfileKeySaved = false
     @State private var launchingClaudeLogin = false
     @State private var authSuccess = false
     @State private var showProviderPopover = false
@@ -415,7 +415,6 @@ struct AddAccountModalView: View {
         _accountID = State(initialValue: account.id)
         let isSavedCatalog = account.provider != .nvidia || account.catalogSource == "Catálogo NVIDIA NIM"
         _catalog = State(initialValue: isSavedCatalog ? account.models : [])
-        _catalogChecked = State(initialValue: isSavedCatalog && !account.models.isEmpty)
         _authSuccess = State(initialValue: account.provider != .claude && account.provider != .nvidia && !account.models.isEmpty)
     }
 
@@ -446,11 +445,7 @@ struct AddAccountModalView: View {
                         icon: "checkmark",
                         disabled: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || connecting
                     ) {
-                        if provider == .nvidia && !catalogChecked {
-                            loadNVIDIACatalog(saveAfterLoading: true)
-                        } else {
-                            save()
-                        }
+                        save()
                     }
                     }
                 }
@@ -493,7 +488,6 @@ struct AddAccountModalView: View {
                                                 name = "\(p.displayName) - Conta"
                                             }
                                             catalog = []
-                                            catalogChecked = false
                                             notice = nil
                                             authSuccess = false
                                             showProviderPopover = false
@@ -562,12 +556,21 @@ struct AddAccountModalView: View {
                             .wisdFieldSurface()
                             .disabled(connecting)
                             .onChange(of: password) {
-                                catalogChecked = false
                                 authSuccess = false
                             }
-                        Button("Testar geração com NVIDIA", action: testNVIDIAGeneration)
-                            .disabled(connecting)
-                            .help("Envia um pedido curto de teste para \(NVIDIAConnectionCheck.model).")
+                        if nvidiaProfileKeySaved {
+                            Label("Chave deste perfil salva no Chaves do macOS", systemImage: "checkmark.circle")
+                                .font(.system(size: 12))
+                        }
+                        HStack(spacing: 12) {
+                            if existingAccount != nil {
+                                Button("Salvar chave NVIDIA", action: saveNVIDIAProfileKey)
+                                    .disabled(connecting || password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                            Button("Testar geração com NVIDIA", action: testNVIDIAGeneration)
+                                .disabled(connecting || !password.isEmpty)
+                                .help("Envia um pedido curto com a chave salva para \(NVIDIAConnectionCheck.model).")
+                        }
                     } else {
                     VStack(alignment: .leading, spacing: 5) {
                         Text("Usuário ou E-mail da Conta")
@@ -593,7 +596,7 @@ struct AddAccountModalView: View {
                         HStack(spacing: 8) {
                             if connecting {
                                 ProgressView().controlSize(.small)
-                                Text(provider == .nvidia ? "Consultando catálogo…" : "Verificando sessão…")
+                                Text(provider == .nvidia ? "Em andamento…" : "Verificando sessão…")
                             } else {
                                 Image(systemName: authSuccess ? "checkmark.seal.fill" : "lock.shield")
                                 Text(provider == .nvidia ? "Carregar modelos" : (provider == .claude ? "Verificar sessão oficial" : (authSuccess ? "Conta Autenticada de Verdade" : "Autenticar Conta no Agente CLI")))
@@ -648,6 +651,7 @@ struct AddAccountModalView: View {
         .task {
             if let account = existingAccount {
                 if account.provider == .nvidia {
+                    nvidiaProfileKeySaved = AccountKeychain.hasNVIDIAProfileKey(accountID: account.id)
                     loadNVIDIACatalog()
                 } else if account.provider != .openai, account.provider != .claude,
                           let pass = AccountKeychain.readAccountPassword(accountID: account.id) {
@@ -665,7 +669,6 @@ struct AddAccountModalView: View {
                 notice = nil
                 isError = false
                 authSuccess = false
-                catalogChecked = false
             }
         }
     }
@@ -688,19 +691,41 @@ struct AddAccountModalView: View {
         }
     }
 
+    private func saveNVIDIAProfileKey() {
+        let key = password
+        let id = accountID
+        connecting = true
+        isError = false
+        notice = "Salvando a chave no Chaves do macOS…"
+        Task { @MainActor in
+            defer { connecting = false }
+            do {
+                try await Task.detached {
+                    try AccountKeychain.saveNVIDIAKey(key, accountID: id)
+                }.value
+                password = ""
+                nvidiaProfileKeySaved = true
+                notice = "Chave NVIDIA salva."
+            } catch {
+                isError = true
+                notice = error.localizedDescription
+            }
+        }
+    }
+
     private func testNVIDIAGeneration() {
-        let enteredKey = password.trimmingCharacters(in: .whitespacesAndNewlines)
         let id = accountID
         connecting = true
         isError = false
         authSuccess = false
-        notice = "Aguardando resposta de \(NVIDIAConnectionCheck.model)…"
+        notice = "Lendo a chave NVIDIA salva no Chaves do macOS…"
         Task { @MainActor in
             defer { connecting = false }
             do {
                 let key = try await Task.detached {
-                    try enteredKey.isEmpty ? AccountKeychain.nvidiaAPIKey(accountID: id) : enteredKey
+                    try AccountKeychain.nvidiaAPIKey(accountID: id)
                 }.value
+                notice = "Aguardando resposta de \(NVIDIAConnectionCheck.model)…"
                 try await NVIDIAConnectionCheck.verify(key: key)
                 notice = "A NVIDIA gerou uma resposta com \(NVIDIAConnectionCheck.model)."
                 authSuccess = true
@@ -711,26 +736,17 @@ struct AddAccountModalView: View {
         }
     }
 
-    private func loadNVIDIACatalog(saveAfterLoading: Bool = false) {
+    private func loadNVIDIACatalog() {
         guard !connecting else { return }
-        let key = password.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !key.isEmpty && !key.hasPrefix("nvapi-") {
-            isError = true
-            notice = "Informe uma chave de API NVIDIA que comece com nvapi-."
-            return
-        }
         connecting = true
         notice = nil
         isError = false
         Task { @MainActor in
             defer { connecting = false }
             do {
-                catalog = try await ProviderCatalogClient().models(provider: .nvidia, key: key)
-                catalogChecked = true
+                catalog = try await ProviderCatalogClient().models(provider: .nvidia)
                 notice = "\(catalog.count) modelos retornados pelo catálogo oficial da NVIDIA."
-                if saveAfterLoading { save() }
             } catch {
-                catalogChecked = false
                 isError = true
                 notice = error.localizedDescription
             }
@@ -756,7 +772,6 @@ struct AddAccountModalView: View {
                     accountID: targetID
                 )
                 catalog = result.models
-                catalogChecked = true
                 authSuccess = true
                 isError = false
                 notice = result.sessionLabel
@@ -773,7 +788,7 @@ struct AddAccountModalView: View {
         do {
             let enteredKey = password.trimmingCharacters(in: .whitespacesAndNewlines)
             if provider == .nvidia && !enteredKey.isEmpty {
-                try AccountKeychain.save(enteredKey, accountID: accountID)
+                try AccountKeychain.saveNVIDIAKey(enteredKey, accountID: accountID)
             } else if provider != .claude && provider != .nvidia && !password.isEmpty {
                 try AccountKeychain.saveAccountPassword(password, accountID: accountID)
             }
@@ -787,10 +802,12 @@ struct AddAccountModalView: View {
             account.cliPath = AgentCLIAuthenticator.locateCLI(for: provider)
             account.cliInstalled = account.cliPath != nil
             let previousModel = account.currentModel
-            account.models = !catalog.isEmpty ? catalog : provider.defaultModels
-            account.activeModelIndex = account.models.firstIndex(of: previousModel) ?? 0
-            account.modelsUpdatedAt = Date()
-            account.catalogSource = provider == .nvidia ? "Catálogo NVIDIA NIM" : "Conta de Agente CLI (\(account.emailOrIdentity))"
+            if provider != .nvidia || !catalog.isEmpty {
+                account.models = !catalog.isEmpty ? catalog : provider.defaultModels
+                account.activeModelIndex = account.models.firstIndex(of: previousModel) ?? 0
+                account.modelsUpdatedAt = Date()
+                account.catalogSource = provider == .nvidia ? "Catálogo NVIDIA NIM" : "Conta de Agente CLI (\(account.emailOrIdentity))"
+            }
 
             onAdd(account)
         } catch {

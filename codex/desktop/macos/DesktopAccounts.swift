@@ -116,6 +116,16 @@ enum AccountKeychain {
         return value
     }
 
+    static func saveNVIDIAKey(_ key: String, accountID: UUID) throws {
+        try save(NVIDIAConnectionCheck.validatedKey(key), accountID: accountID)
+    }
+
+    static func hasNVIDIAProfileKey(accountID: UUID) -> Bool {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: service, kSecAttrAccount as String: accountID.uuidString]
+        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+    }
+
     static func nvidiaAPIKey(accountID: UUID) throws -> String {
         do {
             return try read(accountID: accountID)
@@ -288,9 +298,15 @@ enum NVIDIAConnectionCheck {
         }
     }
 
-    static func verify(key: String) async throws {
+    static func validatedKey(_ key: String) throws -> String {
         let token = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard token.hasPrefix("nvapi-") && token.count > 6 else { throw Failure.invalidKey }
+        guard token.hasPrefix("nvapi-") && token.count > 6,
+              token.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { throw Failure.invalidKey }
+        return token
+    }
+
+    static func verify(key: String) async throws {
+        let token = try validatedKey(key)
         var request = URLRequest(url: URL(string: "https://integrate.api.nvidia.com/v1/chat/completions")!)
         request.httpMethod = "POST"
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")

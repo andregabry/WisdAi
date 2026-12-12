@@ -83,6 +83,13 @@ struct StateSmoke {
         defer { try? AccountKeychain.delete(accountID: credentialID) }
         let savedKey = try AccountKeychain.read(accountID: credentialID)
         precondition(savedKey == "fixture-not-a-real-credential")
+        let nvidiaCredentialID = UUID()
+        defer { try? AccountKeychain.delete(accountID: nvidiaCredentialID) }
+        precondition(!AccountKeychain.hasNVIDIAProfileKey(accountID: nvidiaCredentialID))
+        try AccountKeychain.saveNVIDIAKey(" nvapi-fixture-not-a-real-key ", accountID: nvidiaCredentialID)
+        precondition(AccountKeychain.hasNVIDIAProfileKey(accountID: nvidiaCredentialID))
+        let savedNVIDIAKey = try AccountKeychain.nvidiaAPIKey(accountID: nvidiaCredentialID)
+        precondition(savedNVIDIAKey == "nvapi-fixture-not-a-real-key")
         let redirectURL = URL(string: "https://example.invalid/redirect")!
         let response = HTTPURLResponse(url: endpoint, statusCode: 302, httpVersion: nil, headerFields: nil)!
         var redirectRejected = false
