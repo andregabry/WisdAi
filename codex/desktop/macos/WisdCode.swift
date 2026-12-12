@@ -173,6 +173,10 @@ final class ChatStorage {
         );
         CREATE INDEX IF NOT EXISTS idx_messages_thread_seq ON messages(thread_id, seq);
 
+        CREATE TABLE IF NOT EXISTS replaced_threads (
+            id TEXT PRIMARY KEY
+        );
+
         CREATE TABLE IF NOT EXISTS app_state (
             key TEXT PRIMARY KEY,
             value TEXT
@@ -238,7 +242,10 @@ final class ChatStorage {
         defer { lock.unlock() }
         guard let db else { return [] }
 
-        let sql = "SELECT id, title, cwd, agy_conversation_id, last_updated FROM conversations ORDER BY last_updated DESC;"
+        let sql = """
+        SELECT id, title, cwd, agy_conversation_id, last_updated FROM conversations
+        WHERE id NOT IN (SELECT id FROM replaced_threads) ORDER BY last_updated DESC;
+        """
         var stmt: OpaquePointer?
         var list: [Conversation] = []
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
@@ -263,6 +270,20 @@ final class ChatStorage {
 
     func upsertConversation(_ conv: Conversation) {
         saveConversations([conv])
+    }
+
+    func replacedThreadIDs() -> Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let db else { return [] }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT id FROM replaced_threads;", -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        var ids = Set<String>()
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let id = readOptionalText(stmt, col: 0) { ids.insert(id) }
+        }
+        return ids
     }
 
     func saveConversations(_ conversations: [Conversation]) {
@@ -353,12 +374,12 @@ final class ChatStorage {
         return list
     }
 
-    func saveMessages(_ messages: [Message], for threadID: String) {
+    @discardableResult
+    func saveMessages(_ messages: [Message], for threadID: String, replacing oldID: String? = nil) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let db else { return }
+        guard let db, sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else { return false }
 
-        executeSQL("BEGIN IMMEDIATE;")
         var delStmt: OpaquePointer?
         if sqlite3_prepare_v2(db, "DELETE FROM messages WHERE thread_id = ?;", -1, &delStmt, nil) == SQLITE_OK {
             bindOptionalText(delStmt, index: 1, value: threadID)
@@ -405,11 +426,58 @@ final class ChatStorage {
                 } else {
                     sqlite3_bind_null(stmt, 15)
                 }
-                sqlite3_step(stmt)
+                let result = sqlite3_step(stmt)
+                if oldID != nil && result != SQLITE_DONE {
+                    sqlite3_finalize(stmt)
+                    executeSQL("ROLLBACK;")
+                    return false
+                }
             }
             sqlite3_finalize(stmt)
+        } else if oldID != nil {
+            executeSQL("ROLLBACK;")
+            return false
         }
-        executeSQL("COMMIT;")
+        if let oldID, oldID != threadID {
+            let copyConversation = """
+            INSERT OR IGNORE INTO conversations (id, title, cwd, agy_conversation_id, last_updated)
+            SELECT ?, title, cwd, agy_conversation_id, last_updated FROM conversations WHERE id = ?;
+            """
+            var copy: OpaquePointer?
+            guard sqlite3_prepare_v2(db, copyConversation, -1, &copy, nil) == SQLITE_OK else {
+                executeSQL("ROLLBACK;")
+                return false
+            }
+            bindOptionalText(copy, index: 1, value: threadID)
+            bindOptionalText(copy, index: 2, value: oldID)
+            let copied = sqlite3_step(copy)
+            sqlite3_finalize(copy)
+            guard copied == SQLITE_DONE else {
+                executeSQL("ROLLBACK;")
+                return false
+            }
+            for sql in [
+                "INSERT OR IGNORE INTO replaced_threads (id) VALUES (?);",
+                "DELETE FROM messages WHERE thread_id = ?;",
+                "DELETE FROM conversations WHERE id = ?;"
+            ] {
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                    executeSQL("ROLLBACK;")
+                    return false
+                }
+                bindOptionalText(stmt, index: 1, value: oldID)
+                let result = sqlite3_step(stmt)
+                sqlite3_finalize(stmt)
+                guard result == SQLITE_DONE else {
+                    executeSQL("ROLLBACK;")
+                    return false
+                }
+            }
+        }
+        if sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK { return true }
+        executeSQL("ROLLBACK;")
+        return false
     }
 
     func deleteThread(_ threadID: String) {
@@ -1120,7 +1188,10 @@ final class Workspace: ObservableObject {
     func refresh() {
         request("thread/list", ["limit": 50, "currentAccountOnly": true]) { [weak self] response in
             guard let self, let result = self.accept(response) else { return }
-            let serverConvs = (result["data"] as? [JSON] ?? []).compactMap(Conversation.init)
+            let replaced = ChatStorage.shared.replacedThreadIDs()
+            let serverConvs = (result["data"] as? [JSON] ?? []).compactMap(Conversation.init).filter {
+                !replaced.contains($0.id)
+            }
             var merged = ChatStorage.shared.loadConversations()
             for sc in serverConvs {
                 if let idx = merged.firstIndex(where: { $0.id == sc.id }) {
@@ -2280,9 +2351,16 @@ final class Workspace: ObservableObject {
         }
     }
 
-    private func migrateThreadID(from oldId: String, to newId: String, preserveCLISession: Bool = false) {
-        guard oldId != newId else { return }
+    @discardableResult
+    private func migrateThreadID(from oldId: String, to newId: String, preserveCLISession: Bool = false) -> Bool {
+        guard oldId != newId else { return true }
         let currentMessages = self.messages
+        let store = ChatStorage.shared
+        guard store.saveMessages(currentMessages, for: newId, replacing: oldId) else {
+            error = "Não foi possível preservar o histórico na troca. A nova execução foi pausada."
+            busy = false
+            return false
+        }
         var updatedConv: Conversation?
         if let idx = conversations.firstIndex(where: { $0.id == oldId }) {
             var conv = conversations[idx]
@@ -2296,16 +2374,15 @@ final class Workspace: ObservableObject {
             localDataRef?.pinnedThreads[pinIdx] = newId
         }
         if let updatedConv {
-            ChatStorage.shared.upsertConversation(updatedConv)
+            store.upsertConversation(updatedConv)
         }
-        ChatStorage.shared.saveMessages(currentMessages, for: newId)
-        ChatStorage.shared.deleteThread(oldId)
         if selected == oldId {
             selected = newId
             ChatStorage.shared.setLastSelectedThreadId(newId)
             UserDefaults.standard.set(newId, forKey: "wisdcode.desktop.lastSelectedThread")
         }
         resumed = newId
+        return true
     }
 
     func editMessageAndResend(messageID: UUID, newText: String) {
@@ -2408,7 +2485,7 @@ final class Workspace: ObservableObject {
                     self.busy = false
                     return
                 }
-                self.migrateThreadID(from: threadId, to: newId)
+                guard self.migrateThreadID(from: threadId, to: newId) else { return }
                 self.dispatchTurnOnRoute(
                     existingThreadId: newId,
                     task: trimmed,
@@ -2934,7 +3011,7 @@ final class Workspace: ObservableObject {
                     }
                     self.error = nil
                     if let existingThreadId, existingThreadId != id {
-                        self.migrateThreadID(from: existingThreadId, to: id, preserveCLISession: true)
+                        guard self.migrateThreadID(from: existingThreadId, to: id, preserveCLISession: true) else { return }
                     }
                     self.selected = id
                     self.resumed = id
@@ -4644,7 +4721,9 @@ final class Workspace: ObservableObject {
             self.models = catalog
             selectedModel = handoff.model
             if id != thread {
-                migrateThreadID(from: thread, to: id, preserveCLISession: true)
+                guard migrateThreadID(from: thread, to: id, preserveCLISession: true) else {
+                    throw RecoveryFailure.message("Não foi possível preservar o histórico na troca de conta.")
+                }
                 queuedFollowUpInstructionsByThread[id] = queuedFollowUpInstructionsByThread.removeValue(forKey: thread)
             }
             let turns = native["turns"] as? [JSON]

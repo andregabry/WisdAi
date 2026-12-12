@@ -138,7 +138,15 @@ struct StateSmoke {
         precondition(loaded1[2].kind == .plan && loaded1[2].steps?.first?.title == "Analisar schema")
         precondition(loaded1[3].text == "Tudo salvo com sucesso no banco interno!")
 
-        db.deleteThread("sqlite-thread-1")
+        var moved = conv1
+        moved.id = "sqlite-thread-3"
+        precondition(db.saveMessages(loaded1, for: moved.id, replacing: conv1.id))
+        precondition(db.replacedThreadIDs() == [conv1.id])
+        db.upsertConversation(conv1) // Simulate the old provider reporting its native thread again.
+        precondition(Set(db.loadConversations().map(\.id)) == [conv2.id, moved.id])
+        precondition(db.loadConversations().first(where: { $0.id == moved.id })?.agyConversationId == conv1.agyConversationId)
+        precondition(db.loadMessages(for: moved.id).map(\.id) == msgs1.map(\.id))
+        db.deleteThread(moved.id)
         precondition(db.loadConversations().count == 1)
         precondition(db.loadMessages(for: "sqlite-thread-1").isEmpty)
         precondition(db.loadMessages(for: "sqlite-thread-2").count == 1)
