@@ -138,10 +138,20 @@ struct RecoverySmoke {
             otherCodex.sessionID = "b"
             otherCodex.workspaceID = "workspace-b"
             otherCodex.profileDirectory = UUID().uuidString
-            precondition(f.workspace.handoffModels(for: gemini).isEmpty)
+            precondition(f.workspace.handoffModels(for: gemini) == gemini.models)
             precondition(f.workspace.handoffModels(for: otherCodex) == otherCodex.models)
+            f.workspace.project = f.root
+            precondition(f.workspace.handoffModels(for: gemini).isEmpty)
             try f.prepareModelHandoff(mode: 0)
             precondition(f.workspace.handoffModels(for: gemini) == gemini.models)
+            for (source, destination) in [(AIProvider.openai, AIProvider.gemini), (.gemini, .openai)] {
+                precondition(Workspace.providerHandoffMode(from: source, to: destination, sourceMode: 1, pinnedProject: true) == 1)
+                precondition(Workspace.providerHandoffMode(from: source, to: destination, sourceMode: 1, pinnedProject: false) == nil)
+                precondition(Workspace.providerHandoffMode(from: source, to: destination, sourceMode: 2, pinnedProject: true) == nil)
+            }
+            precondition(Workspace.providerHandoffMode(from: .openai, to: .claude, sourceMode: 1, pinnedProject: true) == nil)
+            precondition(Workspace.antigravityProjectWriteArguments.contains("--sandbox"))
+            precondition(!Workspace.antigravityProjectWriteArguments.contains("--dangerously-skip-permissions"))
         }
         do {
             let transcript = [
@@ -155,6 +165,9 @@ struct RecoverySmoke {
                 precondition(prompt.contains(expected))
             }
             precondition(!prompt.contains("análise interna"))
+            let writePrompt = Workspace.providerContinuationPrompt(original: "Pedido original", messages: transcript,
+                                                                   sourceTurnID: "source", mode: 1)
+            precondition(writePrompt.contains("diff atual") && writePrompt.contains("trabalho restante dentro desta pasta"))
             precondition(Workspace.isMissingCodexThread("no rollout found for thread id fixture"))
             precondition(!Workspace.isMissingCodexThread("account permission denied"))
         }

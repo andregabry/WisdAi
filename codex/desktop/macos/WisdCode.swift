@@ -599,6 +599,8 @@ final class Workspace: ObservableObject {
         let sourceProvider: AIProvider
         let cwd: String
         let originalInstruction: String
+
+        var requiresPinnedProject: Bool { mode == 1 && sourceProvider != destination.provider }
     }
     @Published private var providerHandoff: ProviderHandoff?
     private var handoffPending: Bool { modelHandoff != nil || providerHandoff != nil || hostedHandoffToken != nil }
@@ -4490,7 +4492,7 @@ final class Workspace: ObservableObject {
             }
         } else if effectiveMode == 1 {
             if isAgy {
-                args.append(contentsOf: ["--mode", "accept-edits"])
+                args.append(contentsOf: Self.antigravityProjectWriteArguments)
             } else if isClaudeCLI {
                 args.append(contentsOf: ["--permission-mode", "acceptEdits"])
             }
@@ -4513,8 +4515,10 @@ final class Workspace: ObservableObject {
 
         if isAgy {
             args.append(contentsOf: ["--output-format", "stream-json"])
-            for extraDir in resolvedProjectContext.additionalPaths where !extraDir.isEmpty && FileManager.default.fileExists(atPath: extraDir) {
-                args.append(contentsOf: ["--add-dir", extraDir])
+            if providerContinuation == nil || effectiveMode != 1 {
+                for extraDir in resolvedProjectContext.additionalPaths where !extraDir.isEmpty && FileManager.default.fileExists(atPath: extraDir) {
+                    args.append(contentsOf: ["--add-dir", extraDir])
+                }
             }
             if let effortArg = resolvedAgy.effortArg {
                 args.append(contentsOf: ["--effort", effortArg])
@@ -4922,6 +4926,28 @@ final class Workspace: ObservableObject {
                                                  originalInstruction: record.providerHandoffInstruction))
     }
 
+    static let antigravityProjectWriteArguments = [
+        "--mode", "accept-edits", "--sandbox", "--settings", #"{"allowNonWorkspaceAccess":false}"#
+    ]
+
+    static func providerHandoffMode(from source: AIProvider, to destination: AIProvider,
+                                    sourceMode: Int, pinnedProject: Bool) -> Int? {
+        if source == destination || sourceMode == 0 { return sourceMode }
+        let isCodexGemini = (source == .openai && destination == .gemini) ||
+            (source == .gemini && destination == .openai)
+        return isCodexGemini && sourceMode == 1 && pinnedProject ? 1 : nil
+    }
+
+    private func hasPinnedHandoffProject(_ cwd: String) -> Bool {
+        guard !cwd.isEmpty, let project, resolvedProjectContext.additionalPaths.isEmpty else { return false }
+        let directory = URL(fileURLWithPath: cwd).resolvingSymlinksInPath().standardizedFileURL
+        let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().standardizedFileURL
+        guard directory.path != "/", directory.path != home.path,
+              project.resolvingSymlinksInPath().standardizedFileURL.path == directory.path else { return false }
+        let check = ProjectContextResolver.validateDirectorySync(path: directory.path)
+        return check.exists && check.accessible
+    }
+
     private func handoffMode(to account: AIAccount) -> Int? {
         guard busy, !handoffPending, !accountBusy,
               !scheduledBusy, !recovery.isRecovering, !temporaryChat, pendingApprovals.isEmpty,
@@ -4932,19 +4958,24 @@ final class Workspace: ObservableObject {
             (account.profileDirectory != backendProfile || account.sessionID != accountChoices.first(where: \.active)?.id)
         if changesCodexRoute && activeTasks.keys.contains(where: { $0 != id && !isBackgroundThread($0) }) { return nil }
         let sourceMode: Int
+        let cwd: String
         switch current.provider {
         case .openai:
             guard current.id != account.id, let checkpoint = activeModelHandoffCheckpoint else { return nil }
             sourceMode = checkpoint.mode
+            cwd = checkpoint.cwd
         case .gemini, .claude:
             guard ready, activeCLIProcess?.isRunning == true,
                   let cli = activeCLITurnContext, cli.id == sourceTurn,
                   account.provider != current.provider || account.id == current.id else { return nil }
             sourceMode = cli.mode
+            cwd = cli.cwd
         default:
             return nil
         }
-        return current.provider == account.provider || sourceMode == 0 ? sourceMode : nil
+        let needsPinnedProject = sourceMode == 1 && current.provider != account.provider
+        return Self.providerHandoffMode(from: current.provider, to: account.provider, sourceMode: sourceMode,
+                                        pinnedProject: needsPinnedProject && hasPinnedHandoffProject(cwd))
     }
 
     func handoffModels(for account: AIAccount) -> [String] {
@@ -5026,8 +5057,11 @@ final class Workspace: ObservableObject {
             .suffix(12)
             .map { bounded([$0.text, $0.detail, $0.output].compactMap { $0 }.joined(separator: "\n"), limit: 500) }
             .joined(separator: "\n")
+        let verifyWorkspace = mode == 1
+            ? "\nAntes de editar, examine os arquivos envolvidos e o diff atual, quando houver Git. Preserve alterações já feitas e aplique apenas o trabalho restante dentro desta pasta."
+            : ""
         return """
-        Continue a mesma tarefa\(mode == 0 ? " somente em leitura" : " com as permissões do turno anterior"). Use a instrução original e o histórico abaixo como contexto. Preserve o trabalho concluído e retome no primeiro ponto incompleto. Verifique efeitos incertos antes de considerar qualquer repetição.
+        Continue a mesma tarefa\(mode == 0 ? " somente em leitura" : " com as permissões do turno anterior"). Use a instrução original e o histórico abaixo como contexto. Preserve o trabalho concluído e retome no primeiro ponto incompleto. Verifique efeitos incertos antes de considerar qualquer repetição.\(verifyWorkspace)
 
         Instrução original:
         \(bounded(original, limit: 12000))
@@ -5051,6 +5085,10 @@ final class Workspace: ObservableObject {
         }
         let thread = handoff.source.threadId
         let destination = handoff.destination
+        guard !handoff.requiresPinnedProject || hasPinnedHandoffProject(handoff.cwd) else {
+            failProviderHandoff(handoff, "A pasta do projeto mudou durante a troca. O histórico e as alterações foram preservados.")
+            return
+        }
         let cwd = handoff.cwd.isEmpty ? FileManager.default.homeDirectoryForCurrentUser.path : handoff.cwd
         let instruction = Self.providerContinuationPrompt(
             original: handoff.originalInstruction, messages: messages, sourceTurnID: handoff.source.turnId, mode: min(handoff.mode, mode)
@@ -5097,7 +5135,8 @@ final class Workspace: ObservableObject {
         let thread = handoff.source.threadId
         func verifyHandoff() throws {
             guard providerHandoff?.token == handoff.token, selected == thread, pendingApprovals.isEmpty,
-                  backendProfile == account.profileDirectory else {
+                  backendProfile == account.profileDirectory,
+                  !handoff.requiresPinnedProject || hasPinnedHandoffProject(cwd) else {
                 throw RecoveryFailure.message("A conta, o chat ou as aprovações mudaram durante a troca.")
             }
         }
