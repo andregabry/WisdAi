@@ -4250,14 +4250,26 @@ final class Workspace: ObservableObject {
         var retained = ""
         var reportedModel: String?
         var remaining = maxTokens
+        let continuationMarker = "[WISDAI_CONTINUA]"
+        var shortBlocks = false
         while remaining > 0 {
             try Task.checkCancellation()
             var blockLimit = min(640, remaining)
-            let input = retained.isEmpty ? chat : hostedContinuation(chat, checkpoint: retained)
+            var input = retained.isEmpty ? chat : hostedContinuation(chat, checkpoint: retained)
+            if shortBlocks {
+                input.append(.init(role: "user", content: """
+                Entregue agora um trecho curto da resposta solicitada, com até oito linhas completas ou dois parágrafos curtos.
+                Se ainda restar trabalho, termine o trecho com \(continuationMarker) em uma linha separada. Se concluir, encerre normalmente.
+                """))
+            }
             let block: ProviderTextChatClient.Completion
             do {
                 block = try await ProviderTextChatClient.complete(provider: .nvidia, model: model, messages: input,
-                                                                  key: key, maxTokens: blockLimit, timeout: 45)
+                                                                  key: key, maxTokens: blockLimit, timeout: shortBlocks ? 60 : 45)
+            } catch let error as URLError where error.code == .timedOut
+                && model == ProviderTextChatClient.mistralLarge4 && !shortBlocks {
+                shortBlocks = true
+                continue
             } catch NVIDIAConnectionCheck.Failure.tokenBudgetBeforeText where remaining > blockLimit {
                 remaining -= blockLimit
                 blockLimit = min(1280, remaining)
@@ -4267,11 +4279,15 @@ final class Workspace: ObservableObject {
             }
             try Task.checkCancellation()
             reportedModel = block.reportedModel ?? reportedModel
-            let combined = retained.isEmpty ? block.text : retained + "\n" + block.text
-            if block.finishReason != "length" {
+            let trimmed = block.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let marker = "\n" + continuationMarker
+            let requestsContinuation = shortBlocks && trimmed.hasSuffix(marker)
+            let visible = requestsContinuation ? String(trimmed.dropLast(marker.count)) : block.text
+            let combined = retained.isEmpty ? visible : retained + "\n" + visible
+            if !requestsContinuation && block.finishReason != "length" {
                 return .init(text: combined, reportedModel: reportedModel, finishReason: block.finishReason)
             }
-            let checkpoint = hostedCheckpoint(combined)
+            let checkpoint = requestsContinuation ? combined : hostedCheckpoint(combined)
             guard !checkpoint.isEmpty, checkpoint != retained else {
                 if retained.isEmpty { return block }
                 return .init(text: retained, reportedModel: reportedModel, finishReason: block.finishReason)
