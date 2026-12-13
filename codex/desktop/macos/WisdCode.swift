@@ -604,6 +604,7 @@ final class Workspace: ObservableObject {
         var requiresPinnedProject: Bool { mode == 1 && (projectWriteScope != nil || sourceProvider != destination.provider) }
     }
     @Published private var providerHandoff: ProviderHandoff?
+    private static let providerHandoffProjectChanged = "As pastas do projeto mudaram durante a troca. O histórico e as alterações foram preservados."
     private var handoffPending: Bool { modelHandoff != nil || providerHandoff != nil || hostedHandoffToken != nil }
     private struct TurnContinuation {
         let mode: Int
@@ -5136,7 +5137,7 @@ final class Workspace: ObservableObject {
         let thread = handoff.source.threadId
         let destination = handoff.destination
         guard !handoff.requiresPinnedProject || matchesCurrentWriteScope(handoff.projectWriteScope) else {
-            failProviderHandoff(handoff, "As pastas do projeto mudaram durante a troca. O histórico e as alterações foram preservados.")
+            failProviderHandoff(handoff, Self.providerHandoffProjectChanged)
             return
         }
         let cwd = handoff.cwd.isEmpty ? FileManager.default.homeDirectoryForCurrentUser.path : handoff.cwd
@@ -5188,9 +5189,11 @@ final class Workspace: ObservableObject {
         let thread = handoff.source.threadId
         func verifyHandoff() throws {
             guard providerHandoff?.token == handoff.token, selected == thread, pendingApprovals.isEmpty,
-                  backendProfile == account.profileDirectory,
-                  !handoff.requiresPinnedProject || matchesCurrentWriteScope(handoff.projectWriteScope) else {
+                  backendProfile == account.profileDirectory else {
                 throw RecoveryFailure.message("A conta, o chat ou as aprovações mudaram durante a troca.")
+            }
+            guard !handoff.requiresPinnedProject || matchesCurrentWriteScope(handoff.projectWriteScope) else {
+                throw RecoveryFailure.message(Self.providerHandoffProjectChanged)
             }
         }
         do {

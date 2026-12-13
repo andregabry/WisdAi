@@ -1,5 +1,11 @@
 # Retomada do WisdCode no Antigravity
 
+## Notas atuais do handoff e recuperação
+
+- **Escopo multipasta vinculado e fixado:** a troca entre provedores pode fixar a pasta principal e as pastas vinculadas autorizadas para escrita, mantendo a ordem canônica do escopo durante a persistência e a restauração.
+- **Pausa segura se as pastas mudam:** se as pastas do projeto mudarem durante a troca com escopo fixado, a retomada é interrompida com preservação integral do histórico e das alterações locais.
+- **Smoke de recuperação:** valide o fluxo de persistência, restauração e verificação de escopo executando `sh tests/run-recovery-smoke.sh` (suíte em `tests/RecoverySmoke.swift`) no diretório `desktop/macos`.
+
 ## Atualização de 22 de novembro de 2026
 
 Antes de seguir as etapas históricas abaixo, leia `FRONTEND_PARITY.md` e a seção atual de `PROGRESS.md`. O pedido vigente é reproduzir o front e as interações do ChatGPT de referência. O utilizador condicionou a geração do instalador à validação completa. As etapas antigas de empacotamento abaixo ficam sujeitas a essa instrução mais recente. A prévia interna 0.7.0 tem lacunas registradas na matriz. `/Users/andregabry/Project/WisdCode` agora é um link para `/Users/andregabry/Project/WisdAI`.

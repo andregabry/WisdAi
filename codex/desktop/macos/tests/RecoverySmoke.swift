@@ -182,6 +182,37 @@ struct RecoverySmoke {
             precondition(ProjectWriteScope(cwd: main.path, additionalPaths: [linked.appendingPathComponent("missing").path]) == nil)
         }
         do {
+            let f = try RecoveryFixture(); defer { f.clean() }
+            let main = f.root.appendingPathComponent("project")
+            let linkedA = f.root.appendingPathComponent("a linked")
+            let linkedZ = f.root.appendingPathComponent("z linked")
+            for directory in [linkedA, linkedZ] {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            }
+            let local = DesktopLocalData()
+            let project = ProjectItem(name: "Persisted multi-root", path: main.path,
+                                      additionalPaths: [linkedZ.path, linkedA.path + "/.", main.path, linkedZ.path])
+            local.projects = [project]
+            f.workspace.localDataRef = local
+            f.workspace.refreshResolvedProjectContext(inspectGit: false)
+            try f.prepare()
+            guard let savedScope = f.workspace.recovery.journal.records["thread"]?.projectWriteScope else {
+                preconditionFailure("Multi-folder checkpoint has no write scope")
+            }
+            let expectedMain = ProjectWriteScope.canonicalPath(main.path)
+            let expectedLinked = [linkedA, linkedZ].map { ProjectWriteScope.canonicalPath($0.path) }
+            precondition(savedScope.cwd == expectedMain && savedScope.additionalPaths == expectedLinked)
+            let restored = RecoveryJournal(url: f.root.appendingPathComponent("journal/checkpoints.json"))
+            precondition(restored.loadError == nil)
+            guard let checkpoint = restored.records["thread"], let restoredScope = checkpoint.projectWriteScope else {
+                preconditionFailure("RecoveryJournal did not restore the multi-folder write scope")
+            }
+            precondition(restoredScope == savedScope)
+            precondition(restoredScope.cwd == expectedMain && restoredScope.additionalPaths == expectedLinked)
+            precondition(ProjectWriteScope.canonicalPath(checkpoint.cwd) == expectedMain)
+            precondition(checkpoint.phase == "paused")
+        }
+        do {
             let transcript = [
                 Message(author: "Você", text: "Descreva o projeto Safira"),
                 Message(author: "WisdAI", text: "Etapa 1 pronta", turnId: "source"),
