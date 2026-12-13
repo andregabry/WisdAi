@@ -394,11 +394,12 @@ enum ProviderTextChatClient {
         return try? JSONDecoder().decode(FreeQuota.self, from: data)
     }
 
-    static func complete(provider: AIProvider, model: String, messages: [ChatMessage], key: String, maxTokens: Int) async throws -> Completion {
+    static func complete(provider: AIProvider, model: String, messages: [ChatMessage], key: String, maxTokens: Int,
+                         onProgress: (@MainActor (String, String?) -> Void)? = nil) async throws -> Completion {
         struct Request: Encodable {
             let model: String
             let messages: [ChatMessage]
-            let stream = false
+            let stream: Bool
             let max_tokens: Int
         }
         struct Response: Decodable {
@@ -419,9 +420,18 @@ enum ProviderTextChatClient {
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 90
-        request.httpBody = try JSONEncoder().encode(Request(model: model, messages: messages, max_tokens: maxTokens))
+        let stream = nvidia && onProgress != nil
+        request.httpBody = try JSONEncoder().encode(Request(model: model, messages: messages, stream: stream, max_tokens: maxTokens))
+        if stream { request.setValue("text/event-stream", forHTTPHeaderField: "Accept") }
         let session = URLSession(configuration: .ephemeral, delegate: ProviderCatalogClient(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
+        if stream, let onProgress {
+            return try await withTaskCancellationHandler {
+                try await receiveNVIDIAStream(request, using: session, onProgress: onProgress)
+            } onCancel: {
+                session.invalidateAndCancel()
+            }
+        }
         let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if provider == .apinex && status == 402 && model.hasPrefix("free/") {
@@ -438,16 +448,69 @@ enum ProviderTextChatClient {
             if nvidia { throw NVIDIAConnectionCheck.Failure.emptyCompletion }
             throw Failure.noText
         }
-        let reportedModel = result.model.flatMap {
-            $0.range(of: "^[a-zA-Z0-9_./:@-]{1,160}$", options: .regularExpression) != nil ? $0 : nil
-        }
-        return Completion(text: content, reportedModel: reportedModel)
+        return Completion(text: content, reportedModel: sanitizedModel(result.model))
     }
+
+    private static func sanitizedModel(_ model: String?) -> String? {
+        model.flatMap { $0.range(of: "^[a-zA-Z0-9_./:@-]{1,160}$", options: .regularExpression) != nil ? $0 : nil }
+    }
+
+    private static func receiveNVIDIAStream(_ request: URLRequest, using session: URLSession,
+                                            onProgress: @MainActor (String, String?) -> Void) async throws -> Completion {
+        struct Chunk: Decodable {
+            struct Choice: Decodable {
+                struct Delta: Decodable { let content: String? }
+                let delta: Delta?
+                let finish_reason: String?
+            }
+            struct ProviderError: Decodable { let message: String? }
+            let model: String?
+            let choices: [Choice]?
+            let error: ProviderError?
+        }
+
+        let (bytes, response) = try await session.bytes(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else { throw NVIDIAConnectionCheck.Failure.http(status) }
+        var result = ""
+        var model: String?
+        var finished = false
+        let decoder = JSONDecoder()
+        let clock = ContinuousClock()
+        var lastDelivery = clock.now
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            guard line.hasPrefix("data:") else { continue }
+            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            if payload == "[DONE]" {
+                finished = true
+                break
+            }
+            guard let chunk = try? decoder.decode(Chunk.self, from: Data(payload.utf8)),
+                  chunk.error == nil else { throw NVIDIAConnectionCheck.Failure.streamInterrupted }
+            if let reported = chunk.model { model = sanitizedModel(reported) }
+            guard let choice = chunk.choices?.first else { continue }
+            if choice.finish_reason != nil { finished = true }
+            guard let text = choice.delta?.content, !text.isEmpty else { continue }
+            result += text
+            if lastDelivery.duration(to: clock.now) >= .milliseconds(90) {
+                await onProgress(result, model)
+                lastDelivery = clock.now
+            }
+        }
+        try Task.checkCancellation()
+        guard finished else { throw NVIDIAConnectionCheck.Failure.streamInterrupted }
+        guard !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw NVIDIAConnectionCheck.Failure.emptyCompletion
+        }
+        return Completion(text: result, reportedModel: model)
+    }
+
 }
 
 enum NVIDIAConnectionCheck {
     enum Failure: LocalizedError {
-        case missingKey, invalidKey, http(Int), emptyCompletion
+        case missingKey, invalidKey, http(Int), emptyCompletion, streamInterrupted
 
         var errorDescription: String? {
             switch self {
@@ -460,6 +523,7 @@ enum NVIDIAConnectionCheck {
             case .http(429): return "A NVIDIA informou um limite de uso (HTTP 429)."
             case .http(let status): return "A NVIDIA retornou HTTP \(status) na geração."
             case .emptyCompletion: return "A NVIDIA aceitou o pedido, mas não retornou texto de resposta."
+            case .streamInterrupted: return "A NVIDIA encerrou a transmissão antes de confirmar a conclusão."
             }
         }
     }

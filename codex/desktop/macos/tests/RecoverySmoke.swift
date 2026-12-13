@@ -94,6 +94,14 @@ final class RecoveryFixture {
 @main
 struct RecoverySmoke {
     @MainActor static func main() async throws {
+        let checkpoint = Workspace.hostedCheckpoint("SELO CANÁRIO-42\n001. Parte pronta.\n002. Texto incompleto")
+        precondition(checkpoint == "SELO CANÁRIO-42\n001. Parte pronta.")
+        precondition(Workspace.hostedCheckpoint("Uma frase pronta. Começo") == "Uma frase pronta.")
+        precondition(Workspace.hostedCheckpoint("de uma frase") == "")
+        let sourceChat = [ProviderTextChatClient.ChatMessage(role: "user", content: "Escreva 20 itens")]
+        let resumedChat = Workspace.hostedContinuation(sourceChat, checkpoint: checkpoint)
+        precondition(resumedChat.map(\.role) == ["user", "assistant", "user"])
+        precondition(resumedChat[0].content == sourceChat[0].content && resumedChat[1].content == checkpoint)
         let domain = ProcessInfo.processInfo.processName
         precondition(domain == "WisdAIRecoverySmoke")
         UserDefaults.standard.removePersistentDomain(forName: domain)

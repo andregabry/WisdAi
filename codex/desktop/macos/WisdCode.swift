@@ -601,7 +601,7 @@ final class Workspace: ObservableObject {
         let originalInstruction: String
     }
     @Published private var providerHandoff: ProviderHandoff?
-    private var handoffPending: Bool { modelHandoff != nil || providerHandoff != nil }
+    private var handoffPending: Bool { modelHandoff != nil || providerHandoff != nil || hostedHandoffToken != nil }
     private struct TurnContinuation {
         let mode: Int
         let effort: String
@@ -914,7 +914,19 @@ final class Workspace: ObservableObject {
     private var sentAttachments: [Attachment] = []
     private var process: Process?
     private var activeCLIProcess: Process?
-    private var activeHostedChatRequest: (threadID: String, task: Task<Void, Never>)?
+    private struct HostedChatRun {
+        let threadID: String
+        let requestID: UUID
+        let accountID: UUID
+        let provider: AIProvider
+        let chat: [ProviderTextChatClient.ChatMessage]
+        let task: Task<Void, Never>
+        let shouldPersist: Bool
+        var text = ""
+        var reportedModel: String?
+    }
+    private var activeHostedChatRequest: HostedChatRun?
+    @Published private var hostedHandoffToken: UUID?
     private var input: FileHandle?
     private var counter = 0
     private var pending: [Int: (JSON) -> Void] = [:]
@@ -3341,6 +3353,7 @@ final class Workspace: ObservableObject {
     }
 
     func interrupt() {
+        if hostedHandoffToken != nil { return }
         if let handoff = providerHandoff, handoff.source.threadId == selected {
             providerHandoff = nil
             queuedFollowUpInstructionsByThread.removeValue(forKey: handoff.source.threadId)
@@ -4114,7 +4127,7 @@ final class Workspace: ObservableObject {
     }
 
     private func executeHostedChatTurn(threadID: String, task: String, account: AIAccount, model: String,
-                                   skipAddingUserMessage: Bool) {
+                                   skipAddingUserMessage: Bool, continuation: [ProviderTextChatClient.ChatMessage]? = nil) {
         guard activeHostedChatRequest == nil else { return }
         let provider = account.provider
         let requestKind = provider == .nvidia ? "nvidiaRequest" : "apinexRequest"
@@ -4128,7 +4141,7 @@ final class Workspace: ObservableObject {
             ProviderTextChatClient.ChatMessage(role: $0.author == "Você" ? "user" : "assistant",
                                      content: String($0.text.prefix(6000)))
         }
-        let chat = history + [ProviderTextChatClient.ChatMessage(role: "user", content: task)]
+        let chat = continuation ?? (history + [ProviderTextChatClient.ChatMessage(role: "user", content: task)])
         selected = threadID
         resumed = threadID
         ensureConversationRegistered(id: threadID, title: task, cwd: project?.path ?? "")
@@ -4137,22 +4150,23 @@ final class Workspace: ObservableObject {
         } else if let last = messages.lastIndex(where: { $0.author == "Você" }) {
             messages[last].subKind = requestKind
         }
-        prompt = ""
+        if continuation == nil { prompt = "" }
         persistCurrentMessages()
 
         let shouldPersist = !temporaryChat
-        let requestID = UUID().uuidString
+        let requestID = UUID()
+        let turn = requestID.uuidString
         let maxTokens = provider == .apinex && ProviderTextChatClient.outputLimits.contains(apinexMaxTokens) ? apinexMaxTokens : 4096
         let routeDetail = "\(provider.displayName) · \(model) · até \(maxTokens) tokens de saída"
-        turnID = requestID
+        turnID = turn
         busy = true
         error = nil
         taskStartedAt = Date()
-        activeTasks[threadID] = ActiveThreadTask(threadId: threadID, turnId: requestID, prompt: task,
+        activeTasks[threadID] = ActiveThreadTask(threadId: threadID, turnId: turn, prompt: task,
                                                  status: "executando", accountId: account.id, accountName: account.name,
                                                  modelName: model, startedAt: Date(), progressNote: status, steps: [])
         recordActivity(threadId: threadID, note: status, detail: model, kind: .thinking)
-        let request = Task { @MainActor [weak self] in
+        let request = Task<Void, Never> { @MainActor [weak self] in
             guard let self else { return }
             let message: Message
             do {
@@ -4160,29 +4174,133 @@ final class Workspace: ObservableObject {
                     try provider == .nvidia ? AccountKeychain.nvidiaAPIKey(accountID: account.id) : AccountKeychain.read(accountID: account.id)
                 }.value
                 try Task.checkCancellation()
-                let result = try await ProviderTextChatClient.complete(provider: provider, model: model, messages: chat, key: key, maxTokens: maxTokens)
-                let detail = result.reportedModel.map { "\(routeDetail) · Modelo informado pela API: \($0)" } ?? routeDetail
-                message = Message(author: "WisdAI", text: result.text, detail: detail, turnId: requestID)
+                let progress: (@MainActor (String, String?) -> Void)?
+                if provider == .nvidia {
+                    progress = { [weak self] text, reported in
+                        guard let self, !Task.isCancelled, self.activeHostedChatRequest?.requestID == requestID else { return }
+                        self.activeHostedChatRequest?.text = text
+                        self.activeHostedChatRequest?.reportedModel = reported
+                        self.storeHostedMessage(
+                            Message(id: requestID, author: "WisdAI", text: text,
+                                    detail: Self.hostedRouteDetail(routeDetail, reportedModel: reported), turnId: turn),
+                            threadID: threadID, shouldPersist: shouldPersist, final: false
+                        )
+                    }
+                } else {
+                    progress = nil
+                }
+                let result = try await ProviderTextChatClient.complete(provider: provider, model: model, messages: chat,
+                                                                       key: key, maxTokens: maxTokens, onProgress: progress)
+                message = Message(id: requestID, author: "WisdAI", text: result.text,
+                                  detail: Self.hostedRouteDetail(routeDetail, reportedModel: result.reportedModel), turnId: turn)
             } catch {
                 guard !Task.isCancelled else { return }
-                message = Message(author: "Sistema", text: error.localizedDescription, detail: routeDetail, turnId: requestID)
+                message = Message(author: "Sistema", text: error.localizedDescription, detail: routeDetail, turnId: turn)
             }
-            guard !Task.isCancelled, self.activeTasks[threadID]?.turnId == requestID else { return }
+            guard !Task.isCancelled, self.activeHostedChatRequest?.requestID == requestID else { return }
             self.activeHostedChatRequest = nil
             self.activeTasks.removeValue(forKey: threadID)
+            self.storeHostedMessage(message, threadID: threadID, shouldPersist: shouldPersist, final: true)
             if self.selected == threadID {
-                self.messages.append(message)
-                self.persistCurrentMessages()
                 self.turnID = nil
                 self.busy = false
                 self.resetActivityState()
-            } else if shouldPersist {
-                var stored = ChatStorage.shared.loadMessages(for: threadID)
-                stored.append(message)
-                ChatStorage.shared.saveMessages(stored, for: threadID)
             }
         }
-        activeHostedChatRequest = (threadID, request)
+        activeHostedChatRequest = HostedChatRun(threadID: threadID, requestID: requestID, accountID: account.id,
+                                               provider: provider, chat: chat, task: request, shouldPersist: shouldPersist)
+    }
+
+    private static func hostedRouteDetail(_ detail: String, reportedModel: String?) -> String {
+        reportedModel.map { "\(detail) · Modelo informado pela API: \($0)" } ?? detail
+    }
+
+    private func storeHostedMessage(_ message: Message, threadID: String, shouldPersist: Bool, final: Bool) {
+        if selected == threadID {
+            if let index = messages.firstIndex(where: { $0.id == message.id }) { messages[index] = message }
+            else { messages.append(message) }
+            if final { persistCurrentMessages() }
+            else { schedulePersistMessages() }
+        } else if shouldPersist && final {
+            var stored = ChatStorage.shared.loadMessages(for: threadID)
+            if let index = stored.firstIndex(where: { $0.id == message.id }) { stored[index] = message }
+            else { stored.append(message) }
+            ChatStorage.shared.saveMessages(stored, for: threadID)
+        }
+    }
+
+    static func hostedCheckpoint(_ text: String) -> String {
+        let complete: Substring
+        if let newline = text.lastIndex(where: \.isNewline),
+           !text[..<newline].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            complete = text[..<newline]
+        } else if let end = text.range(of: #"[.!?](?=\s|$)"#, options: [.regularExpression, .backwards]) {
+            complete = text[..<end.upperBound]
+        } else {
+            return ""
+        }
+        return complete.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func hostedContinuation(_ chat: [ProviderTextChatClient.ChatMessage], checkpoint: String) -> [ProviderTextChatClient.ChatMessage] {
+        chat + [
+            .init(role: "assistant", content: checkpoint),
+            .init(role: "user", content: """
+            Continue a mesma resposta a partir da primeira parte ainda incompleta. A resposta anterior acima é o trecho já concluído.
+            Mantenha os dados, o formato e as instruções originais. Escreva somente a continuação. Em listas numeradas, comece pelo número seguinte.
+            """)
+        ]
+    }
+
+    private func nvidiaHandoffModels(for account: AIAccount) -> [String] {
+        guard busy, !handoffPending, !accountBusy, !recovery.isRecovering, !temporaryChat,
+              attachments.isEmpty, pendingApprovals.isEmpty,
+              let run = activeHostedChatRequest, run.provider == .nvidia,
+              run.threadID == selected, run.accountID == account.id, selectedAccount?.id == account.id,
+              let sourceModel = activeTasks[run.threadID]?.modelName,
+              !Self.hostedCheckpoint(run.text).isEmpty else { return [] }
+        return account.models.filter {
+            $0 != sourceModel && $0 != "auto"
+                && quotaStore.availability(accountID: account.id, modelID: $0, account: account) != .exhausted
+        }
+    }
+
+    private func switchActiveNVIDIAModel(to destination: AIAccount, model: String) {
+        guard nvidiaHandoffModels(for: destination).contains(model), let run = activeHostedChatRequest,
+              let source = activeTasks[run.threadID] else { return }
+        let checkpoint = Self.hostedCheckpoint(run.text)
+        let token = UUID()
+        hostedHandoffToken = token
+        run.task.cancel()
+        let title = AIProvider.modelDisplayName(for: model)
+        recordActivity(threadId: run.threadID, note: "Retomando com \(title)…", kind: .thinking)
+        Task { @MainActor [weak self] in
+            await run.task.value
+            guard let self, self.hostedHandoffToken == token else { return }
+            self.hostedHandoffToken = nil
+            self.activeHostedChatRequest = nil
+            self.activeTasks.removeValue(forKey: run.threadID)
+            let detail = Self.hostedRouteDetail("NVIDIA NIM · \(source.modelName) · resposta interrompida",
+                                               reportedModel: run.reportedModel)
+            self.storeHostedMessage(Message(id: run.requestID, author: "WisdAI", text: checkpoint,
+                                            detail: detail, turnId: run.requestID.uuidString),
+                                    threadID: run.threadID, shouldPersist: run.shouldPersist, final: true)
+            guard self.selected == run.threadID, self.selectedAccount?.id == run.accountID,
+                  self.pendingApprovals.isEmpty else {
+                if self.selected == run.threadID {
+                    self.turnID = nil
+                    self.busy = false
+                    self.resetActivityState()
+                }
+                return
+            }
+            self.chooseCatalogModel(model, accountID: destination.id)
+            self.messages.append(Message(author: "Sistema", text: "Tarefa retomada com \(title) na mesma conta NVIDIA."))
+            self.persistCurrentMessages()
+            self.executeHostedChatTurn(threadID: run.threadID, task: source.prompt, account: destination,
+                                       model: model, skipAddingUserMessage: true,
+                                       continuation: Self.hostedContinuation(run.chat, checkpoint: checkpoint))
+        }
     }
 
     func executeCLITurn(
@@ -4733,6 +4851,7 @@ final class Workspace: ObservableObject {
     }
 
     func handoffModels(for account: AIAccount) -> [String] {
+        if account.provider == .nvidia { return nvidiaHandoffModels(for: account) }
         guard handoffMode(to: account) != nil else { return [] }
         let current = activeTasks[selected ?? ""]
         return account.models.filter { model in
@@ -4743,6 +4862,10 @@ final class Workspace: ObservableObject {
     }
 
     func switchActiveProvider(to destination: AIAccount, model: String) {
+        if destination.provider == .nvidia {
+            switchActiveNVIDIAModel(to: destination, model: model)
+            return
+        }
         guard let transferMode = handoffMode(to: destination), handoffModels(for: destination).contains(model),
               let provider = selectedAccount?.provider, let thread = selected, let source = activeTasks[thread],
               let sourceTurn = source.turnId else { return }
