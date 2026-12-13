@@ -22,6 +22,15 @@ else
     printf 'Missing required codex-code-mode-host binary: %s\n' "$host_binary" >&2
     exit 1
 fi
+# Use a certificate-backed requirement when a local development identity is unambiguous.
+# Set WISDAI_CODESIGN_IDENTITY to select a specific identity for subsequent builds.
+signing_identity=${WISDAI_CODESIGN_IDENTITY:-}
+if [ -z "$signing_identity" ]; then
+    signing_identity=$(security find-identity -v -p codesigning 2>/dev/null |
+        awk '/"Apple Development:/ { identity=$2; count++ } END { if (count == 1) print identity }')
+fi
+signing_identity=${signing_identity:--}
+
 work=$(mktemp -d "${TMPDIR:-/tmp}/wisdai-desktop.XXXXXX")
 trap 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1])" "$work"' EXIT
 app="$work/image/WisdAI.app"
@@ -33,7 +42,7 @@ xcrun strip -S -x "$app/Contents/MacOS/codex"
 if [ -f "$host_binary" ]; then
     cp -c "$host_binary" "$app/Contents/MacOS/codex-code-mode-host"
     xcrun strip -S -x "$app/Contents/MacOS/codex-code-mode-host"
-    codesign --force --sign - "$app/Contents/MacOS/codex-code-mode-host"
+    codesign --force --sign "$signing_identity" "$app/Contents/MacOS/codex-code-mode-host"
 fi
 cp "$source_dir/Info.plist" "$app/Contents/"
 git_commit=$(git -C "$repo" rev-parse HEAD 2>/dev/null || printf 'unknown')
@@ -53,8 +62,8 @@ if [ -d "$source_dir/WisdAILiveRuntime" ]; then
     cp "$source_dir/WisdAILiveRuntime/"*.py "$app/Contents/Resources/WisdAILiveRuntime/" 2>/dev/null || true
 fi
 cp "$repo/LICENSE" "$repo/NOTICE" "$app/Contents/Resources/" 2>/dev/null || cp "$repo/codex/LICENSE" "$repo/codex/NOTICE" "$app/Contents/Resources/" 2>/dev/null || true
-codesign --force --sign - "$app/Contents/MacOS/codex"
-codesign --force --sign - "$app"
+codesign --force --sign "$signing_identity" "$app/Contents/MacOS/codex"
+codesign --force --sign "$signing_identity" "$app"
 codesign --verify --deep --strict "$app"
 ln -s /Applications "$work/image/Applications"
 hdiutil create -srcfolder "$work/image" -volname "WisdAI Desktop" -fs HFS+ -format UDZO "$work/WisdAI.dmg"

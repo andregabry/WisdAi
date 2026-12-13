@@ -924,9 +924,20 @@ final class Workspace: ObservableObject {
         let shouldPersist: Bool
         var text = ""
         var reportedModel: String?
+        var nvidiaKey: String?
     }
     private var activeHostedChatRequest: HostedChatRun?
     @Published private var hostedHandoffToken: UUID?
+    @Published private(set) var verifiedNVIDIAAccounts: Set<UUID> = []
+
+    func setNVIDIAConnectionVerified(_ verified: Bool, accountID: UUID) {
+        if verified && !verifiedNVIDIAAccounts.contains(accountID) {
+            verifiedNVIDIAAccounts.insert(accountID)
+        } else if !verified && verifiedNVIDIAAccounts.contains(accountID) {
+            verifiedNVIDIAAccounts.remove(accountID)
+        }
+    }
+
     private var input: FileHandle?
     private var counter = 0
     private var pending: [Int: (JSON) -> Void] = [:]
@@ -4127,11 +4138,14 @@ final class Workspace: ObservableObject {
     }
 
     private func executeHostedChatTurn(threadID: String, task: String, account: AIAccount, model: String,
-                                   skipAddingUserMessage: Bool, continuation: [ProviderTextChatClient.ChatMessage]? = nil) {
+                                   skipAddingUserMessage: Bool, continuation: [ProviderTextChatClient.ChatMessage]? = nil,
+                                   continuationKey: String? = nil) {
         guard activeHostedChatRequest == nil else { return }
         let provider = account.provider
         let requestKind = provider == .nvidia ? "nvidiaRequest" : "apinexRequest"
         let status = "Aguardando \(provider.displayName)…"
+        let initialStatus = provider == .nvidia && continuationKey == nil
+            ? "Lendo a chave NVIDIA no macOS…" : status
         guard attachments.isEmpty else {
             error = "O chat \(provider.displayName) aceita mensagens de texto. Remova os anexos para enviar."
             return
@@ -4164,20 +4178,30 @@ final class Workspace: ObservableObject {
         taskStartedAt = Date()
         activeTasks[threadID] = ActiveThreadTask(threadId: threadID, turnId: turn, prompt: task,
                                                  status: "executando", accountId: account.id, accountName: account.name,
-                                                 modelName: model, startedAt: Date(), progressNote: status, steps: [])
-        recordActivity(threadId: threadID, note: status, detail: model, kind: .thinking)
+                                                 modelName: model, startedAt: Date(), progressNote: initialStatus, steps: [])
+        recordActivity(threadId: threadID, note: initialStatus, detail: model, kind: .thinking)
         let request = Task<Void, Never> { @MainActor [weak self] in
             guard let self else { return }
             let message: Message
             do {
-                let key = try await Task.detached {
-                    try provider == .nvidia ? AccountKeychain.nvidiaAPIKey(accountID: account.id) : AccountKeychain.read(accountID: account.id)
-                }.value
+                let key: String
+                if let continuationKey {
+                    key = continuationKey
+                } else {
+                    key = try await Task.detached {
+                        try provider == .nvidia ? AccountKeychain.nvidiaAPIKey(accountID: account.id) : AccountKeychain.read(accountID: account.id)
+                    }.value
+                }
                 try Task.checkCancellation()
+                if provider == .nvidia {
+                    self.activeHostedChatRequest?.nvidiaKey = key
+                    self.recordActivity(threadId: threadID, note: status, detail: model, kind: .thinking)
+                }
                 let progress: (@MainActor (String, String?) -> Void)?
                 if provider == .nvidia {
                     progress = { [weak self] text, reported in
                         guard let self, !Task.isCancelled, self.activeHostedChatRequest?.requestID == requestID else { return }
+                        self.setNVIDIAConnectionVerified(true, accountID: account.id)
                         self.activeHostedChatRequest?.text = text
                         self.activeHostedChatRequest?.reportedModel = reported
                         self.storeHostedMessage(
@@ -4191,10 +4215,14 @@ final class Workspace: ObservableObject {
                 }
                 let result = try await ProviderTextChatClient.complete(provider: provider, model: model, messages: chat,
                                                                        key: key, maxTokens: maxTokens, onProgress: progress)
+                if provider == .nvidia { self.setNVIDIAConnectionVerified(true, accountID: account.id) }
                 message = Message(id: requestID, author: "WisdAI", text: result.text,
                                   detail: Self.hostedRouteDetail(routeDetail, reportedModel: result.reportedModel), turnId: turn)
             } catch {
                 guard !Task.isCancelled else { return }
+                if case NVIDIAConnectionCheck.Failure.http(401) = error {
+                    self.setNVIDIAConnectionVerified(false, accountID: account.id)
+                }
                 message = Message(author: "Sistema", text: error.localizedDescription, detail: routeDetail, turnId: turn)
             }
             guard !Task.isCancelled, self.activeHostedChatRequest?.requestID == requestID else { return }
@@ -4256,7 +4284,7 @@ final class Workspace: ObservableObject {
         guard busy, !handoffPending, !accountBusy, !recovery.isRecovering, !temporaryChat,
               attachments.isEmpty, pendingApprovals.isEmpty,
               let run = activeHostedChatRequest, run.provider == .nvidia,
-              run.threadID == selected, run.accountID == account.id, selectedAccount?.id == account.id,
+              run.threadID == selected, run.accountID == account.id, selectedAccount?.id == account.id, run.nvidiaKey != nil,
               let sourceModel = activeTasks[run.threadID]?.modelName,
               !Self.hostedCheckpoint(run.text).isEmpty else { return [] }
         return account.models.filter {
@@ -4267,7 +4295,7 @@ final class Workspace: ObservableObject {
 
     private func switchActiveNVIDIAModel(to destination: AIAccount, model: String) {
         guard nvidiaHandoffModels(for: destination).contains(model), let run = activeHostedChatRequest,
-              let source = activeTasks[run.threadID] else { return }
+              let key = run.nvidiaKey, let source = activeTasks[run.threadID] else { return }
         let checkpoint = Self.hostedCheckpoint(run.text)
         let token = UUID()
         hostedHandoffToken = token
@@ -4299,7 +4327,7 @@ final class Workspace: ObservableObject {
             self.persistCurrentMessages()
             self.executeHostedChatTurn(threadID: run.threadID, task: source.prompt, account: destination,
                                        model: model, skipAddingUserMessage: true,
-                                       continuation: Self.hostedContinuation(run.chat, checkpoint: checkpoint))
+                                       continuation: Self.hostedContinuation(run.chat, checkpoint: checkpoint), continuationKey: key)
         }
     }
 

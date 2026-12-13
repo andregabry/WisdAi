@@ -1498,7 +1498,7 @@ struct DesktopView: View {
                     activeTransferSection
                     Rectangle().fill(WisdTheme.divider(colorScheme)).frame(height: 1)
                 }
-                WisdPopoverSection("Conta Conectada") {
+                WisdPopoverSection("Contas") {
                     ScrollView {
                         VStack(spacing: 4) {
                             ForEach(local.visibleAccounts) { acc in
@@ -1507,6 +1507,11 @@ struct DesktopView: View {
                                 let accAvail = snap?.availability ?? ((acc.models.isEmpty || acc.hasAvailableModels) ? .unknown : .exhausted)
                                 let isSelected = (workspace.selectedAccount?.id == acc.id) || (workspace.selectedAccount == nil && acc.isActive)
                                 let statusBadge: (String?, Color) = {
+                                    if acc.provider == .nvidia {
+                                        if workspace.verifiedNVIDIAAccounts.contains(acc.id) { return ("API confirmada", WisdTheme.success) }
+                                        if AccountKeychain.hasProfileKey(accountID: acc.id) { return ("Chave salva", WisdTheme.muted(colorScheme)) }
+                                        return ("Catálogo", WisdTheme.muted(colorScheme))
+                                    }
                                     if !canRun {
                                         let needsLogin = acc.provider == .openai ||
                                             (acc.provider == .claude && AgentCLIAuthenticator.locateCLI(for: .claude) != nil)

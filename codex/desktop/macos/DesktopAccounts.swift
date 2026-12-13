@@ -205,6 +205,8 @@ enum CatalogError: LocalizedError {
         case .missingKey: return "Informe a chave desta conta para consultar o catálogo oficial."
         case .response(let status): return "O provedor recusou a consulta de modelos (HTTP \(status))."
         case .invalid: return "O provedor retornou um catálogo inválido."
+        case .keychain(errSecUserCanceled), .keychain(errSecAuthFailed), .keychain(errSecInteractionNotAllowed):
+            return "O macOS não liberou a leitura da chave salva. Autorize o WisdAI no aviso do Chaves e repita o pedido."
         case .keychain: return "Não foi possível acessar a chave desta conta no Chaves do macOS."
         }
     }

@@ -581,6 +581,10 @@ struct AddAccountModalView: View {
                             Label("Chave deste perfil salva no Chaves do macOS", systemImage: "checkmark.circle")
                                 .font(.system(size: 12))
                         }
+                        if workspace.verifiedNVIDIAAccounts.contains(accountID) {
+                            Label("Acesso à NVIDIA confirmado nesta sessão", systemImage: "checkmark.seal")
+                                .font(.system(size: 12))
+                        }
                         if existingAccount != nil {
                             Button("Salvar chave NVIDIA", action: saveNVIDIAProfileKey)
                                 .disabled(connecting || password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -749,7 +753,8 @@ struct AddAccountModalView: View {
                 }.value
                 password = ""
                 nvidiaProfileKeySaved = true
-                notice = "Chave NVIDIA salva."
+                workspace.setNVIDIAConnectionVerified(false, accountID: id)
+                notice = "Chave NVIDIA salva no Chaves do macOS."
             } catch {
                 isError = true
                 notice = error.localizedDescription
@@ -774,6 +779,7 @@ struct AddAccountModalView: View {
                 notice = "Aguardando resposta de \(title)…"
                 try await NVIDIAConnectionCheck.verify(model: model, key: key)
                 notice = "A NVIDIA gerou uma resposta com \(title)."
+                workspace.setNVIDIAConnectionVerified(true, accountID: id)
                 authSuccess = true
             } catch {
                 isError = true
@@ -858,6 +864,7 @@ struct AddAccountModalView: View {
             let enteredKey = password.trimmingCharacters(in: .whitespacesAndNewlines)
             if provider == .nvidia && !enteredKey.isEmpty {
                 try AccountKeychain.saveNVIDIAKey(enteredKey, accountID: accountID)
+                workspace.setNVIDIAConnectionVerified(false, accountID: accountID)
             } else if provider == .apinex && !enteredKey.isEmpty {
                 try AccountKeychain.save(ProviderTextChatClient.validateKey(enteredKey), accountID: accountID)
             } else if provider != .claude && provider != .nvidia && provider != .apinex && !password.isEmpty {
