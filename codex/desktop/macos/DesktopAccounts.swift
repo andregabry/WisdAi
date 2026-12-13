@@ -329,6 +329,7 @@ final class ProviderCatalogClient: NSObject, URLSessionTaskDelegate, @unchecked 
 
 enum ProviderTextChatClient {
     static let outputLimits = [64, 128, 512, 1024, 4096]
+    static let mistralLarge4 = "mistralai/mistral-large-4-1t-a52b"
 
     struct Completion {
         let text: String
@@ -406,6 +407,7 @@ enum ProviderTextChatClient {
             let messages: [ChatMessage]
             let stream: Bool
             let max_tokens: Int
+            let reasoning_effort: String?
         }
         struct Response: Decodable {
             struct Choice: Decodable {
@@ -429,7 +431,9 @@ enum ProviderTextChatClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = timeout
         let stream = nvidia && onProgress != nil
-        request.httpBody = try JSONEncoder().encode(Request(model: model, messages: messages, stream: stream, max_tokens: maxTokens))
+        let reasoningEffort = nvidia && model == mistralLarge4 ? "low" : nil
+        request.httpBody = try JSONEncoder().encode(Request(model: model, messages: messages, stream: stream,
+                                                             max_tokens: maxTokens, reasoning_effort: reasoningEffort))
         if stream { request.setValue("text/event-stream", forHTTPHeaderField: "Accept") }
         if stream, let onProgress {
             return try await receiveNVIDIAStream(request, onProgress: onProgress)
@@ -448,10 +452,15 @@ enum ProviderTextChatClient {
             if nvidia { throw NVIDIAConnectionCheck.Failure.http(status) }
             throw Failure.status(status)
         }
-        guard let result = try? JSONDecoder().decode(Response.self, from: data),
-              let choice = result.choices.first,
+        if nvidia && status != 200 { throw NVIDIAConnectionCheck.Failure.http(status) }
+        let result = try? JSONDecoder().decode(Response.self, from: data)
+        let choice = result?.choices.first
+        guard let result, let choice,
               let content = choice.message.content,
               !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            if nvidia && choice?.finish_reason == "length" {
+                throw NVIDIAConnectionCheck.Failure.tokenBudgetBeforeText
+            }
             if nvidia { throw NVIDIAConnectionCheck.Failure.emptyCompletion }
             throw Failure.noText
         }
@@ -567,7 +576,7 @@ enum ProviderTextChatClient {
 
 enum NVIDIAConnectionCheck {
     enum Failure: LocalizedError {
-        case missingKey, invalidKey, http(Int), emptyCompletion, streamInterrupted
+        case missingKey, invalidKey, http(Int), emptyCompletion, tokenBudgetBeforeText, streamInterrupted
 
         var errorDescription: String? {
             switch self {
@@ -580,6 +589,7 @@ enum NVIDIAConnectionCheck {
             case .http(429): return "A NVIDIA informou um limite de uso (HTTP 429)."
             case .http(let status): return "A NVIDIA retornou HTTP \(status) na geração."
             case .emptyCompletion: return "A NVIDIA aceitou o pedido, mas não retornou texto de resposta."
+            case .tokenBudgetBeforeText: return "O modelo atingiu o limite de tokens antes de gerar texto visível."
             case .streamInterrupted: return "A NVIDIA encerrou a transmissão antes de confirmar a conclusão."
             }
         }

@@ -4214,7 +4214,7 @@ final class Workspace: ObservableObject {
                     progress = nil
                 }
                 let result: ProviderTextChatClient.Completion
-                if provider == .nvidia, let progress, continuation != nil || model == "mistralai/mistral-large-4-1t-a52b" {
+                if provider == .nvidia, let progress, continuation != nil || model == ProviderTextChatClient.mistralLarge4 {
                     result = try await Self.completeNVIDIAInBlocks(model: model, chat: chat, key: key,
                                                                    maxTokens: maxTokens, onProgress: progress)
                 } else {
@@ -4252,10 +4252,19 @@ final class Workspace: ObservableObject {
         var remaining = maxTokens
         while remaining > 0 {
             try Task.checkCancellation()
-            let blockLimit = min(640, remaining)
+            var blockLimit = min(640, remaining)
             let input = retained.isEmpty ? chat : hostedContinuation(chat, checkpoint: retained)
-            let block = try await ProviderTextChatClient.complete(provider: .nvidia, model: model, messages: input,
+            let block: ProviderTextChatClient.Completion
+            do {
+                block = try await ProviderTextChatClient.complete(provider: .nvidia, model: model, messages: input,
                                                                   key: key, maxTokens: blockLimit, timeout: 45)
+            } catch NVIDIAConnectionCheck.Failure.tokenBudgetBeforeText where remaining > blockLimit {
+                remaining -= blockLimit
+                blockLimit = min(1280, remaining)
+                try Task.checkCancellation()
+                block = try await ProviderTextChatClient.complete(provider: .nvidia, model: model, messages: input,
+                                                                  key: key, maxTokens: blockLimit, timeout: 75)
+            }
             try Task.checkCancellation()
             reportedModel = block.reportedModel ?? reportedModel
             let combined = retained.isEmpty ? block.text : retained + "\n" + block.text
@@ -4268,7 +4277,7 @@ final class Workspace: ObservableObject {
                 return .init(text: retained, reportedModel: reportedModel, finishReason: block.finishReason)
             }
             retained = checkpoint
-            remaining -= blockLimit
+            remaining -= min(blockLimit, max(1, block.outputTokens ?? blockLimit))
             onProgress(retained + "\n", reportedModel)
         }
         return .init(text: retained, reportedModel: reportedModel, finishReason: "length")
