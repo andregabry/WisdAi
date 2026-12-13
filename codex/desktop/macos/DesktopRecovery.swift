@@ -40,6 +40,40 @@ struct CompletedOperation: Codable {
     let status: String
 }
 
+struct ProjectWriteScope: Codable, Equatable {
+    let projectID: UUID?
+    let cwd: String
+    let additionalPaths: [String]
+
+    static func canonicalPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    init?(cwd: String, additionalPaths: [String], projectID: UUID? = nil) {
+        let paths = [cwd] + additionalPaths
+        guard paths.allSatisfy({ $0.hasPrefix("/") }) else { return nil }
+        let canonical = paths.map(Self.canonicalPath)
+        let home = Self.canonicalPath(FileManager.default.homeDirectoryForCurrentUser.path)
+        guard canonical.allSatisfy({ path in
+            var isDirectory: ObjCBool = false
+            return path != "/" && path != home && !home.hasPrefix(path + "/") &&
+                FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) &&
+                isDirectory.boolValue && FileManager.default.isReadableFile(atPath: path)
+        }) else { return nil }
+        self.projectID = projectID
+        self.cwd = canonical[0]
+        self.additionalPaths = Set(canonical.dropFirst()).subtracting([self.cwd]).sorted()
+    }
+
+    var antigravityArguments: [String] { additionalPaths.flatMap { ["--add-dir", $0] } }
+
+    static func codexSandbox(mode: Int, scope: Self?) -> JSON {
+        var policy: JSON = ["type": ["readOnly", "workspaceWrite", "dangerFullAccess"][min(max(mode, 0), 2)]]
+        if mode == 1, let scope, !scope.additionalPaths.isEmpty { policy["writableRoots"] = scope.additionalPaths }
+        return policy
+    }
+}
+
 struct RecoveryCheckpoint: Codable, Identifiable {
     var id: String { threadID }
     let threadID: String
@@ -62,6 +96,7 @@ struct RecoveryCheckpoint: Codable, Identifiable {
     var digest: String?
     var attachmentDigests: [String: String]?
     var providerHandoffInstruction: String?
+    var projectWriteScope: ProjectWriteScope?
     var phase = "running"
     var notice = ""
     var updated = Date()
@@ -117,6 +152,11 @@ enum RecoveryFailure: LocalizedError {
 /// Content fingerprint of Git-tracked and nonignored untracked paths. Git is
 /// invoked without a shell, optional locks, fsmonitor hooks or external diffs.
 enum RecoveryWorkspace {
+    static func digest(_ path: String, additionalPaths: [String]) throws -> String {
+        guard !additionalPaths.isEmpty else { return try digest(path) }
+        return try ([path] + additionalPaths).map { try digest($0) }.joined(separator: ":")
+    }
+
     static func digest(_ path: String) throws -> String {
         let root = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
         func git(_ args: [String], optional: Bool = false) throws -> Data {
@@ -193,7 +233,7 @@ final class TurnRecoveryCoordinator {
         do { try journal.save() }
         catch { workspace.error = "Não foi possível salvar o checkpoint de retomada. A troca automática foi pausada." }
     }
-    func begin(threadID: String, task: String, inputs: [JSON], mode: Int, effort: String, cwd: String, ephemeral: Bool, model: String, baselineTurnID: String? = nil, baselineKnown: Bool = false, providerHandoffInstruction: String? = nil) throws {
+    func begin(threadID: String, task: String, inputs: [JSON], mode: Int, effort: String, cwd: String, ephemeral: Bool, model: String, baselineTurnID: String? = nil, baselineKnown: Bool = false, providerHandoffInstruction: String? = nil, projectWriteScope: ProjectWriteScope? = nil) throws {
         let data = try JSONSerialization.data(withJSONObject: inputs)
         guard data.count <= 25 * 1024 * 1024 else { throw RecoveryFailure.message("Entrada grande demais para preservar na retomada automática.") }
         let choice = workspace.accountChoices.first(where: \.active)
@@ -203,6 +243,7 @@ final class TurnRecoveryCoordinator {
         journal.records[threadID]?.baselineTurnID = baselineTurnID
         journal.records[threadID]?.baselineKnown = baselineKnown
         journal.records[threadID]?.providerHandoffInstruction = providerHandoffInstruction
+        journal.records[threadID]?.projectWriteScope = projectWriteScope
         var references: [String: String] = [:]
         for input in inputs where input["type"] as? String == "localImage" {
             guard let path = input["path"] as? String else { continue }
@@ -358,7 +399,15 @@ final class TurnRecoveryCoordinator {
             throw RecoveryFailure.message("Há um agente auxiliar sem conclusão confirmada. Confira-o antes de trocar a sessão.")
         }
         let checkpointCwd = record.cwd
-        let currentDigest = try await Task.detached { try RecoveryWorkspace.digest(checkpointCwd) }.value
+        let additionalPaths = record.projectWriteScope?.additionalPaths ?? []
+        func verifyProjectScope() throws {
+            if let scope = record.projectWriteScope,
+               workspace.projectWriteScope(checkpointCwd, projectID: scope.projectID) != scope {
+                throw RecoveryFailure.message("As pastas do projeto mudaram. Confira o escopo antes de retomar.")
+            }
+        }
+        try verifyProjectScope()
+        let currentDigest = try await Task.detached { try RecoveryWorkspace.digest(checkpointCwd, additionalPaths: additionalPaths) }.value
         if let saved = record.digest, saved != currentDigest { throw RecoveryFailure.message("O projeto mudou enquanto a tarefa aguardava. Confira as mudanças antes de retomar.") }
         record.digest = currentDigest; journal.records[id] = record; try journal.save()
         let sessionsReply = try await rpc("accountSession/list", [:])
@@ -415,7 +464,7 @@ final class TurnRecoveryCoordinator {
                                 "approvalPolicy": effectiveMode == 2 ? "never" : "on-request"]
             _ = try await rpc("thread/resume", safety)
             try check(id, token)
-            let verifiedDigest = try await Task.detached { try RecoveryWorkspace.digest(checkpointCwd) }.value
+            let verifiedDigest = try await Task.detached { try RecoveryWorkspace.digest(checkpointCwd, additionalPaths: additionalPaths) }.value
             guard verifiedDigest == record.digest else { throw RecoveryFailure.message("O projeto mudou durante a troca. A continuação foi pausada.") }
             let beforeDispatch = try await rpc("accountSession/list", [:])
             guard let actual = (beforeDispatch["sessions"] as? [JSON])?.first(where: { $0["isActive"] as? Bool == true }), actual["sessionId"] as? String == session.id,
@@ -425,8 +474,9 @@ final class TurnRecoveryCoordinator {
             journal.records[id] = record; try journal.save(); publish()
             guard workspace.pendingApprovals.isEmpty else { wait(id, "Aguardando aprovação pendente antes de continuar."); return }
             let dispatchMode = min(effectiveMode, max(workspace.mode, 0))
+            try verifyProjectScope()
             var params: JSON = ["threadId": id, "input": inputs, "model": model.id,
-                                "sandboxPolicy": ["type": ["readOnly", "workspaceWrite", "dangerFullAccess"][dispatchMode]],
+                                "sandboxPolicy": ProjectWriteScope.codexSandbox(mode: dispatchMode, scope: record.projectWriteScope),
                                 "approvalPolicy": dispatchMode == 2 ? "never" : "on-request"]
             if record.effort != "default", model.efforts.contains(record.effort) { params["effort"] = record.effort }
             let response = try await workspace.recoveryRPCEnvelope("turn/start", params)

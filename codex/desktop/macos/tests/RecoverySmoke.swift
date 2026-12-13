@@ -32,7 +32,8 @@ final class RecoveryFixture {
     }
     func prepare(accepted: Bool = true, ephemeral: Bool = false, mode: Int = 1) throws {
         try workspace.recovery.begin(threadID: "thread", task: "ORIGINAL TASK MUST NOT BE REPLAYED", inputs: [["type": "text", "text": "ORIGINAL TASK MUST NOT BE REPLAYED"]],
-                                     mode: mode, effort: "high", cwd: root.appendingPathComponent("project").path, ephemeral: ephemeral, model: "model-one", baselineTurnID: "original", baselineKnown: true)
+                                     mode: mode, effort: "high", cwd: root.appendingPathComponent("project").path, ephemeral: ephemeral, model: "model-one", baselineTurnID: "original", baselineKnown: true,
+                                     projectWriteScope: mode == 1 ? workspace.currentProjectWriteScope(root.appendingPathComponent("project").path) : nil)
         if accepted { workspace.recovery.accepted("thread", turnID: "original") }
     }
     func respond(_ method: String, _ params: JSON, _ completion: (JSON) -> Void) {
@@ -154,6 +155,33 @@ struct RecoverySmoke {
             precondition(!Workspace.antigravityProjectWriteArguments.contains("--dangerously-skip-permissions"))
         }
         do {
+            let f = try RecoveryFixture(); defer { f.clean() }
+            let main = f.root.appendingPathComponent("project")
+            let linked = f.root.appendingPathComponent("companion repo")
+            try FileManager.default.createDirectory(at: linked, withIntermediateDirectories: false)
+            let local = DesktopLocalData()
+            let project = ProjectItem(name: "Multi-root", path: main.path, additionalPaths: [linked.path, main.path, linked.path])
+            local.projects = [project]
+            f.workspace.localDataRef = local
+            f.workspace.refreshResolvedProjectContext(inspectGit: false)
+            try f.prepareModelHandoff()
+            guard let scope = f.workspace.recovery.journal.records["thread"]?.projectWriteScope else {
+                preconditionFailure("Registered multi-folder project was not captured")
+            }
+            precondition(scope.additionalPaths == [ProjectWriteScope.canonicalPath(linked.path)])
+            precondition(scope.antigravityArguments == ["--add-dir", scope.additionalPaths[0]])
+            precondition(ProjectWriteScope.codexSandbox(mode: 0, scope: scope)["writableRoots"] == nil)
+            let gemini = AIAccount(name: "Gemini", provider: .gemini, models: ["gemini-4-hydrogen-low"])
+            precondition(f.workspace.handoffModels(for: gemini) == gemini.models)
+            f.workspace.switchActiveModel(to: "model-two", availability: .available)
+            try f.finishSourceTurn(status: "interrupted")
+            precondition((f.started.last?["sandboxPolicy"] as? JSON)?["writableRoots"] as? [String] == scope.additionalPaths)
+            try f.prepareModelHandoff()
+            local.projects[0].additionalPaths = []
+            precondition(f.workspace.handoffModels(for: gemini).isEmpty)
+            precondition(ProjectWriteScope(cwd: main.path, additionalPaths: [linked.appendingPathComponent("missing").path]) == nil)
+        }
+        do {
             let transcript = [
                 Message(author: "Você", text: "Descreva o projeto Safira"),
                 Message(author: "WisdAI", text: "Etapa 1 pronta", turnId: "source"),
@@ -167,7 +195,7 @@ struct RecoverySmoke {
             precondition(!prompt.contains("análise interna"))
             let writePrompt = Workspace.providerContinuationPrompt(original: "Pedido original", messages: transcript,
                                                                    sourceTurnID: "source", mode: 1)
-            precondition(writePrompt.contains("diff atual") && writePrompt.contains("trabalho restante dentro desta pasta"))
+            precondition(writePrompt.contains("diff atual") && writePrompt.contains("trabalho restante dentro das pastas autorizadas"))
             precondition(Workspace.isMissingCodexThread("no rollout found for thread id fixture"))
             precondition(!Workspace.isMissingCodexThread("account permission denied"))
         }

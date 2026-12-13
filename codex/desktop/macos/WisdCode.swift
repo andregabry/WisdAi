@@ -599,8 +599,9 @@ final class Workspace: ObservableObject {
         let sourceProvider: AIProvider
         let cwd: String
         let originalInstruction: String
+        let projectWriteScope: ProjectWriteScope?
 
-        var requiresPinnedProject: Bool { mode == 1 && sourceProvider != destination.provider }
+        var requiresPinnedProject: Bool { mode == 1 && (projectWriteScope != nil || sourceProvider != destination.provider) }
     }
     @Published private var providerHandoff: ProviderHandoff?
     private var handoffPending: Bool { modelHandoff != nil || providerHandoff != nil || hostedHandoffToken != nil }
@@ -608,12 +609,14 @@ final class Workspace: ObservableObject {
         let mode: Int
         let effort: String
         var originalInstruction: String? = nil
+        var projectWriteScope: ProjectWriteScope? = nil
     }
     private struct CLITurnContext {
         let id: String
         let cwd: String
         let instruction: String
         let mode: Int
+        let projectWriteScope: ProjectWriteScope?
     }
     private var activeCLITurnContext: CLITurnContext?
     @Published private var verifiedClaudeCLI: String?
@@ -2904,10 +2907,11 @@ final class Workspace: ObservableObject {
                 ? "Git: \(rp.gitRepositoryName ?? rp.projectName ?? "repo") · branch=\(rp.gitBranch ?? "?") · tree=\(rp.gitWorkingTreeStatus ?? "?")"
                 : "Git: não inicializado"
             let cfgSummary = rp.projectConfigHighlights.isEmpty ? "nenhum manifesto padrão detectado na raiz" : rp.projectConfigHighlights.joined(separator: ", ")
+            let linkedFolders = rp.additionalPaths.isEmpty ? "" : "\n• Pastas vinculadas: \(rp.additionalPaths.joined(separator: ", "))"
             let groundingRule = """
             [Contexto Verificado do Projeto Ativo | Origem: \(source.displayName) | Agente: \(metadata.agentDisplayName) | Modelo: \(chosenModel) | Esforço: \(metadata.reasoningEffortTitle)]
             • Projeto: \(rp.projectName ?? project?.lastPathComponent ?? "Workspace")
-            • Diretório absoluto validado: \(rp.absoluteDirectoryPath ?? effectiveCwd)
+            • Diretório absoluto validado: \(rp.absoluteDirectoryPath ?? effectiveCwd)\(linkedFolders)
             • \(gitSummary)
             • Configurações na raiz: \(cfgSummary)
             • Regra de evidência: não peça ao utilizador para colar/compartilhar o repositório; inspecione os ficheiros reais neste diretório usando suas ferramentas e cite apenas caminhos, símbolos, comandos e resultados efetivamente observados.
@@ -3110,7 +3114,7 @@ final class Workspace: ObservableObject {
             let safety: JSON = ["cwd": activeCwd, "sandbox": sandbox,
                                 "approvalPolicy": effectiveMode == 2 ? "never" : "on-request"]
             if let existing = existingThreadId, self.resumed == existing {
-                self.startTurn(existing, task, instructionOverride: carriesCLIHistory ? contextualInstruction : instruction, modelOverride: sanitizedModel, skipAddingUserMessage: skipAddingUserMessage, forceReadOnly: forceReadOnly)
+                self.startTurn(existing, task, instructionOverride: carriesCLIHistory ? contextualInstruction : instruction, modelOverride: sanitizedModel, cwdOverride: activeCwd, skipAddingUserMessage: skipAddingUserMessage, forceReadOnly: forceReadOnly)
                 return
             }
             var parameters = safety
@@ -4414,7 +4418,9 @@ final class Workspace: ObservableObject {
         retryDepth: Int = 0,
         forceReadOnly: Bool = false,
         providerContinuation: String? = nil,
-        permissionsOverride: Int? = nil
+        permissionsOverride: Int? = nil,
+        projectWriteScopeOverride: ProjectWriteScope? = nil,
+        freshProviderSession: Bool = false
     ) {
         unseenCompletedThreads.remove(id)
         ensureConversationRegistered(id: id, title: task, cwd: projectURL?.path ?? "")
@@ -4483,6 +4489,17 @@ final class Workspace: ObservableObject {
         }
         let isClaudeCLI = cliPath.hasSuffix("claude") || cliPath.contains("/claude")
         let effectiveMode = forceReadOnly ? 0 : min(permissionsOverride ?? mode, mode)
+        let cwd = projectURL?.path ?? FileManager.default.homeDirectoryForCurrentUser.path
+        let writeScope = isAgy && effectiveMode == 1
+            ? (providerContinuation == nil ? currentProjectWriteScope(cwd) : projectWriteScopeOverride)
+            : nil
+        if isAgy, effectiveMode == 1, writeScope == nil,
+           !resolvedProjectContext.additionalPaths.isEmpty {
+            error = "Não foi possível confirmar todas as pastas vinculadas antes de iniciar o Gemini."
+            busy = false
+            turnID = nil
+            return
+        }
         if effectiveMode == 0 {
             if isAgy {
                 args.append(contentsOf: ["--mode", "plan", "--sandbox"])
@@ -4508,14 +4525,16 @@ final class Workspace: ObservableObject {
             effectiveInstruction += "\n\n[Arquivos anexados: \(attachedPaths.joined(separator: ", "))]"
         }
         activeCLITurnContext = isAgy || isClaudeCLI ? CLITurnContext(
-            id: turnId, cwd: projectURL?.path ?? FileManager.default.homeDirectoryForCurrentUser.path,
-            instruction: providerContinuation ?? effectiveInstruction, mode: effectiveMode
+            id: turnId, cwd: writeScope?.cwd ?? cwd,
+            instruction: providerContinuation ?? effectiveInstruction, mode: effectiveMode, projectWriteScope: writeScope
         ) : nil
         let existingAgyId = isAgy ? self.conversations.first(where: { $0.id == id })?.agyConversationId : nil
 
         if isAgy {
             args.append(contentsOf: ["--output-format", "stream-json"])
-            if providerContinuation == nil || effectiveMode != 1 {
+            if effectiveMode == 1 {
+                args.append(contentsOf: writeScope?.antigravityArguments ?? [])
+            } else {
                 for extraDir in resolvedProjectContext.additionalPaths where !extraDir.isEmpty && FileManager.default.fileExists(atPath: extraDir) {
                     args.append(contentsOf: ["--add-dir", extraDir])
                 }
@@ -4523,7 +4542,7 @@ final class Workspace: ObservableObject {
             if let effortArg = resolvedAgy.effortArg {
                 args.append(contentsOf: ["--effort", effortArg])
             }
-            if let existingAgyId, !existingAgyId.isEmpty {
+            if let existingAgyId, !existingAgyId.isEmpty, !freshProviderSession {
                 args.append(contentsOf: ["--conversation", existingAgyId])
             }
         } else if isClaudeCLI {
@@ -4547,7 +4566,7 @@ final class Workspace: ObservableObject {
             args.append(contentsOf: ["--model", finalModel])
         }
         proc.arguments = args
-        proc.currentDirectoryURL = projectURL ?? FileManager.default.homeDirectoryForCurrentUser
+        proc.currentDirectoryURL = URL(fileURLWithPath: writeScope?.cwd ?? cwd, isDirectory: true)
         proc.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
         proc.standardOutput = pipe
@@ -4733,6 +4752,16 @@ final class Workspace: ObservableObject {
         inputs.insert(["type": "text", "text": instruction, "textElements": []], at: 0)
         let modelToUse = modelOverride ?? (selectedModel != "auto" ? selectedModel : models.first(where: \.isDefault)?.id ?? models.first?.id)
         let effectiveMode = forceReadOnly ? 0 : min(continuation?.mode ?? mode, mode)
+        let cwd = cwdOverride ?? project?.path ?? ""
+        let writeScope = effectiveMode == 1
+            ? (continuation == nil ? currentProjectWriteScope(cwd) : continuation?.projectWriteScope)
+            : nil
+        if effectiveMode == 1, writeScope == nil, continuation == nil,
+           !resolvedProjectContext.additionalPaths.isEmpty {
+            error = "Não foi possível confirmar todas as pastas vinculadas antes de iniciar o Codex."
+            busy = false
+            return
+        }
         let effort = continuation.map { record in
             let original = record.effort == "ultra" ? "xhigh" : record.effort
             return models.first(where: { $0.id == modelToUse })?.efforts.contains(original) == true ? original : "default"
@@ -4740,9 +4769,9 @@ final class Workspace: ObservableObject {
         do {
             let chosen = modelToUse ?? "auto"
             try recovery.begin(threadID: id, task: task, inputs: inputs, mode: effectiveMode, effort: effort,
-                               cwd: cwdOverride ?? project?.path ?? "", ephemeral: temporaryChat, model: chosen,
+                               cwd: writeScope?.cwd ?? cwd, ephemeral: temporaryChat, model: chosen,
                                baselineTurnID: knownLastTurns[id], baselineKnown: loadedHistories.contains(id),
-                               providerHandoffInstruction: continuation?.originalInstruction)
+                               providerHandoffInstruction: continuation?.originalInstruction, projectWriteScope: writeScope)
         } catch { self.error = error.localizedDescription; busy = false; return }
         if !skipAddingUserMessage {
             messages.append(Message(author: "Você", text: [task, names].filter { !$0.isEmpty }.joined(separator: "\n")))
@@ -4753,13 +4782,13 @@ final class Workspace: ObservableObject {
             attachments = []
             prompt = ""
         }
-        let sandboxType = ["readOnly", "workspaceWrite", "dangerFullAccess"][min(max(effectiveMode, 0), 2)]
         var turnParameters: JSON = [
             "threadId": id,
             "input": inputs,
-            "sandboxPolicy": ["type": sandboxType],
+            "sandboxPolicy": ProjectWriteScope.codexSandbox(mode: effectiveMode, scope: writeScope),
             "approvalPolicy": effectiveMode == 2 ? "never" : "on-request",
         ]
+        if let writeScope { turnParameters["cwd"] = writeScope.cwd }
         if let modelToUse, modelToUse != "auto" { turnParameters["model"] = modelToUse }
         if effort != "default" {
             turnParameters["effort"] = effort == "ultra" ? "xhigh" : effort
@@ -4859,7 +4888,8 @@ final class Workspace: ObservableObject {
               let record = recovery.journal.records[id], let original = record.target,
               let active = accountChoices.first(where: \.active),
               original.session == active.id, original.workspace == active.workspaceID,
-              let accepted = record.acceptedTurnID, accepted == task.turnId else { return nil }
+              let accepted = record.acceptedTurnID, accepted == task.turnId,
+              record.projectWriteScope == nil || matchesCurrentWriteScope(record.projectWriteScope) else { return nil }
         return record
     }
 
@@ -4894,6 +4924,7 @@ final class Workspace: ObservableObject {
         let record = handoff.checkpoint
         guard selected == record.threadID, pendingApprovals.isEmpty, backendGeneration == handoff.backend,
               selectedAccount?.provider == .openai, selectedAccount?.profileDirectory == backendProfile,
+              record.projectWriteScope == nil || matchesCurrentWriteScope(record.projectWriteScope),
               let target = record.target, let account = accountChoices.first(where: \.active),
               account.id == target.session, account.workspaceID == target.workspace else {
             error = "A conta ou as aprovações mudaram durante a troca. O histórico foi preservado."
@@ -4923,7 +4954,8 @@ final class Workspace: ObservableObject {
         startTurn(record.threadID, record.task, instructionOverride: instruction, modelOverride: handoff.model.id,
                   cwdOverride: record.cwd, skipAddingUserMessage: true,
                   continuation: TurnContinuation(mode: record.mode, effort: record.effort,
-                                                 originalInstruction: record.providerHandoffInstruction))
+                                                 originalInstruction: record.providerHandoffInstruction,
+                                                 projectWriteScope: record.projectWriteScope))
     }
 
     static let antigravityProjectWriteArguments = [
@@ -4938,14 +4970,24 @@ final class Workspace: ObservableObject {
         return isCodexGemini && sourceMode == 1 && pinnedProject ? 1 : nil
     }
 
-    private func hasPinnedHandoffProject(_ cwd: String) -> Bool {
-        guard !cwd.isEmpty, let project, resolvedProjectContext.additionalPaths.isEmpty else { return false }
-        let directory = URL(fileURLWithPath: cwd).resolvingSymlinksInPath().standardizedFileURL
-        let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().standardizedFileURL
-        guard directory.path != "/", directory.path != home.path,
-              project.resolvingSymlinksInPath().standardizedFileURL.path == directory.path else { return false }
-        let check = ProjectContextResolver.validateDirectorySync(path: directory.path)
-        return check.exists && check.accessible
+    func projectWriteScope(_ cwd: String, projectID: UUID?) -> ProjectWriteScope? {
+        if let projectID {
+            guard let item = localDataRef?.projects.first(where: { $0.id == projectID }),
+                  item.matchesPath(cwd) else { return nil }
+            return ProjectWriteScope(cwd: cwd, additionalPaths: item.allPaths, projectID: projectID)
+        }
+        return ProjectWriteScope(cwd: cwd, additionalPaths: [])
+    }
+
+    func currentProjectWriteScope(_ cwd: String) -> ProjectWriteScope? {
+        guard !cwd.isEmpty, let project,
+              ProjectWriteScope.canonicalPath(cwd) == ProjectWriteScope.canonicalPath(project.path) else { return nil }
+        return projectWriteScope(cwd, projectID: resolvedProjectContext.projectID)
+    }
+
+    private func matchesCurrentWriteScope(_ scope: ProjectWriteScope?) -> Bool {
+        guard let scope else { return false }
+        return currentProjectWriteScope(scope.cwd) == scope
     }
 
     private func handoffMode(to account: AIAccount) -> Int? {
@@ -4958,24 +5000,24 @@ final class Workspace: ObservableObject {
             (account.profileDirectory != backendProfile || account.sessionID != accountChoices.first(where: \.active)?.id)
         if changesCodexRoute && activeTasks.keys.contains(where: { $0 != id && !isBackgroundThread($0) }) { return nil }
         let sourceMode: Int
-        let cwd: String
+        let writeScope: ProjectWriteScope?
         switch current.provider {
         case .openai:
             guard current.id != account.id, let checkpoint = activeModelHandoffCheckpoint else { return nil }
             sourceMode = checkpoint.mode
-            cwd = checkpoint.cwd
+            writeScope = checkpoint.projectWriteScope
         case .gemini, .claude:
             guard ready, activeCLIProcess?.isRunning == true,
                   let cli = activeCLITurnContext, cli.id == sourceTurn,
                   account.provider != current.provider || account.id == current.id else { return nil }
             sourceMode = cli.mode
-            cwd = cli.cwd
+            writeScope = cli.projectWriteScope
         default:
             return nil
         }
         let needsPinnedProject = sourceMode == 1 && current.provider != account.provider
         return Self.providerHandoffMode(from: current.provider, to: account.provider, sourceMode: sourceMode,
-                                        pinnedProject: needsPinnedProject && hasPinnedHandoffProject(cwd))
+                                        pinnedProject: needsPinnedProject && matchesCurrentWriteScope(writeScope))
     }
 
     func handoffModels(for account: AIAccount) -> [String] {
@@ -5009,12 +5051,12 @@ final class Workspace: ObservableObject {
                 ?? ([source.prompt] + input.dropFirst().compactMap { $0["text"] as? String }).joined(separator: "\n\n")
             handoff = ProviderHandoff(source: source, destination: destination, model: model,
                                       mode: transferMode, sourceProvider: provider, cwd: checkpoint.cwd,
-                                      originalInstruction: original)
+                                      originalInstruction: original, projectWriteScope: checkpoint.projectWriteScope)
         } else {
             guard let cli = activeCLITurnContext else { return }
             handoff = ProviderHandoff(source: source, destination: destination, model: model,
                                       mode: transferMode, sourceProvider: provider, cwd: cli.cwd,
-                                      originalInstruction: cli.instruction)
+                                      originalInstruction: cli.instruction, projectWriteScope: cli.projectWriteScope)
         }
         providerHandoff = handoff
         recordActivity(threadId: thread, note: "Trocando para \(destination.provider.displayName)…", detail: nil, kind: .thinking)
@@ -5039,7 +5081,8 @@ final class Workspace: ObservableObject {
         error = message
     }
 
-    static func providerContinuationPrompt(original: String, messages: [Message], sourceTurnID: String?, mode: Int = 0) -> String {
+    static func providerContinuationPrompt(original: String, messages: [Message], sourceTurnID: String?, mode: Int = 0,
+                                           projectWriteScope: ProjectWriteScope? = nil) -> String {
         func bounded(_ value: String, limit: Int) -> String {
             guard value.count > limit else { return value }
             return String(value.prefix(limit / 3)) + "\n[… trecho intermediário no histórico do chat …]\n"
@@ -5058,10 +5101,17 @@ final class Workspace: ObservableObject {
             .map { bounded([$0.text, $0.detail, $0.output].compactMap { $0 }.joined(separator: "\n"), limit: 500) }
             .joined(separator: "\n")
         let verifyWorkspace = mode == 1
-            ? "\nAntes de editar, examine os arquivos envolvidos e o diff atual, quando houver Git. Preserve alterações já feitas e aplique apenas o trabalho restante dentro desta pasta."
+            ? "\nAntes de editar, examine os arquivos envolvidos e o diff atual de cada repositório relevante. Preserve alterações já feitas e aplique apenas o trabalho restante dentro das pastas autorizadas."
             : ""
+        let paths: String
+        if mode == 1, let projectWriteScope {
+            let directories = [projectWriteScope.cwd] + projectWriteScope.additionalPaths
+            paths = "\nPastas autorizadas para escrita:\n" + directories.map { "- \($0)" }.joined(separator: "\n")
+        } else {
+            paths = ""
+        }
         return """
-        Continue a mesma tarefa\(mode == 0 ? " somente em leitura" : " com as permissões do turno anterior"). Use a instrução original e o histórico abaixo como contexto. Preserve o trabalho concluído e retome no primeiro ponto incompleto. Verifique efeitos incertos antes de considerar qualquer repetição.\(verifyWorkspace)
+        Continue a mesma tarefa\(mode == 0 ? " somente em leitura" : " com as permissões do turno anterior"). Use a instrução original e o histórico abaixo como contexto. Preserve o trabalho concluído e retome no primeiro ponto incompleto. Verifique efeitos incertos antes de considerar qualquer repetição.\(verifyWorkspace)\(paths)
 
         Instrução original:
         \(bounded(original, limit: 12000))
@@ -5085,13 +5135,14 @@ final class Workspace: ObservableObject {
         }
         let thread = handoff.source.threadId
         let destination = handoff.destination
-        guard !handoff.requiresPinnedProject || hasPinnedHandoffProject(handoff.cwd) else {
-            failProviderHandoff(handoff, "A pasta do projeto mudou durante a troca. O histórico e as alterações foram preservados.")
+        guard !handoff.requiresPinnedProject || matchesCurrentWriteScope(handoff.projectWriteScope) else {
+            failProviderHandoff(handoff, "As pastas do projeto mudaram durante a troca. O histórico e as alterações foram preservados.")
             return
         }
         let cwd = handoff.cwd.isEmpty ? FileManager.default.homeDirectoryForCurrentUser.path : handoff.cwd
         let instruction = Self.providerContinuationPrompt(
-            original: handoff.originalInstruction, messages: messages, sourceTurnID: handoff.source.turnId, mode: min(handoff.mode, mode)
+            original: handoff.originalInstruction, messages: messages, sourceTurnID: handoff.source.turnId,
+            mode: min(handoff.mode, mode), projectWriteScope: handoff.projectWriteScope
         )
         persistCurrentMessages()
         busy = true
@@ -5111,7 +5162,9 @@ final class Workspace: ObservableObject {
             activeTurnMetadataByThread.removeValue(forKey: thread)
             executeCLITurn(id: thread, task: handoff.source.prompt, instruction: instruction, model: handoff.model,
                            projectURL: URL(fileURLWithPath: cwd), cliPath: cli, skipAddingUserMessage: true,
-                           accountID: destination.id, providerContinuation: handoff.originalInstruction, permissionsOverride: handoff.mode)
+                           accountID: destination.id, providerContinuation: handoff.originalInstruction,
+                           permissionsOverride: handoff.mode, projectWriteScopeOverride: handoff.projectWriteScope,
+                           freshProviderSession: handoff.sourceProvider != destination.provider && handoff.projectWriteScope != nil)
             return
         }
         let prepare = { [weak self] in
@@ -5136,7 +5189,7 @@ final class Workspace: ObservableObject {
         func verifyHandoff() throws {
             guard providerHandoff?.token == handoff.token, selected == thread, pendingApprovals.isEmpty,
                   backendProfile == account.profileDirectory,
-                  !handoff.requiresPinnedProject || hasPinnedHandoffProject(cwd) else {
+                  !handoff.requiresPinnedProject || matchesCurrentWriteScope(handoff.projectWriteScope) else {
                 throw RecoveryFailure.message("A conta, o chat ou as aprovações mudaram durante a troca.")
             }
         }
@@ -5206,7 +5259,8 @@ final class Workspace: ObservableObject {
             activeTurnMetadataByThread.removeValue(forKey: thread)
             startTurn(id, handoff.source.prompt, instructionOverride: instruction, modelOverride: handoff.model,
                       cwdOverride: cwd, skipAddingUserMessage: true,
-                      continuation: TurnContinuation(mode: effectiveMode, effort: "default", originalInstruction: handoff.originalInstruction))
+                      continuation: TurnContinuation(mode: effectiveMode, effort: "default", originalInstruction: handoff.originalInstruction,
+                                                     projectWriteScope: handoff.projectWriteScope))
         } catch {
             failProviderHandoff(handoff, error.localizedDescription)
         }
