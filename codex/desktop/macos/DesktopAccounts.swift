@@ -333,6 +333,8 @@ enum ProviderTextChatClient {
     struct Completion {
         let text: String
         let reportedModel: String?
+        var finishReason: String? = nil
+        var outputTokens: Int? = nil
     }
 
     struct FreeQuota: Decodable {
@@ -397,7 +399,8 @@ enum ProviderTextChatClient {
     }
 
     static func complete(provider: AIProvider, model: String, messages: [ChatMessage], key: String, maxTokens: Int,
-                         onProgress: (@MainActor (String, String?) -> Void)? = nil) async throws -> Completion {
+                         onProgress: (@MainActor (String, String?) -> Void)? = nil,
+                         timeout: TimeInterval = 90) async throws -> Completion {
         struct Request: Encodable {
             let model: String
             let messages: [ChatMessage]
@@ -408,9 +411,12 @@ enum ProviderTextChatClient {
             struct Choice: Decodable {
                 struct Message: Decodable { let content: String? }
                 let message: Message
+                let finish_reason: String?
             }
+            struct Usage: Decodable { let completion_tokens: Int? }
             let choices: [Choice]
             let model: String?
+            let usage: Usage?
         }
 
         guard provider.usesHostedTextChat else { throw CatalogError.unsupported }
@@ -421,14 +427,16 @@ enum ProviderTextChatClient {
         request.httpMethod = "POST"
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 90
+        request.timeoutInterval = timeout
         let stream = nvidia && onProgress != nil
         request.httpBody = try JSONEncoder().encode(Request(model: model, messages: messages, stream: stream, max_tokens: maxTokens))
         if stream { request.setValue("text/event-stream", forHTTPHeaderField: "Accept") }
         if stream, let onProgress {
             return try await receiveNVIDIAStream(request, onProgress: onProgress)
         }
-        let session = URLSession(configuration: .ephemeral, delegate: ProviderCatalogClient(), delegateQueue: nil)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForResource = timeout
+        let session = URLSession(configuration: configuration, delegate: ProviderCatalogClient(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -441,12 +449,14 @@ enum ProviderTextChatClient {
             throw Failure.status(status)
         }
         guard let result = try? JSONDecoder().decode(Response.self, from: data),
-              let content = result.choices.first?.message.content,
+              let choice = result.choices.first,
+              let content = choice.message.content,
               !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             if nvidia { throw NVIDIAConnectionCheck.Failure.emptyCompletion }
             throw Failure.noText
         }
-        return Completion(text: content, reportedModel: sanitizedModel(result.model))
+        return Completion(text: content, reportedModel: sanitizedModel(result.model),
+                          finishReason: choice.finish_reason, outputTokens: result.usage?.completion_tokens)
     }
 
     private static func sanitizedModel(_ model: String?) -> String? {

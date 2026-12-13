@@ -4213,8 +4213,14 @@ final class Workspace: ObservableObject {
                 } else {
                     progress = nil
                 }
-                let result = try await ProviderTextChatClient.complete(provider: provider, model: model, messages: chat,
+                let result: ProviderTextChatClient.Completion
+                if provider == .nvidia, let progress, continuation != nil || model == "mistralai/mistral-large-4-1t-a52b" {
+                    result = try await Self.completeNVIDIAInBlocks(model: model, chat: chat, key: key,
+                                                                   maxTokens: maxTokens, onProgress: progress)
+                } else {
+                    result = try await ProviderTextChatClient.complete(provider: provider, model: model, messages: chat,
                                                                        key: key, maxTokens: maxTokens, onProgress: progress)
+                }
                 if provider == .nvidia { self.setNVIDIAConnectionVerified(true, accountID: account.id) }
                 message = Message(id: requestID, author: "WisdAI", text: result.text,
                                   detail: Self.hostedRouteDetail(routeDetail, reportedModel: result.reportedModel), turnId: turn)
@@ -4237,6 +4243,35 @@ final class Workspace: ObservableObject {
         }
         activeHostedChatRequest = HostedChatRun(threadID: threadID, requestID: requestID, accountID: account.id,
                                                provider: provider, chat: chat, task: request, shouldPersist: shouldPersist)
+    }
+
+    private static func completeNVIDIAInBlocks(model: String, chat: [ProviderTextChatClient.ChatMessage], key: String,
+                                               maxTokens: Int, onProgress: @MainActor (String, String?) -> Void) async throws -> ProviderTextChatClient.Completion {
+        var retained = ""
+        var reportedModel: String?
+        var remaining = maxTokens
+        while remaining > 0 {
+            try Task.checkCancellation()
+            let blockLimit = min(640, remaining)
+            let input = retained.isEmpty ? chat : hostedContinuation(chat, checkpoint: retained)
+            let block = try await ProviderTextChatClient.complete(provider: .nvidia, model: model, messages: input,
+                                                                  key: key, maxTokens: blockLimit, timeout: 45)
+            try Task.checkCancellation()
+            reportedModel = block.reportedModel ?? reportedModel
+            let combined = retained.isEmpty ? block.text : retained + "\n" + block.text
+            if block.finishReason != "length" {
+                return .init(text: combined, reportedModel: reportedModel, finishReason: block.finishReason)
+            }
+            let checkpoint = hostedCheckpoint(combined)
+            guard !checkpoint.isEmpty, checkpoint != retained else {
+                if retained.isEmpty { return block }
+                return .init(text: retained, reportedModel: reportedModel, finishReason: block.finishReason)
+            }
+            retained = checkpoint
+            remaining -= blockLimit
+            onProgress(retained + "\n", reportedModel)
+        }
+        return .init(text: retained, reportedModel: reportedModel, finishReason: "length")
     }
 
     private static func hostedRouteDetail(_ detail: String, reportedModel: String?) -> String {
@@ -4271,11 +4306,19 @@ final class Workspace: ObservableObject {
     }
 
     static func hostedContinuation(_ chat: [ProviderTextChatClient.ChatMessage], checkpoint: String) -> [ProviderTextChatClient.ChatMessage] {
-        chat + [
+        let lastLine = checkpoint.split(whereSeparator: \.isNewline).last?.trimmingCharacters(in: .whitespaces)
+        let number = lastLine.flatMap { line -> (value: Int, digits: Int)? in
+            guard line.range(of: #"^[0-9]{1,6}[.)]\s"#, options: .regularExpression) != nil else { return nil }
+            let digits = line.prefix(while: { $0.isASCII && $0.isNumber })
+            guard let value = Int(digits) else { return nil }
+            return (value, digits.count)
+        }
+        let nextItem = number.map { "\nO último item completo foi \($0.value). Comece pelo item \(String(format: "%0*d", $0.digits, $0.value + 1))." } ?? ""
+        return chat + [
             .init(role: "assistant", content: checkpoint),
             .init(role: "user", content: """
             Continue a mesma resposta a partir da primeira parte ainda incompleta. A resposta anterior acima é o trecho já concluído.
-            Mantenha os dados, o formato e as instruções originais. Escreva somente a continuação. Em listas numeradas, comece pelo número seguinte.
+            Mantenha os dados, o formato e as instruções originais. Escreva somente a continuação. Em listas numeradas, comece pelo número seguinte.\(nextItem)
             """)
         ]
     }

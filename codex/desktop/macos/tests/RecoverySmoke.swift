@@ -102,6 +102,7 @@ struct RecoverySmoke {
         let resumedChat = Workspace.hostedContinuation(sourceChat, checkpoint: checkpoint)
         precondition(resumedChat.map(\.role) == ["user", "assistant", "user"])
         precondition(resumedChat[0].content == sourceChat[0].content && resumedChat[1].content == checkpoint)
+        precondition(resumedChat[2].content.contains("Comece pelo item 002."))
         let domain = ProcessInfo.processInfo.processName
         precondition(domain == "WisdAIRecoverySmoke")
         UserDefaults.standard.removePersistentDomain(forName: domain)
