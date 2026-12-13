@@ -72,6 +72,10 @@ struct ProjectWriteScope: Codable, Equatable {
         if mode == 1, let scope, !scope.additionalPaths.isEmpty { policy["writableRoots"] = scope.additionalPaths }
         return policy
     }
+
+    static func codexApprovalPolicy(mode: Int, automaticInSandbox: Bool, scope: Self?) -> String {
+        mode == 2 || (mode == 1 && automaticInSandbox && scope != nil) ? "never" : "on-request"
+    }
 }
 
 struct RecoveryCheckpoint: Codable, Identifiable {
@@ -97,6 +101,7 @@ struct RecoveryCheckpoint: Codable, Identifiable {
     var attachmentDigests: [String: String]?
     var providerHandoffInstruction: String?
     var projectWriteScope: ProjectWriteScope?
+    var automaticSandboxApproval: Bool?
     var phase = "running"
     var notice = ""
     var updated = Date()
@@ -233,7 +238,7 @@ final class TurnRecoveryCoordinator {
         do { try journal.save() }
         catch { workspace.error = "Não foi possível salvar o checkpoint de retomada. A troca automática foi pausada." }
     }
-    func begin(threadID: String, task: String, inputs: [JSON], mode: Int, effort: String, cwd: String, ephemeral: Bool, model: String, baselineTurnID: String? = nil, baselineKnown: Bool = false, providerHandoffInstruction: String? = nil, projectWriteScope: ProjectWriteScope? = nil) throws {
+    func begin(threadID: String, task: String, inputs: [JSON], mode: Int, effort: String, cwd: String, ephemeral: Bool, model: String, baselineTurnID: String? = nil, baselineKnown: Bool = false, providerHandoffInstruction: String? = nil, projectWriteScope: ProjectWriteScope? = nil, automaticSandboxApproval: Bool = false) throws {
         let data = try JSONSerialization.data(withJSONObject: inputs)
         guard data.count <= 25 * 1024 * 1024 else { throw RecoveryFailure.message("Entrada grande demais para preservar na retomada automática.") }
         let choice = workspace.accountChoices.first(where: \.active)
@@ -244,6 +249,7 @@ final class TurnRecoveryCoordinator {
         journal.records[threadID]?.baselineKnown = baselineKnown
         journal.records[threadID]?.providerHandoffInstruction = providerHandoffInstruction
         journal.records[threadID]?.projectWriteScope = projectWriteScope
+        journal.records[threadID]?.automaticSandboxApproval = automaticSandboxApproval
         var references: [String: String] = [:]
         for input in inputs where input["type"] as? String == "localImage" {
             guard let path = input["path"] as? String else { continue }
@@ -460,8 +466,9 @@ final class TurnRecoveryCoordinator {
                 inputs = [["type": "text", "text": "Continue a tarefa original deste chat a partir do último estado confirmado. O turno anterior parou por limite do provedor. Use o histórico existente e confira o estado atual dos arquivos. Preserve as operações concluídas e seus resultados; não refaça etapas concluídas nem reenvie ações externas. Resolva somente as pendências. Se algum efeito estiver incerto, verifique-o antes de agir.", "textElements": []]]
             }
             let effectiveMode = min(max(record.mode, 0), max(workspace.mode, 0), 2)
+            let automaticInSandbox = record.automaticSandboxApproval == true
             let safety: JSON = ["threadId": id, "cwd": record.cwd, "sandbox": ["read-only", "workspace-write", "danger-full-access"][effectiveMode],
-                                "approvalPolicy": effectiveMode == 2 ? "never" : "on-request"]
+                                "approvalPolicy": ProjectWriteScope.codexApprovalPolicy(mode: effectiveMode, automaticInSandbox: automaticInSandbox, scope: record.projectWriteScope)]
             _ = try await rpc("thread/resume", safety)
             try check(id, token)
             let verifiedDigest = try await Task.detached { try RecoveryWorkspace.digest(checkpointCwd, additionalPaths: additionalPaths) }.value
@@ -477,7 +484,7 @@ final class TurnRecoveryCoordinator {
             try verifyProjectScope()
             var params: JSON = ["threadId": id, "input": inputs, "model": model.id,
                                 "sandboxPolicy": ProjectWriteScope.codexSandbox(mode: dispatchMode, scope: record.projectWriteScope),
-                                "approvalPolicy": dispatchMode == 2 ? "never" : "on-request"]
+                                "approvalPolicy": ProjectWriteScope.codexApprovalPolicy(mode: dispatchMode, automaticInSandbox: automaticInSandbox, scope: record.projectWriteScope)]
             if record.effort != "default", model.efforts.contains(record.effort) { params["effort"] = record.effort }
             let response = try await workspace.recoveryRPCEnvelope("turn/start", params)
             if let failure = response["error"] as? JSON {

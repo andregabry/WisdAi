@@ -30,10 +30,11 @@ final class RecoveryFixture {
         try git.run(); git.waitUntilExit(); precondition(git.terminationStatus == 0)
         try "completed-once\n".write(to: root.appendingPathComponent("project/done.txt"), atomically: true, encoding: .utf8)
     }
-    func prepare(accepted: Bool = true, ephemeral: Bool = false, mode: Int = 1) throws {
+    func prepare(accepted: Bool = true, ephemeral: Bool = false, mode: Int = 1, automaticSandboxApproval: Bool = false) throws {
         try workspace.recovery.begin(threadID: "thread", task: "ORIGINAL TASK MUST NOT BE REPLAYED", inputs: [["type": "text", "text": "ORIGINAL TASK MUST NOT BE REPLAYED"]],
                                      mode: mode, effort: "high", cwd: root.appendingPathComponent("project").path, ephemeral: ephemeral, model: "model-one", baselineTurnID: "original", baselineKnown: true,
-                                     projectWriteScope: mode == 1 ? workspace.currentProjectWriteScope(root.appendingPathComponent("project").path) : nil)
+                                     projectWriteScope: mode == 1 ? workspace.currentProjectWriteScope(root.appendingPathComponent("project").path) : nil,
+                                     automaticSandboxApproval: automaticSandboxApproval)
         if accepted { workspace.recovery.accepted("thread", turnID: "original") }
     }
     func respond(_ method: String, _ params: JSON, _ completion: (JSON) -> Void) {
@@ -73,8 +74,8 @@ final class RecoveryFixture {
         }
         throw RecoveryFailure.message("Recovery fixture timed out")
     }
-    func prepareModelHandoff(mode: Int = 1) throws {
-        try prepare(mode: mode)
+    func prepareModelHandoff(mode: Int = 1, automaticSandboxApproval: Bool = false) throws {
+        try prepare(mode: mode, automaticSandboxApproval: automaticSandboxApproval)
         let account = AIAccount(name: "Codex", provider: .openai)
         workspace.selectedAccount = account
         workspace.models = [ModelChoice(id: "model-two", name: "Model Two", efforts: ["high"], defaultEffort: "high", isDefault: false)]
@@ -151,8 +152,13 @@ struct RecoverySmoke {
                 precondition(Workspace.providerHandoffMode(from: source, to: destination, sourceMode: 2, pinnedProject: true) == nil)
             }
             precondition(Workspace.providerHandoffMode(from: .openai, to: .claude, sourceMode: 1, pinnedProject: true) == nil)
-            precondition(Workspace.antigravityProjectWriteArguments.contains("--sandbox"))
-            precondition(!Workspace.antigravityProjectWriteArguments.contains("--dangerously-skip-permissions"))
+            for (enabled, policy) in [(true, "proceed-in-sandbox"), (false, "request-review")] {
+                let args = Workspace.antigravityProjectWriteArguments(automaticInSandbox: enabled)
+                precondition(args.contains("--sandbox") && !args.contains("--dangerously-skip-permissions"))
+                let settings = try JSONSerialization.jsonObject(with: Data(args.last!.utf8)) as? JSON
+                precondition(settings?["allowNonWorkspaceAccess"] as? Bool == false)
+                precondition(settings?["toolPermission"] as? String == policy)
+            }
         }
         do {
             let f = try RecoveryFixture(); defer { f.clean() }
@@ -164,18 +170,22 @@ struct RecoverySmoke {
             local.projects = [project]
             f.workspace.localDataRef = local
             f.workspace.refreshResolvedProjectContext(inspectGit: false)
-            try f.prepareModelHandoff()
+            try f.prepareModelHandoff(automaticSandboxApproval: true)
             guard let scope = f.workspace.recovery.journal.records["thread"]?.projectWriteScope else {
                 preconditionFailure("Registered multi-folder project was not captured")
             }
             precondition(scope.additionalPaths == [ProjectWriteScope.canonicalPath(linked.path)])
             precondition(scope.antigravityArguments == ["--add-dir", scope.additionalPaths[0]])
             precondition(ProjectWriteScope.codexSandbox(mode: 0, scope: scope)["writableRoots"] == nil)
+            precondition(ProjectWriteScope.codexApprovalPolicy(mode: 0, automaticInSandbox: true, scope: scope) == "on-request")
+            precondition(ProjectWriteScope.codexApprovalPolicy(mode: 1, automaticInSandbox: true, scope: nil) == "on-request")
             let gemini = AIAccount(name: "Gemini", provider: .gemini, models: ["gemini-4-hydrogen-low"])
             precondition(f.workspace.handoffModels(for: gemini) == gemini.models)
             f.workspace.switchActiveModel(to: "model-two", availability: .available)
             try f.finishSourceTurn(status: "interrupted")
             precondition((f.started.last?["sandboxPolicy"] as? JSON)?["writableRoots"] as? [String] == scope.additionalPaths)
+            precondition(f.started.last?["approvalPolicy"] as? String == "never")
+            precondition(f.workspace.recovery.journal.records["thread"]?.automaticSandboxApproval == true)
             try f.prepareModelHandoff()
             local.projects[0].additionalPaths = []
             precondition(f.workspace.handoffModels(for: gemini).isEmpty)
@@ -195,7 +205,7 @@ struct RecoverySmoke {
             local.projects = [project]
             f.workspace.localDataRef = local
             f.workspace.refreshResolvedProjectContext(inspectGit: false)
-            try f.prepare()
+            try f.prepare(automaticSandboxApproval: true)
             guard let savedScope = f.workspace.recovery.journal.records["thread"]?.projectWriteScope else {
                 preconditionFailure("Multi-folder checkpoint has no write scope")
             }
@@ -211,6 +221,7 @@ struct RecoverySmoke {
             precondition(restoredScope.cwd == expectedMain && restoredScope.additionalPaths == expectedLinked)
             precondition(ProjectWriteScope.canonicalPath(checkpoint.cwd) == expectedMain)
             precondition(checkpoint.phase == "paused")
+            precondition(checkpoint.automaticSandboxApproval == true)
         }
         do {
             let transcript = [

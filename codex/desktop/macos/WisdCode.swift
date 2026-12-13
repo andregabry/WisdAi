@@ -600,6 +600,7 @@ final class Workspace: ObservableObject {
         let cwd: String
         let originalInstruction: String
         let projectWriteScope: ProjectWriteScope?
+        let automaticSandboxApproval: Bool
 
         var requiresPinnedProject: Bool { mode == 1 && (projectWriteScope != nil || sourceProvider != destination.provider) }
     }
@@ -611,6 +612,7 @@ final class Workspace: ObservableObject {
         let effort: String
         var originalInstruction: String? = nil
         var projectWriteScope: ProjectWriteScope? = nil
+        var automaticSandboxApproval = false
     }
     private struct CLITurnContext {
         let id: String
@@ -618,6 +620,7 @@ final class Workspace: ObservableObject {
         let instruction: String
         let mode: Int
         let projectWriteScope: ProjectWriteScope?
+        let automaticSandboxApproval: Bool
     }
     private var activeCLITurnContext: CLITurnContext?
     @Published private var verifiedClaudeCLI: String?
@@ -653,6 +656,9 @@ final class Workspace: ObservableObject {
         didSet {
             UserDefaults.standard.set(mode, forKey: "wisdcode.mode")
         }
+    }
+    @Published var automaticSandboxApproval = UserDefaults.standard.bool(forKey: "wisdcode.automaticSandboxApproval") {
+        didSet { UserDefaults.standard.set(automaticSandboxApproval, forKey: "wisdcode.automaticSandboxApproval") }
     }
     @Published var models: [ModelChoice] = []
     @Published var apinexMaxTokens = UserDefaults.standard.object(forKey: "wisdcode.apinexMaxTokens") as? Int ?? 4096 {
@@ -2556,6 +2562,7 @@ final class Workspace: ObservableObject {
 
         let baseInstruction = trimmed
         let provider = currentAccount?.provider ?? .openai
+        let automaticInSandbox = automaticSandboxApproval
 
         // Para provedores CLI (Gemini/Claude), executeCLITurn injeta automaticamente ctx.priorTextMessages (pois agyConversationId foi limpo).
         if provider == .gemini || provider == .claude || provider.usesHostedTextChat {
@@ -2566,7 +2573,8 @@ final class Workspace: ObservableObject {
                 account: currentAccount,
                 model: chosenModel,
                 skipAddingUserMessage: true,
-                retryDepth: 0
+                retryDepth: 0,
+                automaticInSandbox: automaticInSandbox
             )
             return
         }
@@ -2580,7 +2588,9 @@ final class Workspace: ObservableObject {
             )
             let activeCwd = self.project?.path ?? FileManager.default.homeDirectoryForCurrentUser.path
             let sandbox = ["read-only", "workspace-write", "danger-full-access"][min(max(self.mode, 0), 2)]
-            var params: JSON = ["cwd": activeCwd, "sandbox": sandbox, "approvalPolicy": self.mode == 2 ? "never" : "on-request"]
+            let scope = self.currentProjectWriteScope(activeCwd)
+            var params: JSON = ["cwd": activeCwd, "sandbox": sandbox,
+                                "approvalPolicy": ProjectWriteScope.codexApprovalPolicy(mode: self.mode, automaticInSandbox: automaticInSandbox, scope: scope)]
             if self.temporaryChat { params["ephemeral"] = true }
             self.busy = true
             self.request("thread/start", params) { [weak self] response in
@@ -2598,7 +2608,8 @@ final class Workspace: ObservableObject {
                     account: currentAccount,
                     model: chosenModel,
                     skipAddingUserMessage: true,
-                    retryDepth: 0
+                    retryDepth: 0,
+                    automaticInSandbox: automaticInSandbox
                 )
             }
         }
@@ -2616,7 +2627,8 @@ final class Workspace: ObservableObject {
                         account: currentAccount,
                         model: chosenModel,
                         skipAddingUserMessage: true,
-                        retryDepth: 0
+                        retryDepth: 0,
+                        automaticInSandbox: automaticInSandbox
                     )
                 } else {
                     dispatchFreshCodexBranch()
@@ -2836,8 +2848,11 @@ final class Workspace: ObservableObject {
         let isHostedChat = currentAccount?.provider.usesHostedTextChat == true
         let permissionsMode = (forceReadOnly || isHostedChat) ? 0 : mode
         let sandbox = ["read-only", "workspace-write", "danger-full-access"][min(max(permissionsMode, 0), 2)]
-        let approvalPol = permissionsMode == 2 ? "never" : "on-request"
         let effectiveCwd = resolvedProjectContext.absoluteDirectoryPath ?? (associatedPath.isEmpty ? FileManager.default.homeDirectoryForCurrentUser.path : associatedPath)
+        let supportsScopedApproval = [.openai, .gemini].contains(currentAccount?.provider ?? .openai)
+        let automaticInSandbox = supportsScopedApproval && automaticSandboxApproval
+        let approvalPol = ProjectWriteScope.codexApprovalPolicy(mode: permissionsMode, automaticInSandbox: automaticInSandbox,
+                                                               scope: currentProjectWriteScope(effectiveCwd))
         let convAgyId = conversations.first(where: { $0.id == targetThreadId })?.agyConversationId
 
         let metadata = UnifiedMessageMetadata(
@@ -2942,7 +2957,8 @@ final class Workspace: ObservableObject {
             model: chosenModel,
             skipAddingUserMessage: skipAddingUserMessage,
             retryDepth: 0,
-            forceReadOnly: forceReadOnly
+            forceReadOnly: forceReadOnly,
+            automaticInSandbox: automaticInSandbox
         )
 
         if let actualThreadId = selected, actualThreadId != targetThreadId {
@@ -2970,8 +2986,10 @@ final class Workspace: ObservableObject {
         model: String,
         skipAddingUserMessage: Bool,
         retryDepth: Int,
-        forceReadOnly: Bool = false
+        forceReadOnly: Bool = false,
+        automaticInSandbox: Bool? = nil
     ) {
+        let automaticInSandbox = automaticInSandbox ?? automaticSandboxApproval
         if let account, account.provider == .openai {
             guard account.profileDirectory == backendProfile else {
                 error = "Selecione e confirme o perfil ChatGPT desta conta antes do envio."
@@ -3012,7 +3030,8 @@ final class Workspace: ObservableObject {
                     skipAddingUserMessage: skipAddingUserMessage,
                     accountID: account?.id,
                     retryDepth: retryDepth,
-                    forceReadOnly: forceReadOnly
+                    forceReadOnly: forceReadOnly,
+                    automaticInSandbox: automaticInSandbox
                 )
                 return
             }
@@ -3112,10 +3131,11 @@ final class Workspace: ObservableObject {
             guard let self else { return }
             let effectiveMode = forceReadOnly ? 0 : self.mode
             let sandbox = ["read-only", "workspace-write", "danger-full-access"][min(max(effectiveMode, 0), 2)]
+            let scope = self.currentProjectWriteScope(activeCwd)
             let safety: JSON = ["cwd": activeCwd, "sandbox": sandbox,
-                                "approvalPolicy": effectiveMode == 2 ? "never" : "on-request"]
+                                "approvalPolicy": ProjectWriteScope.codexApprovalPolicy(mode: effectiveMode, automaticInSandbox: automaticInSandbox, scope: scope)]
             if let existing = existingThreadId, self.resumed == existing {
-                self.startTurn(existing, task, instructionOverride: carriesCLIHistory ? contextualInstruction : instruction, modelOverride: sanitizedModel, cwdOverride: activeCwd, skipAddingUserMessage: skipAddingUserMessage, forceReadOnly: forceReadOnly)
+                self.startTurn(existing, task, instructionOverride: carriesCLIHistory ? contextualInstruction : instruction, modelOverride: sanitizedModel, cwdOverride: activeCwd, skipAddingUserMessage: skipAddingUserMessage, forceReadOnly: forceReadOnly, automaticInSandbox: automaticInSandbox)
                 return
             }
             var parameters = safety
@@ -3142,7 +3162,7 @@ final class Workspace: ObservableObject {
                         self.conversations.insert(newConv, at: 0)
                     }
                     let needsLocalContext = carriesCLIHistory || existingThreadId.map { $0 != id } == true
-                    self.startTurn(id, task, instructionOverride: needsLocalContext ? contextualInstruction : instruction, modelOverride: sanitizedModel, cwdOverride: activeCwd, skipAddingUserMessage: skipAddingUserMessage, forceReadOnly: forceReadOnly)
+                    self.startTurn(id, task, instructionOverride: needsLocalContext ? contextualInstruction : instruction, modelOverride: sanitizedModel, cwdOverride: activeCwd, skipAddingUserMessage: skipAddingUserMessage, forceReadOnly: forceReadOnly, automaticInSandbox: automaticInSandbox)
                 }
                 if let thread = (response["result"] as? JSON)?["thread"] as? JSON {
                     handleThreadReady(thread)
@@ -3281,7 +3301,8 @@ final class Workspace: ObservableObject {
             model: next.model,
             skipAddingUserMessage: skipAddingUserMessage,
             retryDepth: retryDepth,
-            forceReadOnly: origin?.permissionsMode == 0
+            forceReadOnly: origin?.permissionsMode == 0,
+            automaticInSandbox: origin?.permissionsMode == 1 && origin?.approvalPolicy == "never"
         )
         return true
     }
@@ -4421,7 +4442,8 @@ final class Workspace: ObservableObject {
         providerContinuation: String? = nil,
         permissionsOverride: Int? = nil,
         projectWriteScopeOverride: ProjectWriteScope? = nil,
-        freshProviderSession: Bool = false
+        freshProviderSession: Bool = false,
+        automaticInSandbox: Bool = false
     ) {
         unseenCompletedThreads.remove(id)
         ensureConversationRegistered(id: id, title: task, cwd: projectURL?.path ?? "")
@@ -4494,6 +4516,7 @@ final class Workspace: ObservableObject {
         let writeScope = isAgy && effectiveMode == 1
             ? (providerContinuation == nil ? currentProjectWriteScope(cwd) : projectWriteScopeOverride)
             : nil
+        let automaticApproval = automaticInSandbox && writeScope != nil
         if isAgy, effectiveMode == 1, writeScope == nil,
            !resolvedProjectContext.additionalPaths.isEmpty {
             error = "Não foi possível confirmar todas as pastas vinculadas antes de iniciar o Gemini."
@@ -4510,7 +4533,7 @@ final class Workspace: ObservableObject {
             }
         } else if effectiveMode == 1 {
             if isAgy {
-                args.append(contentsOf: Self.antigravityProjectWriteArguments)
+                args.append(contentsOf: Self.antigravityProjectWriteArguments(automaticInSandbox: automaticApproval))
             } else if isClaudeCLI {
                 args.append(contentsOf: ["--permission-mode", "acceptEdits"])
             }
@@ -4527,7 +4550,8 @@ final class Workspace: ObservableObject {
         }
         activeCLITurnContext = isAgy || isClaudeCLI ? CLITurnContext(
             id: turnId, cwd: writeScope?.cwd ?? cwd,
-            instruction: providerContinuation ?? effectiveInstruction, mode: effectiveMode, projectWriteScope: writeScope
+            instruction: providerContinuation ?? effectiveInstruction, mode: effectiveMode, projectWriteScope: writeScope,
+            automaticSandboxApproval: automaticApproval
         ) : nil
         let existingAgyId = isAgy ? self.conversations.first(where: { $0.id == id })?.agyConversationId : nil
 
@@ -4743,7 +4767,7 @@ final class Workspace: ObservableObject {
         }
     }
 
-    private func startTurn(_ id: String, _ task: String, instructionOverride: String? = nil, modelOverride: String? = nil, cwdOverride: String? = nil, skipAddingUserMessage: Bool = false, forceReadOnly: Bool = false, continuation: TurnContinuation? = nil) {
+    private func startTurn(_ id: String, _ task: String, instructionOverride: String? = nil, modelOverride: String? = nil, cwdOverride: String? = nil, skipAddingUserMessage: Bool = false, forceReadOnly: Bool = false, continuation: TurnContinuation? = nil, automaticInSandbox: Bool = false) {
         unseenCompletedThreads.remove(id)
         ensureConversationRegistered(id: id, title: task, cwd: cwdOverride ?? project?.path ?? "")
         let names = attachments.map(\.name).joined(separator: ", ")
@@ -4757,6 +4781,7 @@ final class Workspace: ObservableObject {
         let writeScope = effectiveMode == 1
             ? (continuation == nil ? currentProjectWriteScope(cwd) : continuation?.projectWriteScope)
             : nil
+        let automaticApproval = (continuation?.automaticSandboxApproval ?? automaticInSandbox) && writeScope != nil
         if effectiveMode == 1, writeScope == nil, continuation == nil,
            !resolvedProjectContext.additionalPaths.isEmpty {
             error = "Não foi possível confirmar todas as pastas vinculadas antes de iniciar o Codex."
@@ -4772,7 +4797,8 @@ final class Workspace: ObservableObject {
             try recovery.begin(threadID: id, task: task, inputs: inputs, mode: effectiveMode, effort: effort,
                                cwd: writeScope?.cwd ?? cwd, ephemeral: temporaryChat, model: chosen,
                                baselineTurnID: knownLastTurns[id], baselineKnown: loadedHistories.contains(id),
-                               providerHandoffInstruction: continuation?.originalInstruction, projectWriteScope: writeScope)
+                               providerHandoffInstruction: continuation?.originalInstruction, projectWriteScope: writeScope,
+                               automaticSandboxApproval: automaticApproval)
         } catch { self.error = error.localizedDescription; busy = false; return }
         if !skipAddingUserMessage {
             messages.append(Message(author: "Você", text: [task, names].filter { !$0.isEmpty }.joined(separator: "\n")))
@@ -4787,7 +4813,7 @@ final class Workspace: ObservableObject {
             "threadId": id,
             "input": inputs,
             "sandboxPolicy": ProjectWriteScope.codexSandbox(mode: effectiveMode, scope: writeScope),
-            "approvalPolicy": effectiveMode == 2 ? "never" : "on-request",
+            "approvalPolicy": ProjectWriteScope.codexApprovalPolicy(mode: effectiveMode, automaticInSandbox: automaticApproval, scope: writeScope),
         ]
         if let writeScope { turnParameters["cwd"] = writeScope.cwd }
         if let modelToUse, modelToUse != "auto" { turnParameters["model"] = modelToUse }
@@ -4956,12 +4982,15 @@ final class Workspace: ObservableObject {
                   cwdOverride: record.cwd, skipAddingUserMessage: true,
                   continuation: TurnContinuation(mode: record.mode, effort: record.effort,
                                                  originalInstruction: record.providerHandoffInstruction,
-                                                 projectWriteScope: record.projectWriteScope))
+                                                 projectWriteScope: record.projectWriteScope,
+                                                 automaticSandboxApproval: record.automaticSandboxApproval == true))
     }
 
-    static let antigravityProjectWriteArguments = [
-        "--mode", "accept-edits", "--sandbox", "--settings", #"{"allowNonWorkspaceAccess":false}"#
-    ]
+    static func antigravityProjectWriteArguments(automaticInSandbox: Bool) -> [String] {
+        let toolPermission = automaticInSandbox ? "proceed-in-sandbox" : "request-review"
+        return ["--mode", "accept-edits", "--sandbox", "--settings",
+                #"{"allowNonWorkspaceAccess":false,"toolPermission":"\#(toolPermission)"}"#]
+    }
 
     static func providerHandoffMode(from source: AIProvider, to destination: AIProvider,
                                     sourceMode: Int, pinnedProject: Bool) -> Int? {
@@ -5052,12 +5081,14 @@ final class Workspace: ObservableObject {
                 ?? ([source.prompt] + input.dropFirst().compactMap { $0["text"] as? String }).joined(separator: "\n\n")
             handoff = ProviderHandoff(source: source, destination: destination, model: model,
                                       mode: transferMode, sourceProvider: provider, cwd: checkpoint.cwd,
-                                      originalInstruction: original, projectWriteScope: checkpoint.projectWriteScope)
+                                      originalInstruction: original, projectWriteScope: checkpoint.projectWriteScope,
+                                      automaticSandboxApproval: checkpoint.automaticSandboxApproval == true)
         } else {
             guard let cli = activeCLITurnContext else { return }
             handoff = ProviderHandoff(source: source, destination: destination, model: model,
                                       mode: transferMode, sourceProvider: provider, cwd: cli.cwd,
-                                      originalInstruction: cli.instruction, projectWriteScope: cli.projectWriteScope)
+                                      originalInstruction: cli.instruction, projectWriteScope: cli.projectWriteScope,
+                                      automaticSandboxApproval: cli.automaticSandboxApproval)
         }
         providerHandoff = handoff
         recordActivity(threadId: thread, note: "Trocando para \(destination.provider.displayName)…", detail: nil, kind: .thinking)
@@ -5165,7 +5196,8 @@ final class Workspace: ObservableObject {
                            projectURL: URL(fileURLWithPath: cwd), cliPath: cli, skipAddingUserMessage: true,
                            accountID: destination.id, providerContinuation: handoff.originalInstruction,
                            permissionsOverride: handoff.mode, projectWriteScopeOverride: handoff.projectWriteScope,
-                           freshProviderSession: handoff.sourceProvider != destination.provider && handoff.projectWriteScope != nil)
+                           freshProviderSession: handoff.sourceProvider != destination.provider && handoff.projectWriteScope != nil,
+                           automaticInSandbox: handoff.automaticSandboxApproval)
             return
         }
         let prepare = { [weak self] in
@@ -5223,7 +5255,8 @@ final class Workspace: ObservableObject {
             }
             let effectiveMode = min(max(min(handoff.mode, mode), 0), 2)
             let safety: JSON = ["cwd": cwd, "sandbox": ["read-only", "workspace-write", "danger-full-access"][effectiveMode],
-                                "approvalPolicy": effectiveMode == 2 ? "never" : "on-request"]
+                                "approvalPolicy": ProjectWriteScope.codexApprovalPolicy(mode: effectiveMode,
+                                    automaticInSandbox: handoff.automaticSandboxApproval, scope: handoff.projectWriteScope)]
             var resume = safety
             resume["threadId"] = thread
             let attempt = try await recoveryRPCEnvelope("thread/resume", resume)
@@ -5263,7 +5296,8 @@ final class Workspace: ObservableObject {
             startTurn(id, handoff.source.prompt, instructionOverride: instruction, modelOverride: handoff.model,
                       cwdOverride: cwd, skipAddingUserMessage: true,
                       continuation: TurnContinuation(mode: effectiveMode, effort: "default", originalInstruction: handoff.originalInstruction,
-                                                     projectWriteScope: handoff.projectWriteScope))
+                                                     projectWriteScope: handoff.projectWriteScope,
+                                                     automaticSandboxApproval: handoff.automaticSandboxApproval))
         } catch {
             failProviderHandoff(handoff, error.localizedDescription)
         }

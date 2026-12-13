@@ -1394,11 +1394,26 @@ struct DesktopView: View {
         WisdSelectableRow(
             icon: "pencil.and.outline",
             title: "Escrita no projeto",
-            subtitle: "Edita arquivos dentro da pasta selecionada",
+            subtitle: "Edita arquivos nas pastas vinculadas",
             selected: workspace.mode == 1
         ) {
             workspace.setMode(1)
             if closeAttachments { showAttachments = false } else { showPermissionPopover = false }
+        }
+        if workspace.mode == 1 {
+            Toggle(isOn: $workspace.automaticSandboxApproval) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Aprovação automática no sandbox")
+                        .font(.system(size: 12, weight: .medium))
+                    Text("Codex e Gemini executam ações permitidas nas pastas do projeto.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(DesktopStyle.muted)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
         }
         WisdSelectableRow(
             icon: "shield.lefthalf.filled",
