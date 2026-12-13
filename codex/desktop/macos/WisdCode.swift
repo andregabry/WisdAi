@@ -4252,9 +4252,10 @@ final class Workspace: ObservableObject {
         var remaining = maxTokens
         let continuationMarker = "[WISDAI_CONTINUA]"
         var shortBlocks = false
+        let miniMax = model == ProviderTextChatClient.miniMaxFlash
         while remaining > 0 {
             try Task.checkCancellation()
-            var blockLimit = min(640, remaining)
+            var blockLimit = min(miniMax ? 1536 : 640, remaining)
             var input = retained.isEmpty ? chat : hostedContinuation(chat, checkpoint: retained)
             if shortBlocks {
                 input.append(.init(role: "user", content: """
@@ -4272,7 +4273,7 @@ final class Workspace: ObservableObject {
                 continue
             } catch NVIDIAConnectionCheck.Failure.tokenBudgetBeforeText where remaining > blockLimit {
                 remaining -= blockLimit
-                blockLimit = min(1280, remaining)
+                blockLimit = min(miniMax ? 2560 : 1280, remaining)
                 try Task.checkCancellation()
                 block = try await ProviderTextChatClient.complete(provider: .nvidia, model: model, messages: input,
                                                                   key: key, maxTokens: blockLimit, timeout: 75)

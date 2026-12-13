@@ -330,6 +330,7 @@ final class ProviderCatalogClient: NSObject, URLSessionTaskDelegate, @unchecked 
 enum ProviderTextChatClient {
     static let outputLimits = [64, 128, 512, 1024, 4096]
     static let mistralLarge4 = "mistralai/mistral-large-4-1t-a52b"
+    static let miniMaxFlash = "minimaxai/minimax-m3.1-flash"
 
     struct Completion {
         let text: String
@@ -431,7 +432,7 @@ enum ProviderTextChatClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = timeout
         let stream = nvidia && onProgress != nil
-        let reasoningEffort = nvidia && model == mistralLarge4 ? "low" : nil
+        let reasoningEffort = nvidia && (model == mistralLarge4 || model == miniMaxFlash) ? "low" : nil
         request.httpBody = try JSONEncoder().encode(Request(model: model, messages: messages, stream: stream,
                                                              max_tokens: maxTokens, reasoning_effort: reasoningEffort))
         if stream { request.setValue("text/event-stream", forHTTPHeaderField: "Accept") }
