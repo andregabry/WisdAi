@@ -4,7 +4,7 @@
 
 - **Escopo multipasta vinculado e fixado:** a troca entre provedores pode fixar a pasta principal e as pastas vinculadas autorizadas para escrita, mantendo a ordem canônica do escopo durante a persistência e a restauração.
 - **Pausa segura se as pastas mudam:** se as pastas do projeto mudarem durante a troca com escopo fixado, a retomada é interrompida com preservação integral do histórico e das alterações locais.
-- **Aprovação automática no sandbox:** em Permissão do Agente, selecione Escrita no projeto e ative a opção antes do envio. O Codex executa com a política `never` e o Gemini com `proceed-in-sandbox`. A escolha acompanha o turno durante a retomada. Ações que exigem sair do sandbox continuam sujeitas à política de cada provedor.
+- **Aprovação automática no sandbox:** em Permissão do Agente, selecione **Aprovar no sandbox** antes do envio. Para revisão manual, selecione **Solicitar aprovação**. O Codex executa com a política `never` e o Gemini com `proceed-in-sandbox`. A escolha acompanha o turno durante a retomada. Ações que exigem sair do sandbox continuam sujeitas à política de cada provedor.
 - **Smoke de recuperação:** valide o fluxo de persistência, restauração e verificação de escopo executando `sh tests/run-recovery-smoke.sh` (suíte em `tests/RecoverySmoke.swift`) no diretório `desktop/macos`.
 
 ## Atualização de 22 de novembro de 2026

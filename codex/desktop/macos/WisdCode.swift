@@ -1757,8 +1757,8 @@ final class Workspace: ObservableObject {
 
     func modeName() -> String {
         switch mode {
-        case 1: return "Escrita no projeto"
-        case 2: return "Acesso total"
+        case 1: return automaticSandboxApproval ? "Aprovar no sandbox" : "Solicitar aprovação"
+        case 2: return "Acesso completo"
         default: return "Somente leitura"
         }
     }

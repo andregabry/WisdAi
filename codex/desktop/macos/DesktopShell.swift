@@ -1393,33 +1393,29 @@ struct DesktopView: View {
         }
         WisdSelectableRow(
             icon: "pencil.and.outline",
-            title: "Escrita no projeto",
-            subtitle: "Edita arquivos nas pastas vinculadas",
-            selected: workspace.mode == 1
+            title: "Solicitar aprovação",
+            subtitle: "Escrita no projeto com revisão de ações que exigem autorização",
+            selected: workspace.mode == 1 && !workspace.automaticSandboxApproval
         ) {
+            workspace.automaticSandboxApproval = false
             workspace.setMode(1)
             if closeAttachments { showAttachments = false } else { showPermissionPopover = false }
         }
-        if workspace.mode == 1 {
-            Toggle(isOn: $workspace.automaticSandboxApproval) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Aprovação automática no sandbox")
-                        .font(.system(size: 12, weight: .medium))
-                    Text("Codex e Gemini executam ações permitidas nas pastas do projeto.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(DesktopStyle.muted)
-                }
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+        WisdSelectableRow(
+            icon: "checkmark.shield",
+            title: "Aprovar no sandbox",
+            subtitle: "Codex e Gemini executam ações permitidas nas pastas vinculadas",
+            selected: workspace.mode == 1 && workspace.automaticSandboxApproval
+        ) {
+            workspace.automaticSandboxApproval = true
+            workspace.setMode(1)
+            if closeAttachments { showAttachments = false } else { showPermissionPopover = false }
         }
         WisdSelectableRow(
             icon: "shield.lefthalf.filled",
             iconColor: WisdTheme.warning,
             title: "Acesso completo",
-            subtitle: "Executa comandos sem pedir aprovação",
+            subtitle: "Autorização explícita para executar sem o sandbox do projeto",
             selected: workspace.mode == 2
         ) {
             if closeAttachments { showAttachments = false } else { showPermissionPopover = false }
@@ -2179,7 +2175,7 @@ struct DesktopView: View {
     private var fullAccessConfirmModal: some View {
         WisdModalShell(
             title: "Ativar acesso completo?",
-            subtitle: "Modo de execução sem bloqueios",
+            subtitle: "Confirme a autorização para o agente",
             statusColor: WisdTheme.warning,
             width: 440,
             onClose: { confirmFullAccess = false },
@@ -2187,7 +2183,7 @@ struct DesktopView: View {
                 HStack(spacing: 10) {
                     Spacer()
                     WisdSecondaryButton("Cancelar") { confirmFullAccess = false }
-                    WisdPrimaryButton("Ativar acesso completo", icon: "shield.lefthalf.filled") {
+                    WisdPrimaryButton("Eu autorizo o acesso completo", icon: "shield.lefthalf.filled") {
                         workspace.setMode(2)
                         confirmFullAccess = false
                     }
