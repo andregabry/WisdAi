@@ -981,16 +981,18 @@ struct DesktopView: View {
                     }
                     .accessibilityLabel("Escolher projeto para o chat")
 
-                    if workspace.project != nil {
-                        Text("·").foregroundStyle(DesktopStyle.muted)
-                        permissionMenu
-                    }
+                    Text("·").foregroundStyle(DesktopStyle.muted)
+                    permissionMenu
 
                     Spacer()
                 }
                 .font(.system(size: 12))
                 .padding(.horizontal, 14)
                 .padding(.top, 4)
+            } else {
+                permissionMenu
+                    .padding(.horizontal, 14)
+                    .padding(.top, 4)
             }
             if !workspace.attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
