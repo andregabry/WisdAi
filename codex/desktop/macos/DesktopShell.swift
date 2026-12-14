@@ -318,9 +318,16 @@ struct DesktopView: View {
             }
             .presentationBackground(.clear)
         }
-        .sheet(isPresented: $confirmFullAccess) {
-            fullAccessConfirmModal
-                .presentationBackground(.clear)
+        .alert("Ativar acesso completo?", isPresented: $confirmFullAccess) {
+            Button("Cancelar", role: .cancel) {}
+            Button("Eu autorizo o acesso completo", role: .destructive) {
+                if !workspace.setMode(2) {
+                    workspace.error = "Aguarde a tarefa atual terminar e confirme o acesso completo novamente."
+                }
+            }
+            .disabled(workspace.busy)
+        } message: {
+            Text("O agente poderá executar comandos e editar arquivos fora da pasta do projeto sem solicitar aprovação manual a cada etapa.")
         }
     }
 
@@ -2174,36 +2181,6 @@ struct DesktopView: View {
         }
     }
 
-    private var fullAccessConfirmModal: some View {
-        WisdModalShell(
-            title: "Ativar acesso completo?",
-            subtitle: "Confirme a autorização para o agente",
-            statusColor: WisdTheme.warning,
-            width: 440,
-            onClose: { confirmFullAccess = false },
-            footer: {
-                HStack(spacing: 10) {
-                    Spacer()
-                    WisdSecondaryButton("Cancelar") { confirmFullAccess = false }
-                    WisdPrimaryButton("Eu autorizo o acesso completo", icon: "shield.lefthalf.filled") {
-                        workspace.setMode(2)
-                        confirmFullAccess = false
-                    }
-                }
-            }
-        ) {
-            HStack(spacing: 12) {
-                Image(systemName: "exclamationmark.shield.fill")
-                    .font(.system(size: 20))
-                    .foregroundStyle(WisdTheme.warning)
-                    .frame(width: 40, height: 40)
-                    .background(WisdTheme.warning.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
-                Text("O agente poderá executar comandos e editar arquivos fora da pasta do projeto sem solicitar aprovação manual a cada etapa.")
-                    .font(.system(size: 13))
-                    .foregroundStyle(WisdTheme.ink(colorScheme))
-            }
-        }
-    }
 }
 
 // MARK: - Seletor de Esforço de Raciocínio (Custom 5-Step Popover Slider)

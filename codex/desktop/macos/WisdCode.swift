@@ -1749,10 +1749,12 @@ final class Workspace: ObservableObject {
         return ["minimal", "low", "medium", "high", "xhigh"]
     }
 
-    func setMode(_ value: Int) {
-        guard !busy, (0...2).contains(value) else { return }
+    @discardableResult
+    func setMode(_ value: Int) -> Bool {
+        guard !busy, (0...2).contains(value) else { return false }
         mode = value
         resumed = nil
+        return true
     }
 
     func modeName() -> String {
