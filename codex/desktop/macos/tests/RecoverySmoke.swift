@@ -163,6 +163,23 @@ struct RecoverySmoke {
         do {
             let f = try RecoveryFixture(); defer { f.clean() }
             let main = f.root.appendingPathComponent("project")
+            let linked = f.root.appendingPathComponent("linked digest")
+            try FileManager.default.createDirectory(at: linked, withIntermediateDirectories: false)
+            let file = linked.appendingPathComponent("note.txt")
+            try "before\n".write(to: file, atomically: true, encoding: .utf8)
+            let mainBefore = try RecoveryWorkspace.digest(main.path)
+            let combinedBefore = try RecoveryWorkspace.digest(main.path, additionalPaths: [linked.path])
+            try "after\n".write(to: file, atomically: true, encoding: .utf8)
+            let mainAfter = try RecoveryWorkspace.digest(main.path)
+            let combinedAfter = try RecoveryWorkspace.digest(main.path, additionalPaths: [linked.path])
+            precondition(combinedAfter != combinedBefore, "Linked file changes must invalidate the multi-folder fingerprint")
+            precondition(mainAfter == mainBefore, "Linked file changes must preserve the main folder fingerprint")
+            let withoutLinked = try RecoveryWorkspace.digest(main.path, additionalPaths: [])
+            precondition(withoutLinked == mainAfter, "An empty additional folder list must preserve the legacy fingerprint")
+        }
+        do {
+            let f = try RecoveryFixture(); defer { f.clean() }
+            let main = f.root.appendingPathComponent("project")
             let linked = f.root.appendingPathComponent("companion repo")
             try FileManager.default.createDirectory(at: linked, withIntermediateDirectories: false)
             let local = DesktopLocalData()

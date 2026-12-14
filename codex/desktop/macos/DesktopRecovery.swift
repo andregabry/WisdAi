@@ -188,11 +188,14 @@ enum RecoveryWorkspace {
             paths = Set(parsed).sorted()
         } else {
             var readFailed = false
-            guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil, errorHandler: { _, _ in readFailed = true; return false }) else { throw RecoveryFailure.message("Não foi possível conferir a pasta do projeto.") }
+            guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil,
+                                                             options: [.producesRelativePathURLs],
+                                                             errorHandler: { _, _ in readFailed = true; return false })
+            else { throw RecoveryFailure.message("Não foi possível conferir a pasta do projeto.") }
             var names: [String] = []
             for case let url as URL in files {
                 if url.lastPathComponent == ".git" { files.skipDescendants(); continue }
-                names.append(String(url.path.dropFirst(root.path.count + 1)))
+                names.append(url.relativePath)
                 guard names.count <= 10_000 else { throw RecoveryFailure.message("Projeto grande demais para conferir a retomada automaticamente.") }
             }
             guard !readFailed else { throw RecoveryFailure.message("Há arquivos que não puderam ser conferidos no projeto.") }
